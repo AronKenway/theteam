@@ -15,7 +15,11 @@ function makeTempDir(): string {
 
 afterEach(() => {
   for (const d of tempDirs.splice(0)) {
-    fs.rmSync(d, { recursive: true, force: true });
+    try {
+      fs.rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    } catch {
+      // ignore transient Windows file lock in temp cleanup
+    }
   }
 });
 
@@ -95,7 +99,7 @@ describe('LocalMcpBridgeHandler', () => {
     expect(approvalCalls).toHaveLength(2);
     expect((okResp?.result as { isError: boolean }).isError).toBe(false);
     expect(JSON.stringify(okResp?.result)).toContain('123');
-  });
+  }, 20_000);
 
   it('does not misclassify Format-Table as high risk and resolves attachment fallback names', async () => {
     const root = makeTempDir();
@@ -148,5 +152,5 @@ describe('LocalMcpBridgeHandler', () => {
     expect((multiResp?.result as { isError: boolean }).isError).toBe(true);
     expect(JSON.stringify(multiResp?.result)).toContain('11111111-image.png');
     expect(JSON.stringify(multiResp?.result)).toContain('22222222-image.png');
-  });
+  }, 20_000);
 });

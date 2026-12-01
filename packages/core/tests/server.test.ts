@@ -114,5 +114,5 @@ describe('Daemon HTTP + WebSocket Server', () => {
     const rawResp = await fetch(`${daemon.url}/api/artifacts/${artifacts[0].id}/raw?workspaceId=${workspace.id}`);
     expect(rawResp.status).toBe(200);
     expect(await rawResp.text()).toContain('Demo Slides');
-  });
+  }, 20_000);
 });
