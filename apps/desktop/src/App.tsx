@@ -1,0 +1,2559 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Archive,
+  ArchiveRestore,
+  ChevronDown,
+  ChevronRight,
+  CloudDownload,
+  Folder,
+  FolderInput,
+  FolderOpen,
+  FolderPlus,
+  FolderSearch,
+  GitBranch,
+  Layers,
+  MessageSquare,
+  PanelRight,
+  Pencil,
+  Plus,
+  Settings,
+  Sparkles,
+  Trash2,
+} from 'lucide-react';
+import type {
+  ApprovalDecision,
+  ArtifactItem,
+  AttachmentItem,
+  ContextPack,
+  McpServerConfig,
+  NormalizedEvent,
+  PermissionTier,
+  ProviderHealth,
+  ProviderId,
+  ProviderQuota,
+  RunRecord,
+  SessionStrategy,
+  SkillItem,
+  TaskState,
+  UserProfile,
+  VpsProfile,
+  WorkspaceConfig,
+  ResearchGraph,
+  ResearchNode,
+  ResearchNodeStatus,
+  ResearchUpdatedEvent,
+} from '@theteam/shared';
+import { daemonApi, pickLocalFolder, subscribeEvents } from './lib/api';
+import { clampEffortForModel, normalizeModelId } from './lib/modelCatalog';
+import { ArtifactPreviewPane } from './components/ArtifactPreviewPane';
+import { AmbientAuraCanvas } from './components/AmbientAuraCanvas';
+import { ClaudeWebImportModal } from './components/ClaudeWebImportModal';
+import { ContextInspector } from './components/ContextInspector';
+import { AgentAvatar, HeaderQuotaAvatarBar, type MemberConfig } from './components/MemberAvatars';
+import { RoundtableModal } from './components/RoundtableModal';
+import { PRISM_THEMES, SettingsModal, type PrismThemeId, type SettingsTabId } from './components/SettingsModal';
+import { TimelinePanel, type LiveRunView } from './components/TimelinePanel';
+import {
+  ResearchBreadcrumb,
+  ResearchCanvas,
+  ResearchNodeMenu,
+  ResearchSidebarTree,
+} from './components/ResearchTree';
+import { ResearchNodeEditor, type ResearchNodeEditorMode } from './components/ResearchNodeEditor';
+
+type RightTab = 'context' | 'artifacts';
+
+/**
+ * Replays persisted `run_events` back into a `LiveRunView` so switching conversations or refreshing
+ * never loses in-flight thinking streams, intermediate text, tool call timelines, or pending approvals.
+ */
+function hydrateRunFromEvents(record: RunRecord, events: NormalizedEvent[]): LiveRunView {
+  let view: LiveRunView = {
+    record: { ...record },
+    thinking: '',
+    text: '',
+    tools: [],
+    approvals: [],
+    artifacts: [],
+    handoffUpdated: false,
+  };
+
+  for (const ev of events) {
+    switch (ev.type) {
+      case 'run.started':
+        if (ev.sessionId) view.record.sessionId = ev.sessionId;
+        break;
+      case 'thinking.delta':
+        view.thinking += ev.delta;
+        break;
+      case 'text.delta':
+        view.text += ev.delta;
+        break;
+      case 'tool.started':
+        view.tools.push({
+          callId: ev.callId,
+          toolName: ev.toolName,
+          inputSummary: ev.inputSummary,
+          finished: false,
+        });
+        break;
+      case 'tool.finished':
+        view.tools = view.tools.map((t) =>
+          t.callId === ev.callId
+            ? {
+                ...t,
+                finished: true,
+                ok: ev.ok,
+                outputSummary: ev.outputSummary,
+                durationMs: ev.durationMs,
+              }
+            : t,
+        );
+        break;
+      case 'approval.required':
+        view.approvals.push({ request: ev.request });
+        break;
+      case 'approval.resolved':
+        view.approvals = view.approvals.map((a) =>
+          a.request.approvalId === ev.approvalId ? { ...a, decision: ev.decision } : a,
+        );
+        break;
+      case 'artifact.detected':
+        if (!view.artifacts.some((a) => a.id === ev.artifact.id)) {
+          view.artifacts.push(ev.artifact);
+        }
+        break;
+      case 'handoff.extracted':
+        view.handoffUpdated = true;
+        break;
+      case 'usage.updated':
+        view.record.inputTokens = ev.inputTokens ?? view.record.inputTokens;
+        view.record.outputTokens = ev.outputTokens ?? view.record.outputTokens;
+        view.record.cachedTokens = ev.cachedTokens ?? view.record.cachedTokens;
+        view.record.contextTokens = ev.contextTokens ?? view.record.contextTokens;
+        break;
+      case 'run.error':
+        view.error = view.error ? `${view.error}\n${ev.message}` : ev.message;
+        break;
+    }
+  }
+
+  // Prefer final persisted text for completed/imported runs that have no streamed text events
+  if (!view.text && record.finalText) {
+    view.text = record.finalText;
+  }
+  return view;
+}
+
+function loadSavedTheme(): PrismThemeId {
+  try {
+    const val = localStorage.getItem('myharness.prismTheme');
+    if (val === 'obsidian' || val === 'warm-dark' || val === 'daylight' || val === 'alabaster') {
+      return val;
+    }
+  } catch {
+    // ignore
+  }
+  return 'obsidian';
+}
+
+function loadBoolPref(key: string, fallback = true): boolean {
+  try {
+    const val = localStorage.getItem(key);
+    if (val === 'false') return false;
+    if (val === 'true') return true;
+  } catch {
+    // ignore
+  }
+  return fallback;
+}
+
+const DEFAULT_MEMBER_CONFIGS: Record<ProviderId, MemberConfig> = {
+  'claude-vps': { model: '', effort: 'high' },
+  'gemini-local': { model: '', effort: 'high' },
+  'codex-local': { model: '', effort: 'high' },
+};
+
+function sanitizeMemberConfig(pid: ProviderId, cfg?: Partial<MemberConfig>): MemberConfig {
+  const model = normalizeModelId(pid, cfg?.model ?? DEFAULT_MEMBER_CONFIGS[pid].model);
+  const effort = clampEffortForModel(pid, model, cfg?.effort ?? DEFAULT_MEMBER_CONFIGS[pid].effort);
+  return { model, effort };
+}
+
+function loadMemberConfigs(): Record<ProviderId, MemberConfig> {
+  try {
+    const raw = localStorage.getItem('myharness.memberConfigs');
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<Record<ProviderId, MemberConfig>>;
+      return {
+        'claude-vps': sanitizeMemberConfig('claude-vps', parsed['claude-vps']),
+        'gemini-local': sanitizeMemberConfig('gemini-local', parsed['gemini-local']),
+        'codex-local': sanitizeMemberConfig('codex-local', parsed['codex-local']),
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return DEFAULT_MEMBER_CONFIGS;
+}
+
+function makeDefaultQuotas(): Record<ProviderId, ProviderQuota> {
+  const now = new Date().toISOString();
+  return {
+    'claude-vps': { provider: 'claude-vps', remainingPct: null, source: 'unavailable', updatedAt: now },
+    'gemini-local': { provider: 'gemini-local', remainingPct: null, source: 'unavailable', updatedAt: now },
+    'codex-local': { provider: 'codex-local', remainingPct: null, source: 'unavailable', updatedAt: now },
+  };
+}
+
+function loadNumPref(key: string, fallback: number, min: number, max: number): number {
+  try {
+    const raw = Number(localStorage.getItem(key));
+    if (Number.isFinite(raw) && raw >= min && raw <= max) return Math.round(raw);
+  } catch {
+    // ignore
+  }
+  return fallback;
+}
+
+export function App() {
+  const [theme, setTheme] = useState<PrismThemeId>(loadSavedTheme);
+  const [chatFontSize, setChatFontSize] = useState<number>(() =>
+    loadNumPref('myharness.chatFontSize', 15, 12, 20),
+  );
+  const [userProfile, setUserProfile] = useState<UserProfile>({
+    displayName: '',
+    avatarPreset: 'prism-blue',
+  });
+  const [showMascots, setShowMascots] = useState<boolean>(() => loadBoolPref('myharness.showMascots', true));
+  const [showAura, setShowAura] = useState<boolean>(() => loadBoolPref('myharness.showAura', true));
+  const [smoothCaret, setSmoothCaret] = useState<boolean>(() => loadBoolPref('myharness.smoothCaret', true));
+  const [leftSidebarWidth, setLeftSidebarWidth] = useState<number>(() =>
+    loadNumPref('myharness.leftSidebarWidth', 268, 200, 560),
+  );
+  const [rightDrawerWidth, setRightDrawerWidth] = useState<number>(() =>
+    loadNumPref('myharness.rightDrawerWidth', 440, 300, 780),
+  );
+  const [resizingPane, setResizingPane] = useState<'left' | 'right' | null>(null);
+
+  const [daemonConnected, setDaemonConnected] = useState(false);
+  const [workspaces, setWorkspaces] = useState<WorkspaceConfig[]>([]);
+  const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(null);
+  const [tasksByWorkspace, setTasksByWorkspace] = useState<Record<string, TaskState[]>>({});
+  const [researchGraphs, setResearchGraphs] = useState<Record<string, ResearchGraph>>({});
+  const [researchViews, setResearchViews] = useState<Record<string, 'chat' | 'research'>>({});
+  const [researchCanvasOpen, setResearchCanvasOpen] = useState(false);
+  const [researchNodeMenu, setResearchNodeMenu] = useState<{ x: number; y: number; node: ResearchNode } | null>(null);
+  const [researchNodeEditor, setResearchNodeEditor] = useState<{ workspaceId: string; mode: ResearchNodeEditorMode } | null>(null);
+  const [workspaceContextMenu, setWorkspaceContextMenu] = useState<{
+    x: number;
+    y: number;
+    workspace: WorkspaceConfig;
+  } | null>(null);
+  const [expandedWsIds, setExpandedWsIds] = useState<Record<string, boolean>>({});
+  const [expandedArchiveIds, setExpandedArchiveIds] = useState<Record<string, boolean>>({});
+  const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
+  const [pendingResearchNodeId, setPendingResearchNodeId] = useState<string | null>(null);
+  const [renamingTaskId, setRenamingTaskId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [taskContextMenu, setTaskContextMenu] = useState<{
+    x: number;
+    y: number;
+    wsId: string;
+    task: TaskState;
+    showMoveList?: boolean;
+    showNodeList?: boolean;
+  } | null>(null);
+  const [skills, setSkills] = useState<SkillItem[]>([]);
+  const [vpsProfiles, setVpsProfiles] = useState<VpsProfile[]>([]);
+  const [providerHealth, setProviderHealth] = useState<ProviderHealth[]>([]);
+  const [providerQuotas, setProviderQuotas] = useState<Record<ProviderId, ProviderQuota>>(makeDefaultQuotas);
+
+  // Composer & per-member model/effort controls
+  const [provider, setProvider] = useState<ProviderId>('claude-vps');
+  const [memberConfigs, setMemberConfigs] = useState<Record<ProviderId, MemberConfig>>(loadMemberConfigs);
+  const [permission, setPermission] = useState<PermissionTier>('guided');
+  const [sessionStrategy, setSessionStrategy] = useState<SessionStrategy>('resume');
+  const [requireHandoff, setRequireHandoff] = useState(true);
+  const [disabledContextIds, setDisabledContextIds] = useState<Set<string>>(new Set());
+  const [extraFiles, setExtraFiles] = useState<string[]>([]);
+  const [includeGitDiff, setIncludeGitDiff] = useState(false);
+  const [contextPack, setContextPack] = useState<ContextPack | null>(null);
+
+  // Timeline & Artifacts (dynamically paginated to keep memory low on long chats)
+  const [runs, setRuns] = useState<LiveRunView[]>([]);
+  const [runsTotalCount, setRunsTotalCount] = useState(0);
+  const [runsHasMore, setRunsHasMore] = useState(false);
+  const [runsOldestSeq, setRunsOldestSeq] = useState<number | undefined>(undefined);
+  const [loadingMoreRuns, setLoadingMoreRuns] = useState(false);
+  const [artifacts, setArtifacts] = useState<ArtifactItem[]>([]);
+  const [selectedArtifact, setSelectedArtifact] = useState<ArtifactItem | null>(null);
+  const [rightTab, setRightTab] = useState<RightTab>('context');
+  const [rightOpen, setRightOpen] = useState(false);
+
+  // Modals & MCP
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTabId>('appearance');
+  const [mcpServers, setMcpServers] = useState<McpServerConfig[]>([]);
+  const [importOpen, setImportOpen] = useState(false);
+  const [roundtableOpen, setRoundtableOpen] = useState(false);
+  const [roundtableDraft, setRoundtableDraft] = useState('');
+  const [newWsModal, setNewWsModal] = useState(false);
+  const [newWsName, setNewWsName] = useState('');
+  const [newWsPath, setNewWsPath] = useState('');
+  const [pickingFolder, setPickingFolder] = useState(false);
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-prism-theme', theme);
+    try {
+      localStorage.setItem('myharness.prismTheme', theme);
+    } catch {
+      // ignore
+    }
+  }, [theme]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('myharness.showMascots', String(showMascots));
+      localStorage.setItem('myharness.showAura', String(showAura));
+      localStorage.setItem('myharness.smoothCaret', String(smoothCaret));
+    } catch {
+      // ignore
+    }
+  }, [showMascots, showAura, smoothCaret]);
+
+  useEffect(() => {
+    document.documentElement.style.setProperty('--chat-font-size', `${chatFontSize}px`);
+    try {
+      localStorage.setItem('myharness.chatFontSize', String(chatFontSize));
+    } catch {
+      // ignore
+    }
+  }, [chatFontSize]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('myharness.leftSidebarWidth', String(leftSidebarWidth));
+      localStorage.setItem('myharness.rightDrawerWidth', String(rightDrawerWidth));
+    } catch {
+      // ignore
+    }
+  }, [leftSidebarWidth, rightDrawerWidth]);
+
+  useEffect(() => {
+    const onResize = () => {
+      const vw = window.innerWidth;
+      const minCenter = 420;
+      setLeftSidebarWidth((curLeft) => {
+        const rightUsed = rightOpen ? rightDrawerWidth : 0;
+        const maxLeft = Math.max(200, Math.min(560, vw - rightUsed - minCenter));
+        return curLeft > maxLeft ? maxLeft : curLeft;
+      });
+      if (rightOpen) {
+        setRightDrawerWidth((curRight) => {
+          const maxRight = Math.max(300, Math.min(780, vw - leftSidebarWidth - minCenter));
+          return curRight > maxRight ? maxRight : curRight;
+        });
+      }
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [leftSidebarWidth, rightDrawerWidth, rightOpen]);
+
+  useEffect(() => {
+    if (!resizingPane) return;
+    const prevCursor = document.body.style.cursor;
+    const prevUserSelect = document.body.style.userSelect;
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+
+    const onMouseMove = (e: MouseEvent) => {
+      const vw = window.innerWidth;
+      const minCenter = 420;
+      if (resizingPane === 'left') {
+        const rightUsed = rightOpen ? rightDrawerWidth : 0;
+        const maxLeft = Math.max(220, Math.min(560, vw - rightUsed - minCenter));
+        setLeftSidebarWidth(Math.max(200, Math.min(maxLeft, Math.round(e.clientX))));
+      } else {
+        const maxRight = Math.max(300, Math.min(780, vw - leftSidebarWidth - minCenter));
+        setRightDrawerWidth(Math.max(300, Math.min(maxRight, Math.round(vw - e.clientX))));
+      }
+    };
+    const onMouseUp = () => setResizingPane(null);
+
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
+    return () => {
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevUserSelect;
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+    };
+  }, [resizingPane, leftSidebarWidth, rightDrawerWidth, rightOpen]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('myharness.memberConfigs', JSON.stringify(memberConfigs));
+    } catch {
+      // ignore
+    }
+  }, [memberConfigs]);
+
+  const activeWorkspace = workspaces.find((w) => w.id === activeWorkspaceId) ?? null;
+  const activeTasks = activeWorkspaceId ? (tasksByWorkspace[activeWorkspaceId] ?? []) : [];
+  const activeTask = activeTasks.find((t) => t.id === activeTaskId) ?? null;
+  const activeResearchGraph = activeWorkspaceId ? researchGraphs[activeWorkspaceId] ?? null : null;
+  const pendingResearchNode =
+    !activeTask && activeResearchGraph?.enabled && pendingResearchNodeId
+      ? activeResearchGraph.nodes.find((n) => n.id === pendingResearchNodeId) ?? null
+      : null;
+  const activeResearchNode =
+    activeResearchGraph?.enabled && activeTask?.nodeId
+      ? activeResearchGraph.nodes.find((n) => n.id === activeTask.nodeId) ?? null
+      : pendingResearchNode;
+
+  const activeWorkspaceIdRef = useRef<string | null>(null);
+  const activeTaskNodeIdRef = useRef<string | null>(null);
+  const pendingResearchNodeRef = useRef<{ wsId: string; nodeId: string } | null>(null);
+  activeWorkspaceIdRef.current = activeWorkspaceId;
+  activeTaskNodeIdRef.current = activeTask?.nodeId ?? pendingResearchNode?.id ?? null;
+
+  const refreshResearchGraph = useCallback(async (wsId: string) => {
+    try {
+      const { graph } = await daemonApi.getResearchGraph(wsId);
+      setResearchGraphs((prev) => ({ ...prev, [wsId]: graph }));
+      return graph;
+    } catch {
+      return null;
+    }
+  }, []);
+
+
+  const refreshMcpServers = useCallback(async () => {
+    try {
+      const res = await daemonApi.listMcpServers();
+      setMcpServers(res.servers);
+    } catch {
+      // ignore while daemon boots
+    }
+  }, []);
+
+  const handleSaveUserProfile = useCallback(async (patch: Partial<UserProfile>) => {
+    const { profile } = await daemonApi.saveUserProfile(patch);
+    setUserProfile(profile);
+    return profile;
+  }, []);
+
+  const handleRefreshQuotas = useCallback(async (force = false) => {
+    try {
+      const quotaRes = await daemonApi.providersQuotas(force);
+      setProviderQuotas((prev) => {
+        const next = { ...prev };
+        for (const q of quotaRes.quotas) {
+          next[q.provider] = q;
+        }
+        return next;
+      });
+    } catch {
+      // ignore transient network errors
+    }
+  }, []);
+
+  const handleConsumeResetCredit = useCallback(async (pid: ProviderId, creditId?: string) => {
+    if (pid !== 'codex-local') {
+      throw new Error('当前仅 Codex 账户提供额度重置卡接口');
+    }
+    const res = await daemonApi.consumeCodexResetCredit(creditId);
+    if (res.quota) {
+      setProviderQuotas((prev) => ({ ...prev, [res.quota!.provider]: res.quota! }));
+    } else {
+      await handleRefreshQuotas(true);
+    }
+    return res;
+  }, [handleRefreshQuotas]);
+
+  const handleToggleMcpServer = useCallback(async (srv: McpServerConfig) => {
+    await daemonApi.saveMcpServer({ ...srv, enabled: !srv.enabled });
+    await refreshMcpServers();
+  }, [refreshMcpServers]);
+
+  const refreshGlobal = useCallback(async () => {
+    try {
+      const [wsRes, vpsRes, healthRes, quotaRes, mcpRes, profileRes] = await Promise.all([
+        daemonApi.listWorkspaces(),
+        daemonApi.listVpsProfiles(),
+        daemonApi.providersHealth(activeWorkspaceId ?? undefined),
+        daemonApi.providersQuotas(),
+        daemonApi.listMcpServers().catch(() => ({ servers: [] as McpServerConfig[] })),
+        daemonApi.getUserProfile().catch(() => ({ profile: { displayName: '', avatarPreset: 'prism-blue' } as UserProfile })),
+      ]);
+      setWorkspaces(wsRes.workspaces);
+      setVpsProfiles(vpsRes.profiles);
+      setProviderHealth(healthRes.providers);
+      setMcpServers(mcpRes.servers);
+      setUserProfile(profileRes.profile);
+      setProviderQuotas((prev) => {
+        const next = { ...prev };
+        for (const q of quotaRes.quotas) {
+          next[q.provider] = q;
+        }
+        return next;
+      });
+
+      // Load task lists for all projects so the Antigravity/Claude Code project folder tree renders immediately
+      const taskPairs = await Promise.all(
+        wsRes.workspaces.map(async (w) => {
+          const r = await daemonApi.listTasks(w.id).catch(() => ({ tasks: [] as TaskState[] }));
+          return [w.id, r.tasks] as const;
+        }),
+      );
+      const map: Record<string, TaskState[]> = {};
+      for (const [wid, list] of taskPairs) {
+        map[wid] = list;
+      }
+      setTasksByWorkspace(map);
+
+      // Preload research graphs for workspaces that have research mode enabled
+      const researchWorkspaces = wsRes.workspaces.filter((w) => w.researchEnabled);
+      if (researchWorkspaces.length > 0) {
+        const graphPairs = await Promise.all(
+          researchWorkspaces.map(async (w) => {
+            const g = await daemonApi.getResearchGraph(w.id).catch(() => null);
+            return [w.id, g?.graph ?? null] as const;
+          }),
+        );
+        setResearchGraphs((prev) => {
+          const next = { ...prev };
+          for (const [wid, graph] of graphPairs) {
+            if (graph) next[wid] = graph;
+          }
+          return next;
+        });
+      }
+
+      setExpandedWsIds((prev) => {
+        const next = { ...prev };
+        for (const w of wsRes.workspaces) {
+          if (next[w.id] === undefined) next[w.id] = true;
+        }
+        return next;
+      });
+
+      if (!activeWorkspaceId && wsRes.workspaces.length > 0) {
+        const firstId = wsRes.workspaces[0].id;
+        setActiveWorkspaceId(firstId);
+        if (map[firstId]?.[0]) {
+          setActiveTaskId(map[firstId][0].id);
+        }
+      }
+    } catch {
+      // Daemon might still be booting
+    }
+  }, [activeWorkspaceId]);
+
+  useEffect(() => {
+    void refreshGlobal();
+  }, [refreshGlobal]);
+
+  const refreshSkills = useCallback(async () => {
+    try {
+      const res = await daemonApi.listSkills(activeWorkspaceId ?? undefined);
+      setSkills(res.skills);
+    } catch {
+      // ignore if daemon booting
+    }
+  }, [activeWorkspaceId]);
+
+  useEffect(() => {
+    void refreshSkills();
+  }, [refreshSkills]);
+
+  const refreshWorkspaceData = useCallback(async (wsId: string) => {
+    const [taskRes, artRes] = await Promise.all([
+      daemonApi.listTasks(wsId),
+      daemonApi.listArtifacts(wsId),
+    ]);
+    setTasksByWorkspace((prev) => ({ ...prev, [wsId]: taskRes.tasks }));
+    setArtifacts(artRes.artifacts);
+    setActiveTaskId((prev) => {
+      if (pendingResearchNodeRef.current?.wsId === wsId) {
+        return prev && taskRes.tasks.some((t) => t.id === prev) ? prev : null;
+      }
+      return prev && taskRes.tasks.some((t) => t.id === prev) ? prev : taskRes.tasks[0]?.id ?? null;
+    });
+  }, []);
+
+  const handleOpenResearchNode = useCallback(
+    async (node: ResearchNode) => {
+      setResearchCanvasOpen(false);
+      setResearchViews((prev) => ({ ...prev, [node.workspaceId]: 'research' }));
+      const existingTasks = tasksByWorkspace[node.workspaceId] ?? [];
+      const boundTask = existingTasks.find((t) => t.nodeId === node.id);
+      if (boundTask) {
+        pendingResearchNodeRef.current = null;
+        setPendingResearchNodeId(null);
+        setActiveWorkspaceId(node.workspaceId);
+        setActiveTaskId(boundTask.id);
+        return;
+      }
+      // Lazy materialization: preview unbound research nodes without spawning empty DB tasks!
+      // A real task is created automatically only when the user actually sends a message.
+      pendingResearchNodeRef.current = { wsId: node.workspaceId, nodeId: node.id };
+      setPendingResearchNodeId(node.id);
+      setActiveWorkspaceId(node.workspaceId);
+      setActiveTaskId(null);
+      setRuns([]);
+      setRunsTotalCount(0);
+      setRunsHasMore(false);
+      setContextPack(null);
+    },
+    [tasksByWorkspace],
+  );
+
+  useEffect(() => {
+    setResearchCanvasOpen(false);
+    if (pendingResearchNodeRef.current && pendingResearchNodeRef.current.wsId !== activeWorkspaceId) {
+      pendingResearchNodeRef.current = null;
+      setPendingResearchNodeId(null);
+    }
+    if (activeWorkspaceId) {
+      void refreshWorkspaceData(activeWorkspaceId);
+      void refreshResearchGraph(activeWorkspaceId);
+    } else {
+      setActiveTaskId(null);
+      setArtifacts([]);
+    }
+  }, [activeWorkspaceId, refreshResearchGraph, refreshWorkspaceData]);
+
+  const refreshContextPack = useCallback(async () => {
+    if (!activeTaskId) {
+      setContextPack(null);
+      return;
+    }
+    const overrides = Array.from(disabledContextIds).map((id) => ({ id, enabled: false }));
+    try {
+      const { pack } = await daemonApi.buildContextPack(activeTaskId, {
+        overrides,
+        extraFilePaths: extraFiles,
+        includeGitDiff,
+      });
+      setContextPack(pack);
+    } catch {
+      setContextPack(null);
+    }
+  }, [activeTaskId, disabledContextIds, extraFiles, includeGitDiff]);
+
+  useEffect(() => {
+    void refreshContextPack();
+  }, [refreshContextPack]);
+
+  const taskLoadSeqRef = useRef(0);
+
+  const loadTaskRuns = useCallback(async (taskId: string) => {
+    const seq = ++taskLoadSeqRef.current;
+    const page = await daemonApi.listRuns(taskId, { limit: 12 });
+    if (seq !== taskLoadSeqRef.current) return;
+
+    // Replay persisted events for ALL running runs + the latest 6 runs so switching tasks
+    // or refreshing never drops in-flight thinking/text/tool cards or recent process history.
+    const hydrateIds = new Set<string>();
+    for (const rec of page.runs) {
+      if (rec.status === 'running') hydrateIds.add(rec.id);
+    }
+    for (const rec of page.runs.slice(-6)) {
+      hydrateIds.add(rec.id);
+    }
+
+    const eventEntries = await Promise.all(
+      Array.from(hydrateIds).map(async (rid) => {
+        try {
+          const { events } = await daemonApi.listRunEvents(rid);
+          return [rid, events] as const;
+        } catch {
+          return [rid, [] as NormalizedEvent[]] as const;
+        }
+      }),
+    );
+    if (seq !== taskLoadSeqRef.current) return;
+
+    const eventsById = new Map<string, NormalizedEvent[]>(eventEntries);
+    setRunsTotalCount(page.totalCount);
+    setRunsHasMore(page.hasMore);
+    setRunsOldestSeq(page.oldestSeq);
+    setRuns(
+      page.runs.map((rec) => {
+        const evs = eventsById.get(rec.id);
+        if (evs && evs.length > 0) {
+          return hydrateRunFromEvents(rec, evs);
+        }
+        return {
+          record: rec,
+          thinking: '',
+          text: rec.finalText,
+          tools: [],
+          approvals: [],
+          artifacts: [],
+          handoffUpdated: false,
+        };
+      }),
+    );
+  }, []);
+
+  const handleLoadEarlierRuns = useCallback(async () => {
+    if (!activeTaskId || !runsHasMore || loadingMoreRuns || runsOldestSeq === undefined) return;
+    setLoadingMoreRuns(true);
+    try {
+      const page = await daemonApi.listRuns(activeTaskId, { limit: 12, beforeSeq: runsOldestSeq });
+      setRunsTotalCount(page.totalCount);
+      setRunsHasMore(page.hasMore);
+      setRunsOldestSeq(page.oldestSeq);
+      setRuns((prev) => {
+        const existing = new Set(prev.map((r) => r.record.id));
+        const older: LiveRunView[] = page.runs
+          .filter((rec) => !existing.has(rec.id))
+          .map((rec) => ({
+            record: rec,
+            thinking: '',
+            text: rec.finalText,
+            tools: [],
+            approvals: [],
+            artifacts: [],
+            handoffUpdated: false,
+          }));
+        return [...older, ...prev];
+      });
+    } finally {
+      setLoadingMoreRuns(false);
+    }
+  }, [activeTaskId, runsHasMore, loadingMoreRuns, runsOldestSeq]);
+
+  useEffect(() => {
+    if (activeTaskId) {
+      void loadTaskRuns(activeTaskId);
+    } else {
+      setRuns([]);
+      setRunsTotalCount(0);
+      setRunsHasMore(false);
+      setRunsOldestSeq(undefined);
+    }
+  }, [activeTaskId, loadTaskRuns]);
+
+  // Live WebSocket subscription
+  useEffect(() => {
+    return subscribeEvents(
+      (ev: NormalizedEvent) => {
+        if (ev.type === 'quota.updated') {
+          setProviderQuotas((prev) => {
+            const cur = prev[ev.quota.provider];
+            const merged =
+              ev.quota.resetCreditsAvailable === undefined &&
+              ev.quota.resetCredits === undefined &&
+              (cur?.resetCreditsAvailable !== undefined || cur?.resetCredits !== undefined)
+                ? {
+                    ...ev.quota,
+                    resetCreditsAvailable: cur.resetCreditsAvailable,
+                    resetCredits: cur.resetCredits,
+                  }
+                : ev.quota;
+            return { ...prev, [ev.quota.provider]: merged };
+          });
+          return;
+        }
+        if (ev.type === 'run.created') {
+          if (ev.record.taskId !== activeTaskId) return;
+          setRuns((prev) => {
+            if (prev.some((r) => r.record.id === ev.record.id)) return prev;
+            setRunsTotalCount((c) => c + 1);
+            return [
+              ...prev,
+              {
+                record: ev.record,
+                thinking: '',
+                text: ev.record.finalText || '',
+                tools: [],
+                approvals: [],
+                artifacts: [],
+                handoffUpdated: false,
+              },
+            ];
+          });
+          return;
+        }
+        setRuns((prev) =>
+          prev.map((item) => {
+            if (item.record.id !== ev.runId) return item;
+            switch (ev.type) {
+              case 'run.started':
+                return {
+                  ...item,
+                  record: { ...item.record, sessionId: ev.sessionId ?? item.record.sessionId },
+                };
+              case 'text.delta':
+                return { ...item, text: item.text + ev.delta };
+              case 'thinking.delta':
+                return { ...item, thinking: item.thinking + ev.delta };
+              case 'tool.started':
+                return {
+                  ...item,
+                  tools: [
+                    ...item.tools,
+                    {
+                      callId: ev.callId,
+                      toolName: ev.toolName,
+                      inputSummary: ev.inputSummary,
+                      finished: false,
+                    },
+                  ],
+                };
+              case 'tool.finished':
+                return {
+                  ...item,
+                  tools: item.tools.map((t) =>
+                    t.callId === ev.callId
+                      ? {
+                          ...t,
+                          finished: true,
+                          ok: ev.ok,
+                          outputSummary: ev.outputSummary,
+                          durationMs: ev.durationMs,
+                        }
+                      : t,
+                  ),
+                };
+              case 'approval.required':
+                return {
+                  ...item,
+                  approvals: [...item.approvals, { request: ev.request }],
+                };
+              case 'approval.resolved':
+                return {
+                  ...item,
+                  approvals: item.approvals.map((a) =>
+                    a.request.approvalId === ev.approvalId ? { ...a, decision: ev.decision } : a,
+                  ),
+                };
+              case 'artifact.detected':
+                setArtifacts((arts) => [ev.artifact, ...arts.filter((a) => a.id !== ev.artifact.id)]);
+                return {
+                  ...item,
+                  artifacts: [...item.artifacts, ev.artifact],
+                };
+              case 'handoff.extracted':
+                void refreshContextPack();
+                return { ...item, handoffUpdated: true };
+              case 'usage.updated':
+                return {
+                  ...item,
+                  record: {
+                    ...item.record,
+                    inputTokens: ev.inputTokens ?? item.record.inputTokens,
+                    outputTokens: ev.outputTokens ?? item.record.outputTokens,
+                    cachedTokens: ev.cachedTokens ?? item.record.cachedTokens,
+                    contextTokens: ev.contextTokens ?? item.record.contextTokens,
+                  },
+                };
+              case 'run.error':
+                return { ...item, error: item.error ? `${item.error}\n${ev.message}` : ev.message };
+              case 'run.completed':
+                return {
+                  ...item,
+                  record: {
+                    ...item.record,
+                    status: ev.exitCode === 0 ? 'completed' : ev.exitCode === 130 ? 'aborted' : 'error',
+                    sessionId: ev.sessionId ?? item.record.sessionId,
+                    finishedAt: new Date(ev.ts).toISOString(),
+                  },
+                };
+              default:
+                return item;
+            }
+          }),
+        );
+      },
+      (connected) => {
+        setDaemonConnected(connected);
+        if (connected) void refreshGlobal();
+      },
+      (ev: ResearchUpdatedEvent) => {
+        const ws = ev.workspaceId ?? activeWorkspaceIdRef.current;
+        if (ws) {
+          void refreshResearchGraph(ws);
+          void daemonApi
+            .listTasks(ws)
+            .then(({ tasks }) => {
+              setTasksByWorkspace((prev) => ({ ...prev, [ws]: tasks }));
+            })
+            .catch(() => {});
+        }
+        if (activeTaskNodeIdRef.current) {
+          void refreshContextPack();
+        }
+      },
+    );
+  }, [activeTaskId, refreshContextPack, refreshGlobal, refreshResearchGraph]);
+
+  const handlePickFolder = async () => {
+    setPickingFolder(true);
+    try {
+      const selected = await pickLocalFolder();
+      if (selected) {
+        setNewWsPath(selected);
+        if (!newWsName.trim()) {
+          const base = selected.split(/[\\/]/).filter(Boolean).pop();
+          if (base) setNewWsName(base);
+        }
+      }
+    } finally {
+      setPickingFolder(false);
+    }
+  };
+
+  const handleCreateWorkspace = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newWsPath.trim()) return;
+    const { workspace } = await daemonApi.createWorkspace({
+      name: newWsName.trim() || newWsPath.split(/[\\/]/).filter(Boolean).pop() || 'Project',
+      rootPath: newWsPath.trim(),
+      vpsProfileId: vpsProfiles[0]?.id,
+    });
+    const { task } = await daemonApi.createTask(workspace.id, { title: '新对话' });
+    setNewWsModal(false);
+    setNewWsName('');
+    setNewWsPath('');
+    setExpandedWsIds((prev) => ({ ...prev, [workspace.id]: true }));
+    await refreshGlobal();
+    setActiveWorkspaceId(workspace.id);
+    setActiveTaskId(task.id);
+  };
+
+  const handleCreateQuickTask = async (wsId?: string) => {
+    const targetWsId = wsId ?? activeWorkspaceId;
+    if (!targetWsId) {
+      setNewWsModal(true);
+      return;
+    }
+    const { task } = await daemonApi.createTask(targetWsId, { title: '新对话' });
+    pendingResearchNodeRef.current = null;
+    setPendingResearchNodeId(null);
+    setExpandedWsIds((prev) => ({ ...prev, [targetWsId]: true }));
+    setActiveWorkspaceId(targetWsId);
+    await refreshWorkspaceData(targetWsId);
+    setActiveTaskId(task.id);
+  };
+
+  const handleRenameTaskSubmit = async (wsId: string, taskId: string) => {
+    const clean = renameDraft.trim();
+    setRenamingTaskId(null);
+    if (!clean) return;
+    await daemonApi.renameTask(taskId, clean);
+    await refreshWorkspaceData(wsId);
+  };
+
+  const handleDeleteTask = async (wsId: string, taskId: string) => {
+    await daemonApi.deleteTask(taskId);
+    const { tasks: nextTasks } = await daemonApi.listTasks(wsId);
+    setTasksByWorkspace((prev) => ({ ...prev, [wsId]: nextTasks }));
+    if (activeTaskId === taskId) {
+      setActiveTaskId(nextTasks.find((t) => t.status === 'active')?.id ?? nextTasks[0]?.id ?? null);
+    }
+  };
+
+  const handleToggleArchiveTask = async (wsId: string, task: TaskState) => {
+    const nextStatus = task.status === 'archived' ? 'active' : 'archived';
+    await daemonApi.updateTask(task.id, { status: nextStatus });
+    const { tasks: nextTasks } = await daemonApi.listTasks(wsId);
+    setTasksByWorkspace((prev) => ({ ...prev, [wsId]: nextTasks }));
+    if (nextStatus === 'archived' && activeTaskId === task.id) {
+      setActiveTaskId(nextTasks.find((t) => t.status === 'active')?.id ?? null);
+    }
+  };
+
+  const handleMoveTaskToWorkspace = async (sourceWsId: string, taskId: string, targetWsId: string) => {
+    if (sourceWsId === targetWsId) return;
+    await daemonApi.updateTask(taskId, { workspaceId: targetWsId });
+    const [srcRes, dstRes] = await Promise.all([
+      daemonApi.listTasks(sourceWsId),
+      daemonApi.listTasks(targetWsId),
+    ]);
+    setTasksByWorkspace((prev) => ({
+      ...prev,
+      [sourceWsId]: srcRes.tasks,
+      [targetWsId]: dstRes.tasks,
+    }));
+    setExpandedWsIds((prev) => ({ ...prev, [targetWsId]: true }));
+    if (activeTaskId === taskId) {
+      setActiveWorkspaceId(targetWsId);
+    }
+    await Promise.all([refreshResearchGraph(sourceWsId), refreshResearchGraph(targetWsId)]);
+    if (activeTaskId === taskId) {
+      void refreshContextPack();
+    }
+  };
+
+  const handleToggleResearchMode = useCallback(
+    async (ws: WorkspaceConfig, forceEnabled?: boolean) => {
+      const currentEnabled = researchGraphs[ws.id]?.enabled ?? Boolean(ws.researchEnabled);
+      const nextEnabled = forceEnabled ?? !currentEnabled;
+      await daemonApi.setResearchEnabled(ws.id, nextEnabled);
+      await refreshResearchGraph(ws.id);
+      if (nextEnabled) {
+        setExpandedWsIds((prev) => ({ ...prev, [ws.id]: true }));
+        setResearchViews((prev) => ({ ...prev, [ws.id]: 'research' }));
+        setActiveWorkspaceId(ws.id);
+      } else {
+        setResearchViews((prev) => ({ ...prev, [ws.id]: 'chat' }));
+        if (activeWorkspaceIdRef.current === ws.id) {
+          setResearchCanvasOpen(false);
+        }
+      }
+      void refreshGlobal();
+      if (activeWorkspaceIdRef.current === ws.id) {
+        void refreshContextPack();
+      }
+    },
+    [refreshContextPack, refreshGlobal, refreshResearchGraph, researchGraphs],
+  );
+
+  const handleSetResearchNodeStatus = useCallback(
+    async (node: ResearchNode, status: ResearchNodeStatus) => {
+      await daemonApi.updateResearchNode(node.id, { status });
+      await Promise.all([refreshResearchGraph(node.workspaceId), refreshContextPack()]);
+    },
+    [refreshContextPack, refreshResearchGraph],
+  );
+
+  const handleRejectResearchNode = useCallback(
+    async (node: ResearchNode) => {
+      await daemonApi.updateResearchNode(node.id, { status: 'rejected' });
+      const graph = await refreshResearchGraph(node.workspaceId);
+      if ((graph?.nodeTasks[node.id]?.length ?? 0) > 0) {
+        void daemonApi.draftResearchNode(node.id, 'tombstone', provider).catch(() => {
+          // Node without conversation returns 400; ignore silently.
+        });
+      }
+      await refreshContextPack();
+      setResearchNodeEditor({
+        workspaceId: node.workspaceId,
+        mode: { type: 'edit', nodeId: node.id },
+      });
+    },
+    [provider, refreshContextPack, refreshResearchGraph],
+  );
+
+  const handleMergeResearchNodes = useCallback(
+    async (fromNode: ResearchNode, targetId: string) => {
+      try {
+        await daemonApi.addResearchEdge(fromNode.id, targetId);
+        await Promise.all([refreshResearchGraph(fromNode.workspaceId), refreshContextPack()]);
+      } catch (err) {
+        window.alert(err instanceof Error ? err.message : '汇合连边失败');
+      }
+    },
+    [refreshContextPack, refreshResearchGraph],
+  );
+
+  const handlePublishResearchCard = useCallback(
+    async (node: ResearchNode) => {
+      await daemonApi.publishResearchCard(node.id);
+      await Promise.all([refreshResearchGraph(node.workspaceId), refreshContextPack()]);
+    },
+    [refreshContextPack, refreshResearchGraph],
+  );
+
+  const handleDeleteResearchNode = useCallback(
+    async (node: ResearchNode) => {
+      try {
+        await daemonApi.deleteResearchNode(node.id);
+        await Promise.all([
+          refreshResearchGraph(node.workspaceId),
+          refreshWorkspaceData(node.workspaceId),
+          refreshContextPack(),
+        ]);
+      } catch (err) {
+        window.alert(err instanceof Error ? err.message : '删除节点失败');
+      }
+    },
+    [refreshContextPack, refreshResearchGraph, refreshWorkspaceData],
+  );
+
+  const handleSetTaskResearchNode = useCallback(
+    async (wsId: string, taskId: string, nodeId: string | null) => {
+      await daemonApi.setTaskNode(taskId, nodeId);
+      await Promise.all([
+        refreshWorkspaceData(wsId),
+        refreshResearchGraph(wsId),
+        refreshContextPack(),
+      ]);
+    },
+    [refreshContextPack, refreshResearchGraph, refreshWorkspaceData],
+  );
+
+  const handleDeleteWorkspace = async (wsId: string) => {
+    await daemonApi.deleteWorkspace(wsId);
+    await refreshGlobal();
+    if (activeWorkspaceId === wsId) {
+      const remaining = workspaces.filter((w) => w.id !== wsId);
+      setActiveWorkspaceId(remaining[0]?.id ?? null);
+    }
+  };
+
+  const handleUpdateMemberConfig = (pid: ProviderId, patch: Partial<MemberConfig>) => {
+    setMemberConfigs((prev) => {
+      const current = prev[pid];
+      const nextModel = patch.model !== undefined ? normalizeModelId(pid, patch.model) : current.model;
+      const requestedEffort = 'effort' in patch ? patch.effort : current.effort;
+      const nextEffort = clampEffortForModel(pid, nextModel, requestedEffort);
+      return {
+        ...prev,
+        [pid]: { model: nextModel, effort: nextEffort },
+      };
+    });
+  };
+
+  const ensureActiveTaskId = async (): Promise<string | null> => {
+    if (activeTaskId) return activeTaskId;
+    if (pendingResearchNodeId) {
+      const { task } = await daemonApi.openResearchNodeTask(pendingResearchNodeId);
+      pendingResearchNodeRef.current = null;
+      setPendingResearchNodeId(null);
+      setActiveTaskId(task.id);
+      await refreshWorkspaceData(task.workspaceId);
+      return task.id;
+    }
+    return null;
+  };
+
+  const handleSend = async (
+    userMessage: string,
+    targetProviders: ProviderId[],
+    attachments?: AttachmentItem[],
+    skillNames?: string[],
+  ) => {
+    const targetTaskId = await ensureActiveTaskId();
+    if (!activeWorkspaceId || !targetTaskId) return;
+    const targets = targetProviders.length > 0 ? targetProviders : [provider];
+    const overrides = [
+      ...Array.from(disabledContextIds).map((id) => ({ id, enabled: false })),
+      { id: 'git-diff', enabled: includeGitDiff },
+    ];
+
+    const startedRuns: Array<LiveRunView> = await Promise.all(
+      targets.map(async (chosen) => {
+        const cfg = memberConfigs[chosen];
+        const { run } = await daemonApi.startRun({
+          workspaceId: activeWorkspaceId,
+          taskId: targetTaskId,
+          provider: chosen,
+          model: cfg.model.trim() || undefined,
+          effort: cfg.effort,
+          permission,
+          sessionStrategy,
+          userMessage,
+          attachments,
+          skillNames,
+          contextOverrides: overrides,
+          extraFilePaths: extraFiles,
+          requireStructuredHandoff: requireHandoff,
+        });
+        return {
+          record: run,
+          thinking: '',
+          text: '',
+          tools: [],
+          approvals: [],
+          artifacts: [],
+          handoffUpdated: false,
+        };
+      }),
+    );
+
+    // Refresh task title if backend auto-titled "新对话" / "默认任务" from the first message
+    if (activeTask && (activeTask.title === '新对话' || activeTask.title === '默认任务')) {
+      void daemonApi.listTasks(activeWorkspaceId).then(({ tasks: updated }) => {
+        setTasksByWorkspace((prev) => ({ ...prev, [activeWorkspaceId]: updated }));
+      });
+    }
+
+    setRuns((prev) => {
+      const existing = new Set(prev.map((r) => r.record.id));
+      const added = startedRuns.filter((r) => !existing.has(r.record.id));
+      if (added.length > 0) setRunsTotalCount((c) => c + added.length);
+      return [...prev, ...added];
+    });
+  };
+
+  const handleRetractFromRun = async (runId: string) => {
+    if (!activeTaskId) return;
+    await daemonApi.rewindTask(activeTaskId, runId);
+    await loadTaskRuns(activeTaskId);
+    await refreshContextPack();
+  };
+
+  const handleEditAndRewind = async (
+    runId: string,
+    nextMessage: string,
+    targetProviders: ProviderId[],
+    attachments?: AttachmentItem[],
+  ) => {
+    if (!activeTaskId) return;
+    await daemonApi.rewindTask(activeTaskId, runId);
+    await loadTaskRuns(activeTaskId);
+    await refreshContextPack();
+    await handleSend(nextMessage, targetProviders, attachments);
+  };
+
+  const handleDeleteSingleRun = async (runId: string) => {
+    if (!activeTaskId) return;
+    await daemonApi.deleteRun(activeTaskId, runId);
+    setRuns((prev) => prev.filter((r) => r.record.id !== runId));
+    setRunsTotalCount((c) => Math.max(0, c - 1));
+  };
+
+  const handleBranchFromRun = async (runId: string, includeTargetRun: boolean) => {
+    if (!activeWorkspaceId || !activeTaskId) return;
+    const res = await daemonApi.branchTask(activeTaskId, {
+      upToRunId: runId,
+      includeTargetRun,
+    });
+    const { tasks: updated } = await daemonApi.listTasks(activeWorkspaceId);
+    setTasksByWorkspace((prev) => ({ ...prev, [activeWorkspaceId]: updated }));
+    setExpandedWsIds((prev) => ({ ...prev, [activeWorkspaceId]: true }));
+    setActiveTaskId(res.task.id);
+    await loadTaskRuns(res.task.id);
+    await refreshContextPack();
+  };
+
+  const handleRetryRun = async (
+    runId: string,
+    originalMessage: string,
+    targetProvider: ProviderId,
+    attachments?: AttachmentItem[],
+  ) => {
+    if (!activeTaskId) return;
+    await daemonApi.rewindTask(activeTaskId, runId);
+    await loadTaskRuns(activeTaskId);
+    await refreshContextPack();
+    await handleSend(originalMessage, [targetProvider], attachments);
+  };
+
+  const handleStartRoundtable = async (params: {
+    topic: string;
+    participants: ProviderId[];
+    moderator: ProviderId;
+    debateRounds: number;
+    includeGitDiff: boolean;
+  }) => {
+    const targetTaskId = await ensureActiveTaskId();
+    if (!activeWorkspaceId || !targetTaskId) return;
+    await daemonApi.startRoundtable({
+      workspaceId: activeWorkspaceId,
+      taskId: targetTaskId,
+      topic: params.topic,
+      participants: params.participants,
+      moderator: params.moderator,
+      debateRounds: params.debateRounds,
+      includeGitDiff: params.includeGitDiff,
+      models: {
+        'claude-vps': memberConfigs['claude-vps'].model.trim() || undefined,
+        'codex-local': memberConfigs['codex-local'].model.trim() || undefined,
+        'gemini-local': memberConfigs['gemini-local'].model.trim() || undefined,
+      },
+      efforts: {
+        'claude-vps': memberConfigs['claude-vps'].effort,
+        'codex-local': memberConfigs['codex-local'].effort,
+        'gemini-local': memberConfigs['gemini-local'].effort,
+      },
+    });
+  };
+
+  const handleParallelReview = async () => {
+    const targetTaskId = await ensureActiveTaskId();
+    if (!activeWorkspaceId || !targetTaskId) return;
+    const { runs: started } = await daemonApi.startParallelReview({
+      workspaceId: activeWorkspaceId,
+      taskId: targetTaskId,
+      providers: ['codex-local', 'gemini-local'],
+      includeGitDiff: true,
+    });
+    setRuns((prev) => [
+      ...prev,
+      ...started
+        .filter((r) => !prev.some((p) => p.record.id === r.id))
+        .map((r) => ({
+          record: r,
+          thinking: '',
+          text: '',
+          tools: [],
+          approvals: [],
+          artifacts: [],
+          handoffUpdated: false,
+        })),
+    ]);
+  };
+
+  const handleRedistillHandoff = async () => {
+    if (!activeTaskId) return;
+    await daemonApi.redistillHandoff(activeTaskId);
+  };
+
+  const handleResolveApproval = async (approvalId: string, decision: ApprovalDecision) => {
+    await daemonApi.resolveApproval(approvalId, decision);
+  };
+
+  const handleToggleStorageMode = async () => {
+    if (!activeWorkspace) return;
+    const next = activeWorkspace.storageMode === 'external' ? 'project-local' : 'external';
+    await daemonApi.updateWorkspace(activeWorkspace.id, { storageMode: next });
+    await refreshGlobal();
+    await refreshWorkspaceData(activeWorkspace.id);
+  };
+
+  const handleBindVps = async (vpsProfileId: string) => {
+    if (!activeWorkspace) return;
+    await daemonApi.updateWorkspace(activeWorkspace.id, { vpsProfileId: vpsProfileId || null });
+    await refreshGlobal();
+  };
+
+  return (
+    <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+      {/* Left Optical Sidebar (horizontally resizable) */}
+      <aside
+        style={{ width: leftSidebarWidth }}
+        className="relative flex shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]"
+      >
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          title="左右拖动调整侧边栏宽度（双击恢复默认）"
+          onMouseDown={(e) => {
+            e.preventDefault();
+            setResizingPane('left');
+          }}
+          onDoubleClick={() => setLeftSidebarWidth(268)}
+          className={`group/resize absolute -right-1 top-0 z-30 h-full w-2.5 cursor-col-resize select-none ${
+            resizingPane === 'left' ? 'bg-[var(--accent)]/25' : 'hover:bg-[var(--accent)]/15'
+          }`}
+        >
+          <div
+            className={`mx-auto h-full w-[2px] transition-colors ${
+              resizingPane === 'left'
+                ? 'bg-[var(--accent)] shadow-[0_0_8px_var(--accent)]'
+                : 'bg-transparent group-hover/resize:bg-[var(--accent)]/75'
+            }`}
+          />
+        </div>
+        {/* Prism Logo & Daemon Status */}
+        <div className="flex items-center justify-between px-4 py-3.5">
+          <div className="flex items-center gap-2.5">
+            <img
+              src="/brand-icon.png"
+              alt="奇迹小组"
+              className="h-8 w-8 shrink-0 rounded-lg shadow-[0_0_16px_rgba(92,198,252,0.32)] ring-1 ring-white/15"
+            />
+            <div>
+              <div className="text-sm font-semibold tracking-tight">奇迹小组</div>
+              <div className="flex items-center gap-1.5 font-mono text-[10px] text-[var(--text-muted)]">
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    daemonConnected ? 'bg-emerald-400 shadow-[0_0_6px_#34d399]' : 'bg-rose-400'
+                  }`}
+                />
+                {daemonConnected ? 'THE TEAM · ONLINE' : 'CONNECTING'}
+              </div>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setNewWsModal(true)}
+            title="添加本地项目"
+            className="rounded-lg p-1.5 text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <FolderPlus className="h-4 w-4" />
+          </button>
+        </div>
+
+        {/* Primary Action Bar (Antigravity / Claude Code style: One-Click New Chat + Import) */}
+        <div className="flex items-center gap-1.5 border-y border-[var(--border-subtle)] px-3 py-2.5">
+          <button
+            type="button"
+            onClick={() => void handleCreateQuickTask()}
+            className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-card)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] shadow-[var(--specular-top)] transition hover:border-[var(--accent)] hover:bg-[var(--bg-active)]"
+          >
+            <Plus className="h-3.5 w-3.5 text-[var(--accent)]" />
+            <span>新建对话</span>
+          </button>
+          {activeWorkspace && (
+            <button
+              type="button"
+              onClick={() => setImportOpen(true)}
+              title="从 VPS 只读导入 ClaudeWeb 历史会话到本地"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] text-[#E07A57] transition hover:border-[#E07A57]/60 hover:bg-[var(--bg-hover)]"
+            >
+              <CloudDownload className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+
+        {/* Antigravity / Claude Code Style Project Folder & Conversation Tree */}
+        <div className="flex flex-1 flex-col overflow-hidden px-2.5 py-2.5">
+          <div className="mb-1.5 flex items-center justify-between px-1.5">
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+              项目与会话
+            </span>
+            <button
+              type="button"
+              onClick={() => setNewWsModal(true)}
+              title="添加本地 Windows 项目文件夹"
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <FolderPlus className="h-3 w-3 text-[var(--accent)]" />
+              添加项目
+            </button>
+          </div>
+
+          <div className="flex-1 space-y-1.5 overflow-y-auto pr-0.5">
+            {workspaces.length === 0 ? (
+              <button
+                type="button"
+                onClick={() => setNewWsModal(true)}
+                className="flex w-full flex-col items-center justify-center gap-1.5 rounded-xl border border-dashed border-[var(--border-strong)] px-3 py-5 text-center text-xs text-[var(--text-muted)] transition hover:border-[var(--accent)] hover:text-[var(--text-primary)]"
+              >
+                <FolderPlus className="h-4 w-4 text-[var(--accent)]" />
+                <span>点击选择本地项目文件夹</span>
+              </button>
+            ) : (
+              workspaces.map((ws) => {
+                const wsTasks = tasksByWorkspace[ws.id] ?? [];
+                const wsGraph = researchGraphs[ws.id] ?? null;
+                const isResearchEnabled = wsGraph ? wsGraph.enabled : Boolean(ws.researchEnabled);
+                const wsView = isResearchEnabled ? (researchViews[ws.id] ?? 'chat') : 'chat';
+                const isExpanded = expandedWsIds[ws.id] ?? true;
+                const isCurrentWs = ws.id === activeWorkspaceId;
+
+                return (
+                  <div key={ws.id} className="space-y-0.5">
+                    {/* Project Folder Row */}
+                    <div
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        const menuW = 200;
+                        const menuH = 120;
+                        const x = Math.min(e.clientX, window.innerWidth - menuW - 12);
+                        const y = Math.min(e.clientY, window.innerHeight - menuH - 12);
+                        setWorkspaceContextMenu({
+                          x: Math.max(8, x),
+                          y: Math.max(8, y),
+                          workspace: ws,
+                        });
+                      }}
+                      className={`group flex items-center gap-1 rounded-lg px-1.5 py-1.5 text-xs transition ${
+                        isCurrentWs
+                          ? 'bg-[var(--bg-hover)] text-[var(--text-primary)]'
+                          : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setExpandedWsIds((prev) => ({ ...prev, [ws.id]: !isExpanded }));
+                          setActiveWorkspaceId(ws.id);
+                        }}
+                        title={ws.rootPath}
+                        className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                      >
+                        {isExpanded ? (
+                          <ChevronDown className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                        ) : (
+                          <ChevronRight className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                        )}
+                        {isExpanded ? (
+                          <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                        ) : (
+                          <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                        )}
+                        <span className="truncate font-semibold">{ws.name}</span>
+                      </button>
+
+                      {isResearchEnabled && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveWorkspaceId(ws.id);
+                            setExpandedWsIds((prev) => ({ ...prev, [ws.id]: true }));
+                            setResearchViews((prev) => ({ ...prev, [ws.id]: 'research' }));
+                            if (!wsGraph) void refreshResearchGraph(ws.id);
+                          }}
+                          title="研究模式已开启"
+                          className="shrink-0 rounded p-1 text-[var(--accent)] transition hover:bg-[var(--bg-active)]"
+                        >
+                          <GitBranch className="h-3 w-3" />
+                        </button>
+                      )}
+
+                      {/* Hover Quick Actions for this Project */}
+                      <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition group-hover:opacity-100">
+                        {!isResearchEnabled && (
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleResearchMode(ws, true)}
+                            title="开启研究模式"
+                            className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--accent)]"
+                          >
+                            <GitBranch className="h-3 w-3" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void handleCreateQuickTask(ws.id)}
+                          title={`在 ${ws.name} 中新建对话`}
+                          className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)]"
+                        >
+                          <Plus className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveWorkspaceId(ws.id);
+                            setImportOpen(true);
+                          }}
+                          title={`导入 ClaudeWeb 会话到 ${ws.name}`}
+                          className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-[#E07A57]"
+                        >
+                          <CloudDownload className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (window.confirm(`从列表移除项目「${ws.name}」？（不会删除电脑里的源码文件）`)) {
+                              void handleDeleteWorkspace(ws.id);
+                            }
+                          }}
+                          title="从列表移除项目（不删除磁盘文件）"
+                          className="rounded p-1 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Nested Conversations under this Project (Active + Collapsible Archived) */}
+                    {isExpanded && (() => {
+                      const activeList = wsTasks.filter((t) => t.status !== 'archived');
+                      const archivedList = wsTasks.filter((t) => t.status === 'archived');
+                      const showArchived = Boolean(expandedArchiveIds[ws.id]);
+
+                      const renderTaskRow = (t: TaskState) => {
+                        const active = isCurrentWs && t.id === activeTaskId;
+                        const isRenaming = renamingTaskId === t.id;
+                        return (
+                          <div
+                            key={t.id}
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              const menuW = 200;
+                              const menuH = 210;
+                              const x = Math.min(e.clientX, window.innerWidth - menuW - 12);
+                              const y = Math.min(e.clientY, window.innerHeight - menuH - 12);
+                              setTaskContextMenu({ x: Math.max(8, x), y: Math.max(8, y), wsId: ws.id, task: t });
+                            }}
+                            title="右键可归档、移动或删除对话"
+                            className={`group/task flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs transition ${
+                              active
+                                ? 'prism-nav-active font-medium text-[var(--text-primary)]'
+                                : t.status === 'archived'
+                                  ? 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
+                                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                            }`}
+                          >
+                            {isRenaming ? (
+                              <input
+                                autoFocus
+                                value={renameDraft}
+                                onChange={(e) => setRenameDraft(e.target.value)}
+                                onBlur={() => void handleRenameTaskSubmit(ws.id, t.id)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') void handleRenameTaskSubmit(ws.id, t.id);
+                                  if (e.key === 'Escape') setRenamingTaskId(null);
+                                }}
+                                className="min-w-0 flex-1 rounded bg-[var(--bg-input)] px-1.5 py-0.5 text-xs text-[var(--text-primary)] outline-none ring-1 ring-[var(--accent)]"
+                              />
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    pendingResearchNodeRef.current = null;
+                                    setPendingResearchNodeId(null);
+                                    setActiveWorkspaceId(ws.id);
+                                    setActiveTaskId(t.id);
+                                  }}
+                                  className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                                >
+                                  {t.status === 'archived' ? (
+                                    <Archive className="h-3 w-3 shrink-0 opacity-60" />
+                                  ) : isResearchEnabled && t.nodeId ? (
+                                    <GitBranch className="h-3 w-3 shrink-0 text-[var(--accent)] opacity-85" />
+                                  ) : (
+                                    <MessageSquare className="h-3 w-3 shrink-0 opacity-60" />
+                                  )}
+                                  <span className="truncate">{t.title}</span>
+                                </button>
+                                <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition group-hover/task:opacity-100">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setRenamingTaskId(t.id);
+                                      setRenameDraft(t.title);
+                                    }}
+                                    title="重命名对话"
+                                    className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                                  >
+                                    <Pencil className="h-2.5 w-2.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleToggleArchiveTask(ws.id, t)}
+                                    title={t.status === 'archived' ? '取消归档' : '归档对话'}
+                                    className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--accent)]"
+                                  >
+                                    {t.status === 'archived' ? (
+                                      <ArchiveRestore className="h-2.5 w-2.5" />
+                                    ) : (
+                                      <Archive className="h-2.5 w-2.5" />
+                                    )}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleDeleteTask(ws.id, t.id)}
+                                    title="删除对话"
+                                    className="rounded p-0.5 text-[var(--text-muted)] hover:text-rose-400"
+                                  >
+                                    <Trash2 className="h-2.5 w-2.5" />
+                                  </button>
+                                </div>
+                              </>
+                            )}
+                          </div>
+                        );
+                      };
+
+                      return (
+                        <div className="ml-3 space-y-0.5 border-l border-[var(--border-subtle)] pl-2">
+                          {isResearchEnabled && (
+                            <div className="mb-1 flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 p-0.5 text-[10px]">
+                              <button
+                                type="button"
+                                onClick={() => setResearchViews((prev) => ({ ...prev, [ws.id]: 'chat' }))}
+                                className={`flex-1 rounded-md px-2 py-0.5 font-medium transition ${
+                                  wsView === 'chat'
+                                    ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                                }`}
+                              >
+                                对话
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setResearchViews((prev) => ({ ...prev, [ws.id]: 'research' }));
+                                  if (!wsGraph) void refreshResearchGraph(ws.id);
+                                }}
+                                className={`inline-flex flex-1 items-center justify-center gap-1 rounded-md px-2 py-0.5 font-medium transition ${
+                                  wsView === 'research'
+                                    ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                                }`}
+                              >
+                                <GitBranch className="h-2.5 w-2.5 text-[var(--accent)]" />
+                                研究树
+                              </button>
+                            </div>
+                          )}
+                          {isResearchEnabled && wsView === 'research' && wsGraph ? (
+                            <ResearchSidebarTree
+                              graph={wsGraph}
+                              tasks={wsTasks}
+                              activeNodeId={isCurrentWs ? activeResearchNode?.id ?? null : null}
+                              onOpenNode={(node) => void handleOpenResearchNode(node)}
+                              onOpenCanvas={() => {
+                                setActiveWorkspaceId(ws.id);
+                                setResearchCanvasOpen(true);
+                              }}
+                              onCreateNode={(stageId) =>
+                                setResearchNodeEditor({
+                                  workspaceId: ws.id,
+                                  mode: { type: 'create', parentIds: [], stageId: stageId ?? null },
+                                })
+                              }
+                              onNodeMenu={(node, event) =>
+                                setResearchNodeMenu({ x: event.clientX, y: event.clientY, node })
+                              }
+                              onDisableResearch={() => void handleToggleResearchMode(ws, false)}
+                            />
+                          ) : activeList.length === 0 && archivedList.length === 0 ? (
+                            <button
+                              type="button"
+                              onClick={() => void handleCreateQuickTask(ws.id)}
+                              className="w-full rounded-md px-2 py-1 text-left text-[11px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                            >
+                              + 开启首个对话
+                            </button>
+                          ) : (
+                            <>
+                              {activeList.map(renderTaskRow)}
+                              {archivedList.length > 0 && (
+                                <div className="pt-1">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExpandedArchiveIds((prev) => ({ ...prev, [ws.id]: !showArchived }))
+                                    }
+                                    className="flex w-full items-center gap-1 rounded-md px-2 py-1 text-[10px] font-medium text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]"
+                                  >
+                                    {showArchived ? (
+                                      <ChevronDown className="h-2.5 w-2.5" />
+                                    ) : (
+                                      <ChevronRight className="h-2.5 w-2.5" />
+                                    )}
+                                    <Archive className="h-2.5 w-2.5" />
+                                    <span>已归档 ({archivedList.length})</span>
+                                  </button>
+                                  {showArchived && (
+                                    <div className="mt-0.5 space-y-0.5 pl-1">{archivedList.map(renderTaskRow)}</div>
+                                  )}
+                                </div>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      );
+                    })()}
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+
+        {/* Bottom Optical Theme Swatches + Settings Bar */}
+        <div className="space-y-2 border-t border-[var(--border-subtle)] px-3 py-2.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[10px] text-[var(--text-muted)]">光学主题</span>
+            <div className="flex items-center gap-1.5">
+              {PRISM_THEMES.map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  title={t.name}
+                  onClick={() => setTheme(t.id)}
+                  className={`h-3.5 w-3.5 rounded-full border transition-transform hover:scale-115 ${
+                    theme === t.id
+                      ? 'scale-115 border-[var(--accent)] ring-2 ring-[var(--accent)]/40'
+                      : 'border-white/20 opacity-75'
+                  }`}
+                  style={{ background: `linear-gradient(135deg, ${t.swatch[0]} 50%, ${t.swatch[2]} 50%)` }}
+                />
+              ))}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              setSettingsInitialTab('profile');
+              setSettingsOpen(true);
+            }}
+            title="编辑个人信息、头像与三家模型称呼"
+            className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-xs text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <AgentAvatar who="user" size={22} userProfile={userProfile} />
+            <span className="min-w-0 flex-1 truncate text-left font-medium text-[var(--text-primary)]">
+              {userProfile.displayName?.trim() || '个人信息'}
+            </span>
+            {userProfile.preferredTitle?.trim() && (
+              <span className="shrink-0 rounded bg-[var(--accent-soft)] px-1.5 py-0.2 text-[10px] text-[var(--accent)]">
+                {userProfile.preferredTitle.trim()}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setSettingsInitialTab('appearance');
+              setSettingsOpen(true);
+            }}
+            className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-xs text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <span className="inline-flex items-center gap-2">
+              <Settings className="h-3.5 w-3.5" />
+              设置
+            </span>
+            <span className="flex items-center gap-1">
+              {(['claude-vps', 'gemini-local', 'codex-local'] as ProviderId[]).map((pid) => {
+                const ok = providerHealth.find((h) => h.provider === pid)?.available;
+                return (
+                  <span
+                    key={pid}
+                    className={`h-1.5 w-1.5 rounded-full ${ok ? 'bg-emerald-400' : 'bg-amber-400'}`}
+                  />
+                );
+              })}
+            </span>
+          </button>
+        </div>
+      </aside>
+
+      {/* Main Content + Right Optical Drawer */}
+      <div className="flex min-w-0 flex-1 flex-col">
+        {/* Top Group Chat Header: Room Title + Member Quota Avatar Rings + Drawer Controls */}
+        <header className="relative z-30 flex h-13 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/85 px-4 backdrop-blur-md">
+          <div className="flex min-w-0 items-center gap-2 text-xs">
+            <span className="truncate text-sm font-semibold text-[var(--text-primary)]">
+              {activeTask?.title || pendingResearchNode?.title || '奇迹小组 · The Team'}
+            </span>
+            <span className="shrink-0 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+              4 人群
+            </span>
+          </div>
+
+          {/* Group Member Avatars with Circular Remaining Quota Rings (click to edit model & effort) */}
+          <HeaderQuotaAvatarBar
+            activeProvider={provider}
+            providerHealth={providerHealth}
+            providerQuotas={providerQuotas}
+            memberConfigs={memberConfigs}
+            onSelectActiveProvider={setProvider}
+            onUpdateMemberConfig={handleUpdateMemberConfig}
+            onRefreshQuotas={handleRefreshQuotas}
+            onConsumeResetCredit={handleConsumeResetCredit}
+          />
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            {activeWorkspace && (() => {
+              const researchEnabled = activeResearchGraph?.enabled ?? Boolean(activeWorkspace.researchEnabled);
+              return (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (researchEnabled) {
+                      setResearchCanvasOpen((prev) => !prev);
+                    } else {
+                      void handleToggleResearchMode(activeWorkspace, true);
+                    }
+                  }}
+                  title={
+                    researchEnabled
+                      ? researchCanvasOpen
+                        ? '收起研究流程图'
+                        : '打开研究流程图'
+                      : '开启研究模式：按阶段管理分叉、淘汰和汇合'
+                  }
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                    researchEnabled && researchCanvasOpen
+                      ? 'bg-[var(--bg-active)] text-[var(--text-primary)] ring-1 ring-[var(--border-strong)]'
+                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <GitBranch className={`h-3.5 w-3.5 ${researchEnabled ? 'text-[var(--accent)]' : ''}`} />
+                  {researchEnabled ? '流程图' : '研究模式'}
+                </button>
+              );
+            })()}
+            <button
+              type="button"
+              onClick={() => {
+                setRightTab('context');
+                setRightOpen((prev) => (rightTab === 'context' ? !prev : true));
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                rightOpen && rightTab === 'context'
+                  ? 'bg-[var(--bg-active)] text-[var(--text-primary)] ring-1 ring-[var(--border-strong)]'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <Layers className="h-3.5 w-3.5" />
+              Context
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setRightTab('artifacts');
+                setRightOpen((prev) => (rightTab === 'artifacts' ? !prev : true));
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                rightOpen && rightTab === 'artifacts'
+                  ? 'bg-[var(--bg-active)] text-[var(--text-primary)] ring-1 ring-[var(--border-strong)]'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              Artifacts {artifacts.length > 0 ? `(${artifacts.length})` : ''}
+            </button>
+            <button
+              type="button"
+              onClick={() => setRightOpen((o) => !o)}
+              className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              title="展开/折叠右侧栏"
+            >
+              <PanelRight className="h-4 w-4" />
+            </button>
+          </div>
+        </header>
+
+        {/* Body */}
+        <div className="flex min-h-0 flex-1">
+          <main className="relative flex min-w-0 flex-1 flex-col">
+            {activeWorkspace && (activeTask || pendingResearchNode) ? (
+              <>
+                {activeResearchGraph?.enabled && activeResearchNode && (
+                  <ResearchBreadcrumb
+                    graph={activeResearchGraph}
+                    contextPack={contextPack}
+                    node={activeResearchNode}
+                    onOpenCanvas={() => setResearchCanvasOpen(true)}
+                    onFork={
+                      activeResearchNode
+                        ? () =>
+                            setResearchNodeEditor({
+                              workspaceId: activeResearchNode.workspaceId,
+                              mode: {
+                                type: 'create',
+                                parentIds: [activeResearchNode.id],
+                                stageId: activeResearchNode.stageId ?? null,
+                              },
+                            })
+                        : undefined
+                    }
+                    onVerify={
+                      activeResearchNode
+                        ? () => void handleSetResearchNodeStatus(activeResearchNode, 'verified')
+                        : undefined
+                    }
+                    onReject={
+                      activeResearchNode
+                        ? () => void handleRejectResearchNode(activeResearchNode)
+                        : undefined
+                    }
+                    onRevive={
+                      activeResearchNode
+                        ? () => void handleSetResearchNodeStatus(activeResearchNode, 'exploring')
+                        : undefined
+                    }
+                    onEdit={
+                      activeResearchNode
+                        ? () =>
+                            setResearchNodeEditor({
+                              workspaceId: activeResearchNode.workspaceId,
+                              mode: { type: 'edit', nodeId: activeResearchNode.id },
+                            })
+                        : undefined
+                    }
+                  />
+                )}
+                <div className="min-h-0 flex-1">
+                  <TimelinePanel
+                    workspaceId={activeWorkspace.id}
+                    taskTitle={activeTask?.title || pendingResearchNode?.title || ''}
+                    workspaceName={activeWorkspace.name}
+                    userProfile={userProfile}
+                    researchNodePreview={pendingResearchNode}
+                    onEditResearchNode={
+                      pendingResearchNode
+                        ? () =>
+                            setResearchNodeEditor({
+                              workspaceId: pendingResearchNode.workspaceId,
+                              mode: { type: 'edit', nodeId: pendingResearchNode.id },
+                            })
+                        : undefined
+                    }
+                    runs={runs}
+                    totalRunsCount={runsTotalCount}
+                    hasMoreRuns={runsHasMore}
+                    loadingMoreRuns={loadingMoreRuns}
+                    provider={provider}
+                    memberConfigs={memberConfigs}
+                    permission={permission}
+                    sessionStrategy={sessionStrategy}
+                    requireHandoff={requireHandoff}
+                    contextPack={contextPack}
+                    providerHealth={providerHealth}
+                    skills={skills}
+                    mcpServers={mcpServers}
+                    theme={theme}
+                    showMascots={showMascots}
+                    showAura={showAura}
+                    smoothCaret={smoothCaret}
+                    onChangeProvider={setProvider}
+                    onUpdateMemberConfig={handleUpdateMemberConfig}
+                    onChangePermission={setPermission}
+                    onChangeSessionStrategy={setSessionStrategy}
+                    onToggleRequireHandoff={() => setRequireHandoff((v) => !v)}
+                    onToggleMcpServer={handleToggleMcpServer}
+                    onOpenMcpSettings={() => {
+                      setSettingsInitialTab('mcp');
+                      setSettingsOpen(true);
+                    }}
+                    onSend={handleSend}
+                    onAbort={async (runId) => {
+                      const res = await daemonApi.abortRun(runId);
+                      if (!res.aborted && activeTaskId) {
+                        await loadTaskRuns(activeTaskId);
+                      }
+                    }}
+                    onEditAndRewind={handleEditAndRewind}
+                    onRetractFromRun={handleRetractFromRun}
+                    onDeleteSingleRun={handleDeleteSingleRun}
+                    onBranchFromRun={handleBranchFromRun}
+                    onRetryRun={handleRetryRun}
+                    onLoadEarlierRuns={handleLoadEarlierRuns}
+                    onParallelReview={handleParallelReview}
+                    onOpenRoundtable={(draft) => {
+                      setRoundtableDraft(draft);
+                      setRoundtableOpen(true);
+                    }}
+                    onResolveApproval={handleResolveApproval}
+                    onOpenArtifact={(art) => {
+                      setSelectedArtifact(art);
+                      setRightTab('artifacts');
+                      setRightOpen(true);
+                    }}
+                    onOpenContext={() => {
+                      setRightTab('context');
+                      setRightOpen(true);
+                    }}
+                  />
+                </div>
+              </>
+            ) : (
+              <div className="prism-ambient-stage relative flex h-full flex-col items-center justify-center overflow-hidden p-10 text-center">
+                <AmbientAuraCanvas theme={theme} isBusy={false} enabled={showAura} />
+                <div className="relative z-10 mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-card)] shadow-[0_0_28px_rgba(92,198,252,0.22)]">
+                  <Sparkles className="h-7 w-7 text-[var(--accent)]" />
+                </div>
+                <h1 className="relative z-10 text-xl font-semibold tracking-tight">奇迹小组 · The Team</h1>
+                <p className="relative z-10 mt-2 max-w-md text-sm leading-relaxed text-[var(--text-secondary)]">
+                  添加一个本地 Windows 项目目录，连接 VPS Claude、本地 Antigravity 与 Codex，开始光学级多模型上下文协作。
+                </p>
+                <div className="relative z-10 mt-6 flex gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setNewWsModal(true)}
+                    className="rounded-xl bg-[var(--accent-solid)] px-4 py-2 text-xs font-semibold text-white hover:opacity-90"
+                  >
+                    + 添加本地项目目录
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSettingsOpen(true)}
+                    className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-card)] px-4 py-2 text-xs font-semibold hover:bg-[var(--bg-elevated)]"
+                  >
+                    配置 VPS SSH 连接
+                  </button>
+                </div>
+              </div>
+            )}
+            {activeResearchGraph?.enabled && researchCanvasOpen && (
+              <ResearchCanvas
+                graph={activeResearchGraph}
+                onClose={() => setResearchCanvasOpen(false)}
+                onOpenNode={(node) => {
+                  setResearchCanvasOpen(false);
+                  void handleOpenResearchNode(node);
+                }}
+                onNodeMenu={(node, event) =>
+                  setResearchNodeMenu({ x: event.clientX, y: event.clientY, node })
+                }
+                onDisableResearch={
+                  activeWorkspace
+                    ? () => void handleToggleResearchMode(activeWorkspace, false)
+                    : undefined
+                }
+              />
+            )}
+          </main>
+
+          {/* Right Collapsible Optical Drawer (horizontally resizable) */}
+          {rightOpen && activeWorkspace && activeTask && (
+            <section
+              style={{ width: rightDrawerWidth }}
+              className="relative shrink-0 border-l border-[var(--border-subtle)] animate-prism-pop"
+            >
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                title="左右拖动调整右侧栏宽度（双击恢复默认）"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  setResizingPane('right');
+                }}
+                onDoubleClick={() => setRightDrawerWidth(440)}
+                className={`group/resize-r absolute -left-1 top-0 z-30 h-full w-2.5 cursor-col-resize select-none ${
+                  resizingPane === 'right' ? 'bg-[var(--accent)]/25' : 'hover:bg-[var(--accent)]/15'
+                }`}
+              >
+                <div
+                  className={`mx-auto h-full w-[2px] transition-colors ${
+                    resizingPane === 'right'
+                      ? 'bg-[var(--accent)] shadow-[0_0_8px_var(--accent)]'
+                      : 'bg-transparent group-hover/resize-r:bg-[var(--accent)]/75'
+                  }`}
+                />
+              </div>
+              {rightTab === 'context' ? (
+                <ContextInspector
+                  workspace={activeWorkspace}
+                  task={activeTask}
+                  contextPack={contextPack}
+                  disabledIds={disabledContextIds}
+                  extraFiles={extraFiles}
+                  includeGitDiff={includeGitDiff}
+                  onToggleItem={(id) =>
+                    setDisabledContextIds((prev) => {
+                      const next = new Set(prev);
+                      if (next.has(id)) next.delete(id);
+                      else next.add(id);
+                      return next;
+                    })
+                  }
+                  onAddFile={(f) => setExtraFiles((prev) => (prev.includes(f) ? prev : [...prev, f]))}
+                  onRemoveFile={(f) => setExtraFiles((prev) => prev.filter((x) => x !== f))}
+                  onToggleGitDiff={() => setIncludeGitDiff((v) => !v)}
+                  onRefreshPack={refreshContextPack}
+                  onRedistillHandoff={handleRedistillHandoff}
+                />
+              ) : (
+                <ArtifactPreviewPane
+                  workspace={activeWorkspace}
+                  artifacts={artifacts}
+                  selectedArtifact={selectedArtifact ?? artifacts[0] ?? null}
+                  onSelectArtifact={setSelectedArtifact}
+                  onArtifactAdded={() => refreshWorkspaceData(activeWorkspace.id)}
+                />
+              )}
+            </section>
+          )}
+        </div>
+      </div>
+
+      {/* Add Workspace Modal with Native Windows Folder Picker */}
+      {newWsModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs">
+          <form
+            onSubmit={handleCreateWorkspace}
+            className="prism-popover animate-prism-pop w-full max-w-md space-y-4 rounded-2xl p-6"
+          >
+            <h2 className="text-base font-semibold">添加本地 Windows 项目目录</h2>
+            <div className="block text-xs">
+              <span className="mb-1.5 block text-[var(--text-secondary)]">本地项目文件夹路径</span>
+              <div className="flex gap-2">
+                <input
+                  required
+                  value={newWsPath}
+                  onChange={(e) => setNewWsPath(e.target.value)}
+                  placeholder="点击右侧「浏览...」选择文件夹，或手动输入路径"
+                  className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2 font-mono text-xs outline-none focus:border-[var(--accent)]"
+                />
+                <button
+                  type="button"
+                  disabled={pickingFolder}
+                  onClick={() => void handlePickFolder()}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-hover)] px-3 py-2 text-xs font-medium text-[var(--text-primary)] transition hover:border-[var(--accent)] hover:bg-[var(--bg-active)] disabled:opacity-50"
+                >
+                  <FolderSearch className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  <span>{pickingFolder ? '打开中...' : '浏览...'}</span>
+                </button>
+              </div>
+            </div>
+            <label className="block text-xs">
+              <span className="mb-1 block text-[var(--text-secondary)]">项目显示名称（选填，默认使用文件夹名）</span>
+              <input
+                value={newWsName}
+                onChange={(e) => setNewWsName(e.target.value)}
+                placeholder="例如：非视域火焰重建"
+                className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2 outline-none focus:border-[var(--accent)]"
+              />
+            </label>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setNewWsModal(false)}
+                className="rounded-lg border border-[var(--border-subtle)] px-3.5 py-1.5 text-xs text-[var(--text-secondary)]"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                className="rounded-xl bg-[var(--accent-solid)] px-4 py-1.5 text-xs font-semibold text-white hover:opacity-90"
+              >
+                打开项目
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Settings Center (Left-Tabbed: Appearance / Models / MCP / Skills) */}
+      <SettingsModal
+        open={settingsOpen}
+        initialTab={settingsInitialTab}
+        onClose={() => setSettingsOpen(false)}
+        profiles={vpsProfiles}
+        health={providerHealth}
+        activeWorkspace={activeWorkspace}
+        memberConfigs={memberConfigs}
+        onUpdateMemberConfig={handleUpdateMemberConfig}
+        skills={skills}
+        onRefreshSkills={refreshSkills}
+        onMcpServersChanged={refreshMcpServers}
+        theme={theme}
+        chatFontSize={chatFontSize}
+        showMascots={showMascots}
+        showAura={showAura}
+        smoothCaret={smoothCaret}
+        userProfile={userProfile}
+        onChangeTheme={setTheme}
+        onChangeChatFontSize={setChatFontSize}
+        onToggleMascots={() => setShowMascots((v) => !v)}
+        onToggleAura={() => setShowAura((v) => !v)}
+        onToggleSmoothCaret={() => setSmoothCaret((v) => !v)}
+        onSaveUserProfile={handleSaveUserProfile}
+        onToggleStorageMode={handleToggleStorageMode}
+        onBindVps={handleBindVps}
+        onRefresh={refreshGlobal}
+      />
+
+      {/* Right-Click Context Menu for Conversations (Archive / Move / Rename / Delete) */}
+      {taskContextMenu && (
+        <>
+          <div
+            className="fixed inset-0 z-50"
+            onClick={() => setTaskContextMenu(null)}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              setTaskContextMenu(null);
+            }}
+          />
+          <div
+            style={{ left: taskContextMenu.x, top: taskContextMenu.y }}
+            className="prism-popover animate-prism-pop fixed z-50 w-52 rounded-xl p-1.5 text-xs text-[var(--text-primary)]"
+          >
+            <button
+              type="button"
+              onClick={() => {
+                setRenamingTaskId(taskContextMenu.task.id);
+                setRenameDraft(taskContextMenu.task.title);
+                setTaskContextMenu(null);
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition hover:bg-[var(--bg-hover)]"
+            >
+              <Pencil className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+              <span>重命名对话</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                const { wsId, task } = taskContextMenu;
+                setTaskContextMenu(null);
+                void handleToggleArchiveTask(wsId, task);
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition hover:bg-[var(--bg-hover)]"
+            >
+              {taskContextMenu.task.status === 'archived' ? (
+                <>
+                  <ArchiveRestore className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  <span>取消归档</span>
+                </>
+              ) : (
+                <>
+                  <Archive className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  <span>归档对话</span>
+                </>
+              )}
+            </button>
+
+            {/* Move to another project */}
+            <div className="my-1 border-t border-[var(--border-subtle)] pt-1">
+              <button
+                type="button"
+                onClick={() =>
+                  setTaskContextMenu((prev) =>
+                    prev ? { ...prev, showMoveList: !prev.showMoveList } : null,
+                  )
+                }
+                className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition hover:bg-[var(--bg-hover)]"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <FolderInput className="h-3.5 w-3.5 text-[#C084FC]" />
+                  <span>移动到项目</span>
+                </span>
+                <ChevronRight
+                  className={`h-3 w-3 text-[var(--text-muted)] transition-transform ${
+                    taskContextMenu.showMoveList ? 'rotate-90' : ''
+                  }`}
+                />
+              </button>
+
+              {taskContextMenu.showMoveList && (
+                <div className="mt-1 max-h-36 space-y-0.5 overflow-y-auto rounded-lg bg-[var(--bg-canvas)]/60 p-1">
+                  {workspaces.filter((w) => w.id !== taskContextMenu.wsId).length === 0 ? (
+                    <div className="px-2 py-1.5 text-[10px] text-[var(--text-muted)]">
+                      暂无其他本地项目（请先添加项目）
+                    </div>
+                  ) : (
+                    workspaces
+                      .filter((w) => w.id !== taskContextMenu.wsId)
+                      .map((targetWs) => (
+                        <button
+                          key={targetWs.id}
+                          type="button"
+                          onClick={() => {
+                            const { wsId, task } = taskContextMenu;
+                            setTaskContextMenu(null);
+                            void handleMoveTaskToWorkspace(wsId, task.id, targetWs.id);
+                          }}
+                          className="flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        >
+                          <Folder className="h-3 w-3 shrink-0 text-[var(--accent)]" />
+                          <span className="truncate">{targetWs.name}</span>
+                        </button>
+                      ))
+                  )}
+                </div>
+              )}
+            </div>
+
+            {researchGraphs[taskContextMenu.wsId]?.enabled && (
+              <div className="my-1 border-t border-[var(--border-subtle)] pt-1">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setTaskContextMenu((prev) =>
+                      prev ? { ...prev, showNodeList: !prev.showNodeList } : null,
+                    )
+                  }
+                  className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition hover:bg-[var(--bg-hover)]"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <GitBranch className="h-3.5 w-3.5 text-[var(--accent)]" />
+                    <span>挂到研究节点</span>
+                  </span>
+                  <ChevronRight
+                    className={`h-3 w-3 text-[var(--text-muted)] transition-transform ${
+                      taskContextMenu.showNodeList ? 'rotate-90' : ''
+                    }`}
+                  />
+                </button>
+                {taskContextMenu.showNodeList && (
+                  <div className="mt-1 max-h-40 space-y-0.5 overflow-y-auto rounded-lg bg-[var(--bg-canvas)]/60 p-1">
+                    {taskContextMenu.task.nodeId && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const { wsId, task } = taskContextMenu;
+                          setTaskContextMenu(null);
+                          void handleSetTaskResearchNode(wsId, task.id, null);
+                        }}
+                        className="flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-[11px] text-rose-400 hover:bg-[var(--bg-hover)]"
+                      >
+                        <span>取消挂载</span>
+                      </button>
+                    )}
+                    {(researchGraphs[taskContextMenu.wsId]?.nodes ?? []).length === 0 ? (
+                      <div className="px-2 py-1.5 text-[10px] text-[var(--text-muted)]">
+                        暂无研究节点
+                      </div>
+                    ) : (
+                      (researchGraphs[taskContextMenu.wsId]?.nodes ?? []).map((node) => (
+                        <button
+                          key={node.id}
+                          type="button"
+                          onClick={() => {
+                            const { wsId, task } = taskContextMenu;
+                            setTaskContextMenu(null);
+                            void handleSetTaskResearchNode(wsId, task.id, node.id);
+                          }}
+                          className={`flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-[11px] hover:bg-[var(--bg-hover)] ${
+                            taskContextMenu.task.nodeId === node.id
+                              ? 'bg-[var(--bg-active)] font-medium text-[var(--text-primary)]'
+                              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          <GitBranch className="h-3 w-3 shrink-0 text-[var(--accent)]" />
+                          <span className="truncate">{node.title}</span>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="my-1 border-t border-[var(--border-subtle)] pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  const { wsId, task } = taskContextMenu;
+                  setTaskContextMenu(null);
+                  void handleDeleteTask(wsId, task.id);
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-rose-400 transition hover:bg-rose-500/12"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>删除对话</span>
+              </button>
+            </div>
+          </div>
+        </>
+      )}
+
+      {/* Workspace Right-Click Context Menu (Enable/Disable Research Mode) */}
+      {workspaceContextMenu && (() => {
+        const ws = workspaceContextMenu.workspace;
+        const enabled = researchGraphs[ws.id]?.enabled ?? Boolean(ws.researchEnabled);
+        return (
+          <>
+            <div
+              className="fixed inset-0 z-50"
+              onClick={() => setWorkspaceContextMenu(null)}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setWorkspaceContextMenu(null);
+              }}
+            />
+            <div
+              style={{ left: workspaceContextMenu.x, top: workspaceContextMenu.y }}
+              className="prism-popover animate-prism-pop fixed z-50 w-52 rounded-xl p-1.5 text-xs text-[var(--text-primary)]"
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  setWorkspaceContextMenu(null);
+                  void handleToggleResearchMode(ws);
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition hover:bg-[var(--bg-hover)]"
+              >
+                <GitBranch className="h-3.5 w-3.5 text-[var(--accent)]" />
+                <span>{enabled ? '关闭研究模式' : '开启研究模式'}</span>
+              </button>
+              {enabled && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWorkspaceContextMenu(null);
+                    setActiveWorkspaceId(ws.id);
+                    setResearchViews((prev) => ({ ...prev, [ws.id]: 'research' }));
+                    setResearchCanvasOpen(true);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition hover:bg-[var(--bg-hover)]"
+                >
+                  <Sparkles className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  <span>打开研究流程图</span>
+                </button>
+              )}
+            </div>
+          </>
+        );
+      })()}
+
+      {/* Research Node Context Menu */}
+      {researchNodeMenu && (() => {
+        const menuGraph = researchGraphs[researchNodeMenu.node.workspaceId];
+        if (!menuGraph?.enabled) return null;
+        const freshNode =
+          menuGraph.nodes.find((n) => n.id === researchNodeMenu.node.id) ?? researchNodeMenu.node;
+        return (
+          <ResearchNodeMenu
+            graph={menuGraph}
+            node={freshNode}
+            x={researchNodeMenu.x}
+            y={researchNodeMenu.y}
+            onClose={() => setResearchNodeMenu(null)}
+            onOpen={() => {
+              setResearchCanvasOpen(false);
+              void handleOpenResearchNode(freshNode);
+            }}
+            onEdit={() =>
+              setResearchNodeEditor({
+                workspaceId: freshNode.workspaceId,
+                mode: { type: 'edit', nodeId: freshNode.id },
+              })
+            }
+            onFork={() =>
+              setResearchNodeEditor({
+                workspaceId: freshNode.workspaceId,
+                mode: {
+                  type: 'create',
+                  parentIds: [freshNode.id],
+                  stageId: freshNode.stageId ?? null,
+                },
+              })
+            }
+            onMerge={(targetId) => void handleMergeResearchNodes(freshNode, targetId)}
+            onSetStatus={(status) => void handleSetResearchNodeStatus(freshNode, status)}
+            onReject={() => void handleRejectResearchNode(freshNode)}
+            onPublish={() => void handlePublishResearchCard(freshNode)}
+            onDelete={() => void handleDeleteResearchNode(freshNode)}
+          />
+        );
+      })()}
+
+      {/* Research Node Editor Modal */}
+      {researchNodeEditor && (() => {
+        const editorGraph = researchGraphs[researchNodeEditor.workspaceId];
+        if (!editorGraph?.enabled) return null;
+        const editorWsId = researchNodeEditor.workspaceId;
+        const isCreate = researchNodeEditor.mode.type === 'create';
+        return (
+          <ResearchNodeEditor
+            workspaceId={editorWsId}
+            graph={editorGraph}
+            mode={researchNodeEditor.mode}
+            provider={provider}
+            onClose={() => setResearchNodeEditor(null)}
+            onSaved={() => {
+              void Promise.all([refreshResearchGraph(editorWsId), refreshContextPack()]);
+              if (isCreate) {
+                setResearchNodeEditor(null);
+              }
+            }}
+            onGraphChanged={async () => {
+              await Promise.all([refreshResearchGraph(editorWsId), refreshContextPack()]);
+            }}
+          />
+        );
+      })()}
+
+      {/* Multi-Model Roundtable Modal */}
+      <RoundtableModal
+        open={roundtableOpen}
+        initialTopic={roundtableDraft}
+        health={providerHealth}
+        onClose={() => setRoundtableOpen(false)}
+        onStart={handleStartRoundtable}
+      />
+
+      {/* Read-Only VPS ClaudeWeb Importer Modal */}
+      <ClaudeWebImportModal
+        open={importOpen}
+        workspaceId={activeWorkspaceId}
+        activeTaskId={activeTaskId}
+        activeTaskTitle={activeTask?.title}
+        onClose={() => setImportOpen(false)}
+        onImported={async (result) => {
+          if (activeWorkspaceId) {
+            await refreshWorkspaceData(activeWorkspaceId);
+          }
+          setActiveTaskId(result.task.id);
+          await loadTaskRuns(result.task.id);
+          await refreshContextPack();
+        }}
+      />
+    </div>
+  );
+}
+export default App;

@@ -1,0 +1,455 @@
+@import "tailwindcss";
+@import "katex/dist/katex.min.css";
+
+/* ==========================================================================
+   Obsidian Prism Optical Design System (4 Palettes: 2 Dark + 2 Light)
+   ========================================================================== */
+
+:root {
+  --prism-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --prism-ease-spring: cubic-bezier(0.34, 1.4, 0.64, 1);
+  --prism-ease-sidebar: cubic-bezier(0.22, 1.08, 0.36, 1);
+
+  --prism-cobalt: #4285f4;
+  --prism-cyan: #5cc6fc;
+  --prism-iris: #9b72cb;
+  --prism-coral: #ea4335;
+  --prism-amber: #fbbc04;
+  --prism-emerald: #34a853;
+
+  --prism-spectrum: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(66, 133, 244, 0.72) 20%,
+    rgba(155, 114, 203, 0.85) 48%,
+    rgba(234, 67, 53, 0.72) 74%,
+    rgba(251, 188, 4, 0.75) 90%,
+    transparent 100%
+  );
+  --prism-conic: conic-gradient(
+    from 0deg,
+    #4285f4,
+    #5cc6fc 80deg,
+    #9b72cb 160deg,
+    #ea4335 240deg,
+    #fbbc04 310deg,
+    #4285f4 360deg
+  );
+}
+
+/* 1. 深空黑曜 (Obsidian Dark — Default) */
+html[data-prism-theme="obsidian"] {
+  color-scheme: dark;
+  --bg-canvas: #0b0b0e;
+  --bg-sidebar: #09090b;
+  --bg-surface: #13151c;
+  --bg-card: #14161e;
+  --bg-elevated: #1a1d27;
+  --bg-hover: rgba(255, 255, 255, 0.055);
+  --bg-active: rgba(255, 255, 255, 0.085);
+  --bg-input: #12141b;
+  --bg-code: #0d0f15;
+  --bg-user-bubble: rgba(255, 255, 255, 0.065);
+  --bg-popover: rgba(18, 20, 28, 0.94);
+
+  --border-subtle: rgba(218, 228, 255, 0.08);
+  --border-strong: rgba(218, 228, 255, 0.15);
+  --specular-top: inset 0 1px 0 rgba(255, 255, 255, 0.09);
+  --glass-shadow: 0 18px 44px -14px rgba(0, 0, 0, 0.72), 0 2px 10px -2px rgba(0, 0, 0, 0.45);
+  --composer-shadow: 0 20px 50px -16px rgba(0, 0, 0, 0.8), inset 0 1px 0 rgba(255, 255, 255, 0.1);
+
+  --text-primary: #f2f3f7;
+  --text-secondary: #98a0b3;
+  --text-muted: #666e80;
+  --accent: #5cc6fc;
+  --accent-solid: #3186ff;
+  --accent-soft: rgba(92, 198, 252, 0.14);
+
+  --send-bg: #f2f3f7;
+  --send-fg: #0c0d12;
+  --send-glow: 0 0 18px rgba(92, 198, 252, 0.35), 0 2px 8px rgba(0, 0, 0, 0.55);
+
+  --aura-1: rgba(49, 134, 255, 0.14);
+  --aura-2: rgba(155, 114, 203, 0.12);
+  --aura-3: rgba(92, 198, 252, 0.08);
+  --grid-dot: rgba(218, 228, 255, 0.045);
+}
+
+/* 2. 暖炭玄岩 (Warm Charcoal Dark) */
+html[data-prism-theme="warm-dark"] {
+  color-scheme: dark;
+  --bg-canvas: #141413;
+  --bg-sidebar: #10100f;
+  --bg-surface: #1b1a18;
+  --bg-card: #1d1c1a;
+  --bg-elevated: #242320;
+  --bg-hover: rgba(245, 240, 230, 0.055);
+  --bg-active: rgba(245, 240, 230, 0.09);
+  --bg-input: #191816;
+  --bg-code: #121110;
+  --bg-user-bubble: rgba(245, 240, 230, 0.07);
+  --bg-popover: rgba(27, 26, 24, 0.95);
+
+  --border-subtle: rgba(245, 240, 230, 0.09);
+  --border-strong: rgba(245, 240, 230, 0.16);
+  --specular-top: inset 0 1px 0 rgba(255, 248, 235, 0.085);
+  --glass-shadow: 0 18px 44px -14px rgba(0, 0, 0, 0.68), 0 2px 10px -2px rgba(0, 0, 0, 0.45);
+  --composer-shadow: 0 20px 50px -16px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 248, 235, 0.09);
+
+  --text-primary: #f4f1ea;
+  --text-secondary: #a69f93;
+  --text-muted: #736d63;
+  --accent: #e08d68;
+  --accent-solid: #d16d47;
+  --accent-soft: rgba(224, 141, 104, 0.15);
+
+  --send-bg: #f4f1ea;
+  --send-fg: #141413;
+  --send-glow: 0 0 16px rgba(224, 141, 104, 0.3), 0 2px 8px rgba(0, 0, 0, 0.5);
+
+  --aura-1: rgba(209, 109, 71, 0.12);
+  --aura-2: rgba(251, 188, 4, 0.07);
+  --aura-3: rgba(155, 114, 203, 0.08);
+  --grid-dot: rgba(245, 240, 230, 0.04);
+}
+
+/* 3. 白昼冷晶 (Daylight Crystal Light) */
+html[data-prism-theme="daylight"] {
+  color-scheme: light;
+  --bg-canvas: #f4f7fb;
+  --bg-sidebar: #e8eef6;
+  --bg-surface: #ffffff;
+  --bg-card: #ffffff;
+  --bg-elevated: #f8fafd;
+  --bg-hover: rgba(15, 23, 42, 0.05);
+  --bg-active: rgba(37, 99, 235, 0.09);
+  --bg-input: rgba(255, 255, 255, 0.92);
+  --bg-code: #0f131c;
+  --bg-user-bubble: #e6eef9;
+  --bg-popover: rgba(252, 253, 255, 0.96);
+
+  --border-subtle: rgba(15, 23, 42, 0.09);
+  --border-strong: rgba(15, 23, 42, 0.17);
+  --specular-top: inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  --glass-shadow: 0 14px 36px -10px rgba(15, 23, 42, 0.16), 0 2px 6px -2px rgba(15, 23, 42, 0.07);
+  --composer-shadow: 0 14px 34px -10px rgba(30, 58, 138, 0.16), 0 0 0 1px rgba(15, 23, 42, 0.07);
+
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #7c8aa0;
+  --accent: #2563eb;
+  --accent-solid: #2563eb;
+  --accent-soft: rgba(37, 99, 235, 0.1);
+
+  --send-bg: #0f172a;
+  --send-fg: #f8fafc;
+  --send-glow: 0 4px 14px rgba(37, 99, 235, 0.28);
+
+  --aura-1: rgba(56, 189, 248, 0.18);
+  --aura-2: rgba(124, 58, 237, 0.12);
+  --aura-3: rgba(37, 99, 235, 0.1);
+  --grid-dot: rgba(15, 23, 42, 0.055);
+}
+
+/* 4. 暖白画册 (Alabaster Editorial Light) */
+html[data-prism-theme="alabaster"] {
+  color-scheme: light;
+  --bg-canvas: #f6f4ee;
+  --bg-sidebar: #ebe6dc;
+  --bg-surface: #ffffff;
+  --bg-card: #ffffff;
+  --bg-elevated: #faf8f3;
+  --bg-hover: rgba(42, 32, 20, 0.055);
+  --bg-active: rgba(201, 100, 66, 0.1);
+  --bg-input: rgba(255, 255, 255, 0.94);
+  --bg-code: #181715;
+  --bg-user-bubble: #ece7dc;
+  --bg-popover: rgba(255, 253, 249, 0.97);
+
+  --border-subtle: rgba(42, 32, 20, 0.1);
+  --border-strong: rgba(42, 32, 20, 0.18);
+  --specular-top: inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  --glass-shadow: 0 14px 36px -10px rgba(42, 32, 20, 0.14), 0 2px 6px -2px rgba(42, 32, 20, 0.06);
+  --composer-shadow: 0 14px 34px -10px rgba(42, 32, 20, 0.15), 0 0 0 1px rgba(42, 32, 20, 0.08);
+
+  --text-primary: #1d1b18;
+  --text-secondary: #5e594f;
+  --text-muted: #8b8477;
+  --accent: #c96442;
+  --accent-solid: #c96442;
+  --accent-soft: rgba(201, 100, 66, 0.12);
+
+  --send-bg: #1d1b18;
+  --send-fg: #faf8f3;
+  --send-glow: 0 4px 14px rgba(201, 100, 66, 0.25);
+
+  --aura-1: rgba(201, 100, 66, 0.12);
+  --aura-2: rgba(251, 188, 4, 0.1);
+  --aura-3: rgba(155, 114, 203, 0.08);
+  --grid-dot: rgba(42, 32, 20, 0.05);
+}
+
+html[data-prism-theme] {
+  --bg-panel: var(--bg-surface);
+  --border-color: var(--border-strong);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  font-family: "Inter", "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  transition: background-color 0.22s var(--prism-ease-out), color 0.18s ease;
+}
+
+code,
+pre,
+.font-mono {
+  font-family: "JetBrains Mono", "Cascadia Code", "Fira Code", Consolas, ui-monospace, monospace;
+}
+
+select option,
+select optgroup {
+  background-color: var(--bg-card);
+  color: var(--text-primary);
+}
+
+/* Subtle Optical Scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}
+
+/* Optical Glass Utility Classes */
+.prism-card {
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--specular-top), 0 8px 28px -12px rgba(0, 0, 0, 0.35);
+}
+
+.prism-popover {
+  background: var(--bg-popover);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--specular-top), var(--glass-shadow);
+  backdrop-filter: blur(20px) saturate(140%);
+}
+
+/* Composer 1px Optical Prism Top Rim */
+.prism-composer {
+  position: relative;
+  background: var(--bg-input);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--composer-shadow);
+  backdrop-filter: blur(16px);
+  transition: border-color 0.18s ease, box-shadow 0.22s var(--prism-ease-out);
+}
+.prism-composer::before {
+  content: "";
+  position: absolute;
+  top: -1px;
+  left: 10%;
+  right: 10%;
+  height: 1.5px;
+  border-radius: 999px;
+  background: var(--prism-spectrum);
+  opacity: 0.55;
+  transition: opacity 0.25s var(--prism-ease-out), left 0.35s var(--prism-ease-out), right 0.35s var(--prism-ease-out);
+  pointer-events: none;
+}
+.prism-composer:focus-within::before,
+.prism-composer[data-streaming="true"]::before {
+  left: 3%;
+  right: 3%;
+  opacity: 1;
+}
+.prism-composer[data-streaming="true"]::before {
+  animation: prism-rim-flow 2.8s linear infinite;
+  background-size: 200% 100%;
+}
+
+/* Ambient Home & Conversation Bottom Aura */
+.prism-ambient-stage {
+  background-image:
+    radial-gradient(60% 42% at 50% 100%, var(--aura-1), transparent 72%),
+    radial-gradient(38% 34% at 24% 88%, var(--aura-2), transparent 70%),
+    radial-gradient(38% 34% at 76% 88%, var(--aura-3), transparent 70%),
+    radial-gradient(var(--grid-dot) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 100% 100%, 24px 24px;
+}
+
+/* Active Sidebar Indicator Bar */
+.prism-nav-active {
+  position: relative;
+  background: var(--bg-active);
+  box-shadow: var(--specular-top), inset 0 0 0 1px var(--border-subtle);
+}
+.prism-nav-active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 22%;
+  bottom: 22%;
+  width: 2.5px;
+  border-radius: 0 3px 3px 0;
+  background: linear-gradient(180deg, var(--prism-cyan), var(--prism-cobalt));
+  box-shadow: 0 0 8px rgba(92, 198, 252, 0.7);
+}
+
+/* Starfield Effort/Permission Slider */
+.prism-star-track {
+  background: linear-gradient(90deg, #1b2848 0%, #3b5bfd 38%, #7c3aed 72%, #c084fc 100%);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.45), 0 0 18px -4px rgba(124, 58, 237, 0.55);
+}
+
+/* Animations */
+@keyframes prism-rim-flow {
+  0% { background-position: 0% 50%; }
+  100% { background-position: 200% 50%; }
+}
+
+@keyframes prism-pop-in {
+  0% { opacity: 0; transform: translateY(6px) scale(0.985); }
+  100% { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@keyframes mascot-breathe {
+  0%, 100% { transform: translateY(0px) scaleY(1); }
+  50% { transform: translateY(-2px) scaleY(1.03); }
+}
+
+@keyframes mascot-hop {
+  0%, 100% { transform: translateY(0px) rotate(0deg); }
+  35% { transform: translateY(-6px) rotate(-3deg); }
+  70% { transform: translateY(-1px) rotate(2deg); }
+}
+
+@keyframes bubble-rise {
+  0% { transform: translateY(0) scale(0.7); opacity: 0; }
+  25% { opacity: 0.75; }
+  100% { transform: translateY(-68px) scale(1.1); opacity: 0; }
+}
+
+@keyframes prism-caret-breathe {
+  0%, 45%, 100% { opacity: 1; }
+  55%, 88% { opacity: 0.16; }
+}
+
+.animate-prism-pop {
+  animation: prism-pop-in 0.22s var(--prism-ease-out) both;
+}
+
+.animate-prism-caret {
+  animation: prism-caret-breathe 1.05s ease-in-out infinite;
+}
+
+.animate-mascot-idle {
+  animation: mascot-breathe 3.2s ease-in-out infinite;
+}
+
+.animate-mascot-busy {
+  animation: mascot-hop 0.65s var(--prism-ease-spring) infinite;
+}
+
+/* Editorial Prose Typography (Dark & Light Adaptive, Driven by --chat-font-size) */
+:root {
+  --chat-font-size: 15px;
+}
+.harness-chat-text {
+  font-size: var(--chat-font-size, 15px);
+}
+.harness-prose {
+  font-size: var(--chat-font-size, 15px);
+  line-height: 1.72;
+  color: var(--text-primary);
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
+  word-break: break-word;
+}
+.harness-prose pre {
+  max-width: 100%;
+  overflow-x: auto;
+  font-size: calc(var(--chat-font-size, 15px) * 0.88);
+}
+.harness-prose h1,
+.harness-prose h2,
+.harness-prose h3 {
+  font-weight: 600;
+  margin-top: 1.2em;
+  margin-bottom: 0.45em;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+}
+.harness-prose h1 { font-size: calc(var(--chat-font-size, 15px) * 1.36); }
+.harness-prose h2 { font-size: calc(var(--chat-font-size, 15px) * 1.2); }
+.harness-prose h3 { font-size: calc(var(--chat-font-size, 15px) * 1.07); }
+.harness-prose p { margin: 0.55em 0; }
+.harness-prose ul,
+.harness-prose ol {
+  margin: 0.5em 0;
+  padding-left: 1.4rem;
+}
+.harness-prose ul { list-style-type: disc; }
+.harness-prose ol { list-style-type: decimal; }
+.harness-prose li { margin: 0.24em 0; }
+.harness-prose blockquote {
+  border-left: 2.5px solid var(--accent);
+  padding: 0.2rem 0 0.2rem 0.9rem;
+  color: var(--text-secondary);
+  margin: 0.75em 0;
+  background: var(--accent-soft);
+  border-radius: 0 8px 8px 0;
+}
+.harness-prose hr {
+  border: 0;
+  height: 1px;
+  background: var(--border-subtle);
+  margin: 1.1rem 0;
+}
+.harness-prose table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 0.85em 0;
+  font-size: calc(var(--chat-font-size, 15px) * 0.91);
+}
+.harness-prose th,
+.harness-prose td {
+  border: 1px solid var(--border-subtle);
+  padding: 0.48rem 0.7rem;
+  text-align: left;
+}
+.harness-prose th {
+  background: var(--bg-hover);
+  font-weight: 600;
+}
+.harness-prose :not(pre) > code {
+  background: var(--accent-soft);
+  color: var(--accent);
+  padding: 0.14rem 0.4rem;
+  border-radius: 5px;
+  font-size: 0.85em;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.harness-prose .katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.5rem 0;
+}

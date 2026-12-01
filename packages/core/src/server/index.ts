@@ -1,0 +1,899 @@
+import { randomUUID } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { WebSocketServer, type WebSocket } from 'ws';
+import type {
+  AttachmentItem,
+  CreateTaskInput,
+  CreateResearchNodeInput,
+  CreateWorkspaceInput,
+  ImportVpsSessionInput,
+  NormalizedEvent,
+  ParallelReviewInput,
+  ProviderId,
+  UpdateResearchNodeInput,
+  ResolveApprovalInput,
+  RoundtableInput,
+  SaveVpsProfileInput,
+  StartRunInput,
+  UpdateTaskDocsInput,
+  UpdateWorkspaceInput,
+} from '@theteam/shared';
+
+const execFileAsync = promisify(execFile);
+import { HarnessOrchestrator } from '../runtime/orchestrator.js';
+import { detectArtifactFromPath } from '../runtime/artifact-detector.js';
+import {
+  computeCodexDisabledMcpNames,
+  discoverLocalMcpConfigs,
+  probeMcpServer,
+  readCodexConfigMcpNames,
+} from '../runtime/mcp-registry.js';
+import { normalizeStoredQuota, readAgyLocalQuota, readCodexLocalQuota } from '../runtime/quota-reader.js';
+import { sharedCodexAppServer } from '../adapters/codex-app-server.js';
+
+export interface DaemonServerOptions {
+  host?: string;
+  port?: number;
+  orchestrator?: HarnessOrchestrator;
+}
+
+export interface RunningDaemonServer {
+  port: number;
+  host: string;
+  url: string;
+  orchestrator: HarnessOrchestrator;
+  close: () => Promise<void>;
+}
+
+export async function startDaemonServer(options: DaemonServerOptions = {}): Promise<RunningDaemonServer> {
+  const host = options.host ?? '127.0.0.1';
+  const port = options.port ?? Number(process.env.THETEAM_PORT ?? process.env.MYHARNESS_PORT ?? 47821);
+  const orchestrator = options.orchestrator ?? new HarnessOrchestrator();
+  const wsClients = new Set<WebSocket>();
+  let localMcpsAutoSeeded = false;
+
+  const onEvent = (event: NormalizedEvent) => {
+    const payload = JSON.stringify(event);
+    for (const client of wsClients) {
+      if (client.readyState === client.OPEN) {
+        client.send(payload);
+      }
+    }
+  };
+  orchestrator.on('event', onEvent);
+  const broadcast = (payload: Record<string, unknown>) => {
+    const text = JSON.stringify(payload);
+    for (const client of wsClients) {
+      if (client.readyState === client.OPEN) client.send(text);
+    }
+  };
+  const onResearch = (payload: Record<string, unknown>) => broadcast(payload);
+  orchestrator.on('research', onResearch);
+
+  const server = http.createServer(async (req, res) => {
+    setCorsHeaders(res);
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    try {
+      const url = new URL(req.url || '/', `http://${host}`);
+      const pathname = url.pathname;
+      const method = req.method || 'GET';
+
+      // Health
+      if (method === 'GET' && pathname === '/api/health') {
+        return sendJson(res, 200, { ok: true, pid: process.pid, dataDir: orchestrator.store.dataDir });
+      }
+
+      // Native OS folder picker fallback (works in browser preview as well as Tauri)
+      if (method === 'POST' && pathname === '/api/system/pick-folder') {
+        const picked = await pickNativeFolder();
+        return sendJson(res, 200, { path: picked });
+      }
+
+      if (method === 'GET' && pathname === '/api/providers/health') {
+        const workspaceId = url.searchParams.get('workspaceId') ?? undefined;
+        const providers = await orchestrator.checkProvidersHealth(workspaceId);
+        return sendJson(res, 200, { providers });
+      }
+
+      if (method === 'GET' && pathname === '/api/providers/quotas') {
+        const forceRefresh = url.searchParams.get('refresh') === '1';
+        const stored = orchestrator.store.listProviderQuotas();
+        const byId = new Map(stored.map((q) => [q.provider, normalizeStoredQuota(q)]));
+        const getCodexDisabledMcpNames = () => {
+          const enabledNames = orchestrator.store
+            .listMcpServers()
+            .filter((s) => s.enabled)
+            .map((s) => s.name);
+          return computeCodexDisabledMcpNames(readCodexConfigMcpNames(), enabledNames);
+        };
+
+        // Fast local Codex baseline from ~/.codex/sessions (preserving any stored reset credits)
+        const existingCodex = byId.get('codex-local');
+        const codexLocal = readCodexLocalQuota();
+        if (codexLocal) {
+          const merged =
+            existingCodex?.resetCreditsAvailable !== undefined || existingCodex?.resetCredits !== undefined
+              ? {
+                  ...codexLocal,
+                  resetCreditsAvailable: existingCodex.resetCreditsAvailable,
+                  resetCredits: existingCodex.resetCredits,
+                }
+              : codexLocal;
+          byId.set('codex-local', merged);
+          orchestrator.store.saveProviderQuota(merged);
+        }
+
+        // Refresh Codex live account rate limits & reset credits via warm app-server (cached 60s)
+        const needCodexLiveNow = forceRefresh || existingCodex?.resetCreditsAvailable === undefined;
+        if (needCodexLiveNow) {
+          try {
+            const codexAccountQuota = await sharedCodexAppServer.readAccountRateLimits(getCodexDisabledMcpNames(), {
+              force: forceRefresh,
+            });
+            if (codexAccountQuota) {
+              byId.set('codex-local', codexAccountQuota);
+              orchestrator.store.saveProviderQuota(codexAccountQuota);
+            }
+          } catch {
+            // Keep fast local rollout quota fallback if codex CLI is unavailable
+          }
+        } else {
+          void sharedCodexAppServer
+            .readAccountRateLimits(getCodexDisabledMcpNames())
+            .then((codexAccountQuota) => {
+              if (codexAccountQuota) {
+                orchestrator.store.saveProviderQuota(codexAccountQuota);
+              }
+            })
+            .catch(() => {});
+        }
+
+        // Refresh Antigravity/Gemini real 5h/7d quota via official `agy -p "/quota"` (cached 90s)
+        const existingGemini = byId.get('gemini-local');
+        const hasLiveGemini = Boolean(existingGemini && existingGemini.source === 'live' && existingGemini.remainingPct !== null);
+        if (!hasLiveGemini || forceRefresh) {
+          const geminiLive = await readAgyLocalQuota({ force: forceRefresh });
+          if (geminiLive) {
+            byId.set('gemini-local', geminiLive);
+            orchestrator.store.saveProviderQuota(geminiLive);
+          }
+        } else {
+          // Background refresh if TTL expired without blocking HTTP response
+          void readAgyLocalQuota().then((geminiLive) => {
+            if (geminiLive) {
+              orchestrator.store.saveProviderQuota(geminiLive);
+            }
+          });
+        }
+        const now = new Date().toISOString();
+        const quotas = (['claude-vps', 'gemini-local', 'codex-local'] as const).map(
+          (provider) =>
+            byId.get(provider) ?? {
+              provider,
+              remainingPct: null,
+              source: 'unavailable' as const,
+              updatedAt: now,
+            },
+        );
+        return sendJson(res, 200, { quotas });
+      }
+
+      if (method === 'POST' && pathname === '/api/providers/codex-local/reset-credit') {
+        const body = await readJsonBody<{ creditId?: string }>(req);
+        const enabledNames = orchestrator.store
+          .listMcpServers()
+          .filter((s) => s.enabled)
+          .map((s) => s.name);
+        const disabledMcpNames = computeCodexDisabledMcpNames(readCodexConfigMcpNames(), enabledNames);
+        const result = await sharedCodexAppServer.consumeRateLimitResetCredit(disabledMcpNames, body.creditId);
+        if (result.quota) {
+          orchestrator.store.saveProviderQuota(result.quota);
+        }
+        return sendJson(res, 200, result);
+      }
+
+      // VPS Profiles
+      if (method === 'GET' && pathname === '/api/vps-profiles') {
+        return sendJson(res, 200, { profiles: orchestrator.store.listVpsProfiles() });
+      }
+      if (method === 'POST' && pathname === '/api/vps-profiles') {
+        const body = await readJsonBody<SaveVpsProfileInput>(req);
+        const profile = orchestrator.store.saveVpsProfile(body);
+        return sendJson(res, 200, { profile });
+      }
+      const vpsDeleteMatch = pathname.match(/^\/api\/vps-profiles\/([^/]+)$/);
+      if (method === 'DELETE' && vpsDeleteMatch) {
+        orchestrator.store.deleteVpsProfile(decodeURIComponent(vpsDeleteMatch[1]));
+        return sendJson(res, 200, { ok: true });
+      }
+
+      // Read-only ClaudeWeb VPS Session Listing & Local Import
+      if (method === 'GET' && pathname === '/api/vps/claudeweb-sessions') {
+        const workspaceId = url.searchParams.get('workspaceId') ?? undefined;
+        const vpsProfileId = url.searchParams.get('vpsProfileId') ?? undefined;
+        const sessions = await orchestrator.listVpsClaudeWebSessions({ workspaceId, vpsProfileId });
+        return sendJson(res, 200, { sessions });
+      }
+      if (method === 'POST' && pathname === '/api/vps/claudeweb-import') {
+        const body = await readJsonBody<ImportVpsSessionInput>(req);
+        const result = await orchestrator.importVpsClaudeWebSession(body);
+        return sendJson(res, 200, result);
+      }
+
+      // User Profile (global display name, preferred salutation, bio, avatar)
+      if (method === 'GET' && pathname === '/api/user-profile') {
+        return sendJson(res, 200, { profile: orchestrator.store.getUserProfile() });
+      }
+      if (method === 'PUT' && pathname === '/api/user-profile') {
+        const body = await readJsonBody<Partial<import('@theteam/shared').UserProfile>>(req);
+        const profile = orchestrator.store.saveUserProfile(body);
+        return sendJson(res, 200, { profile });
+      }
+
+      // Workspaces
+      if (method === 'GET' && pathname === '/api/workspaces') {
+        return sendJson(res, 200, { workspaces: orchestrator.store.listWorkspaces() });
+      }
+      if (method === 'POST' && pathname === '/api/workspaces') {
+        const body = await readJsonBody<CreateWorkspaceInput>(req);
+        const workspace = orchestrator.store.createWorkspace(body);
+        return sendJson(res, 201, { workspace });
+      }
+      const wsMatch = pathname.match(/^\/api\/workspaces\/([^/]+)$/);
+      if (method === 'PATCH' && wsMatch) {
+        const body = await readJsonBody<UpdateWorkspaceInput>(req);
+        const workspace = orchestrator.store.updateWorkspace(decodeURIComponent(wsMatch[1]), body);
+        if (!workspace) return sendJson(res, 404, { error: 'Workspace not found' });
+        return sendJson(res, 200, { workspace });
+      }
+      if (method === 'DELETE' && wsMatch) {
+        orchestrator.store.deleteWorkspace(decodeURIComponent(wsMatch[1]));
+        return sendJson(res, 200, { ok: true });
+      }
+
+      // Workspace Attachments (local-only storage for dragged/pasted files & screenshots)
+      const wsAttachMatch = pathname.match(/^\/api\/workspaces\/([^/]+)\/attachments$/);
+      if (method === 'POST' && wsAttachMatch) {
+        const wsId = decodeURIComponent(wsAttachMatch[1]);
+        const ws = orchestrator.store.getWorkspace(wsId);
+        if (!ws) return sendJson(res, 404, { error: 'Workspace not found' });
+        const body = await readJsonBody<{
+          name?: string;
+          mimeType?: string;
+          dataBase64?: string;
+          sourcePath?: string;
+        }>(req);
+        const attDir = orchestrator.store.getWorkspaceAttachmentsDir(wsId);
+        let buf: Buffer;
+        let origName = body.name?.trim() || 'attachment';
+
+        if (body.sourcePath && fs.existsSync(body.sourcePath)) {
+          buf = fs.readFileSync(body.sourcePath);
+          origName = body.name?.trim() || path.basename(body.sourcePath);
+        } else if (body.dataBase64) {
+          const cleanB64 = body.dataBase64.includes(',') ? body.dataBase64.split(',').pop()! : body.dataBase64;
+          buf = Buffer.from(cleanB64, 'base64');
+        } else {
+          return sendJson(res, 400, { error: 'Missing attachment content or sourcePath' });
+        }
+
+        if (buf.length > 25 * 1024 * 1024) {
+          return sendJson(res, 413, { error: '单个附件不能超过 25MB' });
+        }
+
+        const safeBase = origName.replace(/[^\w.\-\u4e00-\u9fa5]/g, '_').slice(0, 80) || 'file';
+        const storedId = `${randomUUID().slice(0, 8)}-${safeBase}`;
+        const localPath = path.join(attDir, storedId);
+        fs.writeFileSync(localPath, buf);
+
+        const mimeType = body.mimeType || guessMimeFromExt(path.extname(safeBase));
+        const isImage = mimeType.startsWith('image/');
+        const attachment: AttachmentItem = {
+          id: storedId,
+          name: origName,
+          localPath,
+          mimeType,
+          size: buf.length,
+          isImage,
+          previewUrl: `/api/workspaces/${encodeURIComponent(wsId)}/attachments/${encodeURIComponent(storedId)}`,
+        };
+        return sendJson(res, 201, { attachment });
+      }
+
+      const wsAttachRawMatch = pathname.match(/^\/api\/workspaces\/([^/]+)\/attachments\/([^/]+)$/);
+      if (method === 'GET' && wsAttachRawMatch) {
+        const wsId = decodeURIComponent(wsAttachRawMatch[1]);
+        const filename = decodeURIComponent(wsAttachRawMatch[2]);
+        if (!filename || filename.includes('/') || filename.includes('\\') || filename.includes('..')) {
+          return sendJson(res, 400, { error: 'Invalid filename' });
+        }
+        const attDir = orchestrator.store.getWorkspaceAttachmentsDir(wsId);
+        const full = path.join(attDir, filename);
+        if (!fs.existsSync(full)) return sendJson(res, 404, { error: 'Attachment not found' });
+        return streamFileWithRange(req, res, full, guessMimeFromExt(path.extname(filename)));
+      }
+
+      const wsFilesMatch = pathname.match(/^\/api\/workspaces\/([^/]+)\/files$/);
+      if (method === 'GET' && wsFilesMatch) {
+        const ws = orchestrator.store.getWorkspace(decodeURIComponent(wsFilesMatch[1]));
+        if (!ws) return sendJson(res, 404, { error: 'Workspace not found' });
+        const files = await orchestrator.context.listWorkspaceFiles(ws.rootPath);
+        return sendJson(res, 200, { files });
+      }
+
+      const wsDiffMatch = pathname.match(/^\/api\/workspaces\/([^/]+)\/git-diff$/);
+      if (method === 'GET' && wsDiffMatch) {
+        const ws = orchestrator.store.getWorkspace(decodeURIComponent(wsDiffMatch[1]));
+        if (!ws) return sendJson(res, 404, { error: 'Workspace not found' });
+        const diff = await orchestrator.context.getWorkspaceGitDiff(ws.rootPath);
+        return sendJson(res, 200, { diff });
+      }
+
+      const wsArtifactsMatch = pathname.match(/^\/api\/workspaces\/([^/]+)\/artifacts$/);
+      if (method === 'GET' && wsArtifactsMatch) {
+        const wsId = decodeURIComponent(wsArtifactsMatch[1]);
+        return sendJson(res, 200, { artifacts: orchestrator.store.listArtifacts(wsId) });
+      }
+      if (method === 'POST' && wsArtifactsMatch) {
+        const wsId = decodeURIComponent(wsArtifactsMatch[1]);
+        const ws = orchestrator.store.getWorkspace(wsId);
+        if (!ws) return sendJson(res, 404, { error: 'Workspace not found' });
+        const body = await readJsonBody<{ localPath: string }>(req);
+        const resolved = path.isAbsolute(body.localPath)
+          ? body.localPath
+          : path.resolve(ws.rootPath, body.localPath.replace(/^\/workspace\/?/, ''));
+        const item = detectArtifactFromPath(resolved, 'manual', wsId);
+        if (!item) return sendJson(res, 400, { error: 'Unsupported or missing artifact file' });
+        orchestrator.store.saveArtifact(item);
+        return sendJson(res, 201, { artifact: item });
+      }
+
+      // Tasks
+      const wsTasksMatch = pathname.match(/^\/api\/workspaces\/([^/]+)\/tasks$/);
+      if (method === 'GET' && wsTasksMatch) {
+        return sendJson(res, 200, { tasks: orchestrator.store.listTasks(decodeURIComponent(wsTasksMatch[1])) });
+      }
+      if (method === 'POST' && wsTasksMatch) {
+        const body = await readJsonBody<CreateTaskInput>(req);
+        const task = orchestrator.store.createTask(decodeURIComponent(wsTasksMatch[1]), body.title, body.initialSpec);
+        return sendJson(res, 201, { task });
+      }
+
+      const taskMatch = pathname.match(/^\/api\/tasks\/([^/]+)$/);
+      if (method === 'PATCH' && taskMatch) {
+        const taskId = decodeURIComponent(taskMatch[1]);
+        const body = await readJsonBody<{
+          title?: string;
+          status?: 'active' | 'archived';
+          workspaceId?: string;
+          nodeId?: string | null;
+        }>(req);
+        let task = orchestrator.store.getTask(taskId);
+        if (!task) return sendJson(res, 404, { error: 'Task not found' });
+        if (body.title !== undefined) {
+          task = orchestrator.store.renameTask(taskId, body.title);
+        }
+        if (body.status === 'active' || body.status === 'archived') {
+          task = orchestrator.store.setTaskStatus(taskId, body.status);
+        }
+        if (body.workspaceId && body.workspaceId !== task?.workspaceId) {
+          task = orchestrator.store.moveTaskToWorkspace(taskId, body.workspaceId);
+        }
+        if (body.nodeId !== undefined && task) {
+          task = orchestrator.store.setTaskNode(taskId, body.nodeId || null);
+          broadcast({ type: 'research.updated', workspaceId: task?.workspaceId });
+        }
+        if (!task) return sendJson(res, 404, { error: 'Task not found' });
+        return sendJson(res, 200, { task });
+      }
+      if (method === 'DELETE' && taskMatch) {
+        orchestrator.store.deleteTask(decodeURIComponent(taskMatch[1]));
+        return sendJson(res, 200, { ok: true });
+      }
+
+      // ---- Research DAG (科研进度树) ----
+      const researchWsMatch = pathname.match(/^\/api\/workspaces\/([^/]+)\/research$/);
+      if (researchWsMatch) {
+        const wsId = decodeURIComponent(researchWsMatch[1]);
+        if (!orchestrator.store.getWorkspace(wsId)) return sendJson(res, 404, { error: 'Workspace not found' });
+        if (method === 'GET') {
+          return sendJson(res, 200, { graph: orchestrator.store.getResearchGraph(wsId) });
+        }
+        if (method === 'PATCH') {
+          const body = await readJsonBody<{ enabled?: boolean }>(req);
+          if (body.enabled !== undefined) orchestrator.store.setResearchEnabled(wsId, Boolean(body.enabled));
+          broadcast({ type: 'research.updated', workspaceId: wsId });
+          return sendJson(res, 200, { graph: orchestrator.store.getResearchGraph(wsId) });
+        }
+      }
+
+      const researchStagesMatch = pathname.match(/^\/api\/workspaces\/([^/]+)\/research\/stages$/);
+      if (method === 'POST' && researchStagesMatch) {
+        const wsId = decodeURIComponent(researchStagesMatch[1]);
+        const body = await readJsonBody<{ title: string; orderIndex?: number; color?: string }>(req);
+        const stage = orchestrator.store.createResearchStage(wsId, body.title ?? '', body.orderIndex, body.color);
+        broadcast({ type: 'research.updated', workspaceId: wsId });
+        return sendJson(res, 201, { stage });
+      }
+      const researchStageMatch = pathname.match(/^\/api\/research\/stages\/([^/]+)$/);
+      if (researchStageMatch) {
+        const id = decodeURIComponent(researchStageMatch[1]);
+        if (method === 'PATCH') {
+          const body = await readJsonBody<{ title?: string; orderIndex?: number; color?: string | null }>(req);
+          const stage = orchestrator.store.updateResearchStage(id, body);
+          if (!stage) return sendJson(res, 404, { error: 'Stage not found' });
+          broadcast({ type: 'research.updated', workspaceId: stage.workspaceId });
+          return sendJson(res, 200, { stage });
+        }
+        if (method === 'DELETE') {
+          orchestrator.store.deleteResearchStage(id);
+          broadcast({ type: 'research.updated' });
+          return sendJson(res, 200, { ok: true });
+        }
+      }
+
+      const researchNodesMatch = pathname.match(/^\/api\/workspaces\/([^/]+)\/research\/nodes$/);
+      if (method === 'POST' && researchNodesMatch) {
+        const wsId = decodeURIComponent(researchNodesMatch[1]);
+        const body = await readJsonBody<CreateResearchNodeInput>(req);
+        try {
+          const node = orchestrator.store.createResearchNode(wsId, body);
+          broadcast({ type: 'research.updated', workspaceId: wsId, nodeId: node.id });
+          return sendJson(res, 201, { node });
+        } catch (err) {
+          return sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+        }
+      }
+
+      const researchNodeActionMatch = pathname.match(/^\/api\/research\/nodes\/([^/]+)(?:\/(publish|open-task|draft))?$/);
+      if (researchNodeActionMatch) {
+        const id = decodeURIComponent(researchNodeActionMatch[1]);
+        const action = researchNodeActionMatch[2];
+        const existing = orchestrator.store.getResearchNode(id);
+        if (!existing) return sendJson(res, 404, { error: 'Node not found' });
+        const done = (status: number, payload: unknown) => {
+          broadcast({ type: 'research.updated', workspaceId: existing.workspaceId, nodeId: id });
+          return sendJson(res, status, payload);
+        };
+
+        if (!action && method === 'PATCH') {
+          const body = await readJsonBody<UpdateResearchNodeInput>(req);
+          try {
+            return done(200, { node: orchestrator.store.updateResearchNode(id, body) });
+          } catch (err) {
+            return sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+          }
+        }
+        if (!action && method === 'DELETE') {
+          try {
+            orchestrator.store.deleteResearchNode(id);
+            return done(200, { ok: true });
+          } catch (err) {
+            return sendJson(res, 409, { error: err instanceof Error ? err.message : String(err) });
+          }
+        }
+        if (action === 'publish' && method === 'POST') {
+          return done(200, { node: orchestrator.store.publishResearchCard(id) });
+        }
+        if (action === 'open-task' && method === 'POST') {
+          // Lazy binding: a node becomes a conversation the first time you step into it.
+          const graph = orchestrator.store.getResearchGraph(existing.workspaceId);
+          const existingTaskId = graph.nodeTasks[id]?.[0];
+          let task = existingTaskId ? orchestrator.store.getTask(existingTaskId) : null;
+          if (!task) {
+            task = orchestrator.store.createTask(existing.workspaceId, existing.title);
+            task = orchestrator.store.setTaskNode(task.id, id);
+          }
+          return done(200, { task });
+        }
+        if (action === 'draft' && method === 'POST') {
+          const body = await readJsonBody<{ kind?: 'card' | 'tombstone'; provider?: ProviderId }>(req);
+          try {
+            const run = await orchestrator.draftResearchNode(
+              id,
+              body.kind === 'card' ? 'card' : 'tombstone',
+              body.provider,
+            );
+            return sendJson(res, 202, { run });
+          } catch (err) {
+            return sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+          }
+        }
+      }
+
+      if (pathname === '/api/research/edges' && (method === 'POST' || method === 'DELETE')) {
+        const body = await readJsonBody<{ fromId: string; toId: string }>(req);
+        const from = orchestrator.store.getResearchNode(body.fromId);
+        try {
+          if (method === 'POST') orchestrator.store.addResearchEdge(body.fromId, body.toId);
+          else orchestrator.store.removeResearchEdge(body.fromId, body.toId);
+        } catch (err) {
+          return sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+        }
+        broadcast({ type: 'research.updated', workspaceId: from?.workspaceId });
+        return sendJson(res, 200, { ok: true });
+      }
+
+      // Skills Registry (MyHarness custom + Antigravity + Codex auto-discovery)
+      if (method === 'GET' && pathname === '/api/skills') {
+        const wsId = url.searchParams.get('workspaceId') ?? undefined;
+        const ws = wsId ? orchestrator.store.getWorkspace(wsId) : null;
+        const skills = orchestrator.skills.listSkills(ws?.rootPath, false);
+        return sendJson(res, 200, { skills });
+      }
+      if (method === 'POST' && pathname === '/api/skills') {
+        const body = await readJsonBody<{ name: string; description: string; body: string }>(req);
+        const skill = orchestrator.skills.saveCustomSkill(body);
+        return sendJson(res, 201, { skill });
+      }
+      const skillMatch = pathname.match(/^\/api\/skills\/([^/]+)$/);
+      if (method === 'GET' && skillMatch) {
+        const id = decodeURIComponent(skillMatch[1]);
+        const wsId = url.searchParams.get('workspaceId') ?? undefined;
+        const ws = wsId ? orchestrator.store.getWorkspace(wsId) : null;
+        const skill = orchestrator.skills.getSkillContent(id, ws?.rootPath);
+        if (!skill) return sendJson(res, 404, { error: 'Skill not found' });
+        return sendJson(res, 200, { skill });
+      }
+      if (method === 'PATCH' && skillMatch) {
+        const id = decodeURIComponent(skillMatch[1]);
+        const body = await readJsonBody<{ enabled?: boolean }>(req);
+        if (body.enabled !== undefined) {
+          orchestrator.store.setSkillEnabled(id, Boolean(body.enabled));
+        }
+        return sendJson(res, 200, { ok: true });
+      }
+      if (method === 'DELETE' && skillMatch) {
+        orchestrator.skills.deleteCustomSkill(decodeURIComponent(skillMatch[1]));
+        return sendJson(res, 200, { ok: true });
+      }
+
+      // MCP Servers Management & Live Probe
+      if (method === 'GET' && pathname === '/api/mcp-servers') {
+        let servers = orchestrator.store.listMcpServers();
+        if (!localMcpsAutoSeeded && servers.length === 0) {
+          localMcpsAutoSeeded = true;
+          const discovered = discoverLocalMcpConfigs();
+          for (const item of discovered) {
+            orchestrator.store.saveMcpServer({ ...item, enabled: false });
+          }
+          servers = orchestrator.store.listMcpServers();
+        }
+        return sendJson(res, 200, { servers });
+      }
+      if (method === 'POST' && pathname === '/api/mcp-servers') {
+        const body = await readJsonBody<Partial<import('@theteam/shared').McpServerConfig> & { name: string }>(req);
+        const serverCfg = orchestrator.store.saveMcpServer(body);
+        return sendJson(res, 200, { server: serverCfg });
+      }
+      if (method === 'POST' && pathname === '/api/mcp-servers/import-local') {
+        const existing = orchestrator.store.listMcpServers();
+        const existingNames = new Set(existing.map((s) => s.name.toLowerCase()));
+        const discovered = discoverLocalMcpConfigs();
+        const imported = [];
+        for (const item of discovered) {
+          if (existingNames.has(item.name.toLowerCase())) continue;
+          existingNames.add(item.name.toLowerCase());
+          imported.push(orchestrator.store.saveMcpServer(item));
+        }
+        return sendJson(res, 200, {
+          imported,
+          totalDiscovered: discovered.length,
+          servers: orchestrator.store.listMcpServers(),
+        });
+      }
+      const mcpProbeMatch = pathname.match(/^\/api\/mcp-servers\/([^/]+)\/probe$/);
+      if (method === 'POST' && mcpProbeMatch) {
+        const id = decodeURIComponent(mcpProbeMatch[1]);
+        const serverCfg = orchestrator.store.listMcpServers().find((s) => s.id === id);
+        if (!serverCfg) return sendJson(res, 404, { error: 'MCP server not found' });
+        const result = await probeMcpServer(serverCfg);
+        return sendJson(res, 200, result);
+      }
+      const mcpDeleteMatch = pathname.match(/^\/api\/mcp-servers\/([^/]+)$/);
+      if (method === 'DELETE' && mcpDeleteMatch) {
+        orchestrator.store.deleteMcpServer(decodeURIComponent(mcpDeleteMatch[1]));
+        return sendJson(res, 200, { ok: true });
+      }
+
+      const taskDocsMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/docs$/);
+      if (method === 'GET' && taskDocsMatch) {
+        const docs = orchestrator.store.readTaskDocs(decodeURIComponent(taskDocsMatch[1]));
+        return sendJson(res, 200, { docs });
+      }
+      if (method === 'PUT' && taskDocsMatch) {
+        const body = await readJsonBody<UpdateTaskDocsInput>(req);
+        orchestrator.store.writeTaskDocs(decodeURIComponent(taskDocsMatch[1]), body);
+        return sendJson(res, 200, { ok: true });
+      }
+
+      const taskPackMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/context-pack$/);
+      if (method === 'POST' && taskPackMatch) {
+        const taskId = decodeURIComponent(taskPackMatch[1]);
+        const task = orchestrator.store.getTask(taskId);
+        if (!task) return sendJson(res, 404, { error: 'Task not found' });
+        const body = await readJsonBody<{
+          overrides?: Array<{ id: string; enabled?: boolean }>;
+          extraFilePaths?: string[];
+          includeGitDiff?: boolean;
+        }>(req);
+        const pack = await orchestrator.context.buildPack(task.workspaceId, taskId, body);
+        return sendJson(res, 200, { pack });
+      }
+
+      const taskRunsMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/runs$/);
+      if (method === 'GET' && taskRunsMatch) {
+        const taskId = decodeURIComponent(taskRunsMatch[1]);
+        const limitParam = url.searchParams.get('limit');
+        const beforeParam = url.searchParams.get('beforeSeq');
+        if (limitParam) {
+          const limit = Number(limitParam) || 12;
+          const beforeSeq = beforeParam ? Number(beforeParam) : undefined;
+          const page = orchestrator.store.listRunsPaginated(taskId, {
+            limit,
+            beforeSeq: Number.isFinite(beforeSeq) ? beforeSeq : undefined,
+          });
+          return sendJson(res, 200, page);
+        }
+        const runs = orchestrator.store.listRuns(taskId);
+        return sendJson(res, 200, { runs, totalCount: runs.length, hasMore: false });
+      }
+
+      const taskRedistillMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/redistill-handoff$/);
+      if (method === 'POST' && taskRedistillMatch) {
+        const taskId = decodeURIComponent(taskRedistillMatch[1]);
+        const task = orchestrator.store.getTask(taskId);
+        if (!task) return sendJson(res, 404, { error: 'Task not found' });
+        const run = await orchestrator.redistillHandoff(task.workspaceId, taskId);
+        return sendJson(res, 202, { run });
+      }
+
+      // Conversation Rewind (Edit & Re-send), Branch From Here, and Single-Run Retract
+      const taskRewindMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/rewind$/);
+      if (method === 'POST' && taskRewindMatch) {
+        const taskId = decodeURIComponent(taskRewindMatch[1]);
+        const body = await readJsonBody<{ runId: string }>(req);
+        if (!body.runId) return sendJson(res, 400, { error: 'Missing runId' });
+        const result = orchestrator.store.rewindTaskFromRun(taskId, body.runId);
+        for (const delId of result.deletedRunIds) {
+          orchestrator.abortRun(delId);
+        }
+        return sendJson(res, 200, result);
+      }
+
+      const taskBranchMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/branch$/);
+      if (method === 'POST' && taskBranchMatch) {
+        const taskId = decodeURIComponent(taskBranchMatch[1]);
+        const body = await readJsonBody<{
+          upToRunId: string;
+          includeTargetRun?: boolean;
+          title?: string;
+        }>(req);
+        if (!body.upToRunId) return sendJson(res, 400, { error: 'Missing upToRunId' });
+        const result = orchestrator.store.branchTaskFromRun(taskId, body.upToRunId, {
+          includeTargetRun: body.includeTargetRun,
+          title: body.title,
+        });
+        return sendJson(res, 201, result);
+      }
+
+      const taskRunDeleteMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/runs\/([^/]+)$/);
+      if (method === 'DELETE' && taskRunDeleteMatch) {
+        const taskId = decodeURIComponent(taskRunDeleteMatch[1]);
+        const runId = decodeURIComponent(taskRunDeleteMatch[2]);
+        orchestrator.abortRun(runId);
+        const ok = orchestrator.store.deleteSingleRun(taskId, runId);
+        return sendJson(res, ok ? 200 : 404, { ok });
+      }
+
+      // Runs, Parallel Review & Roundtable
+      if (method === 'POST' && pathname === '/api/runs') {
+        const body = await readJsonBody<StartRunInput>(req);
+        const run = await orchestrator.startRun(body);
+        return sendJson(res, 202, { run });
+      }
+      if (method === 'POST' && pathname === '/api/runs/parallel-review') {
+        const body = await readJsonBody<ParallelReviewInput>(req);
+        const runs = await orchestrator.startParallelReview(body);
+        return sendJson(res, 202, { runs });
+      }
+      if (method === 'POST' && pathname === '/api/runs/roundtable') {
+        const body = await readJsonBody<RoundtableInput>(req);
+        const result = await orchestrator.startRoundtable(body);
+        return sendJson(res, 202, result);
+      }
+
+      const runEventsMatch = pathname.match(/^\/api\/runs\/([^/]+)\/events$/);
+      if (method === 'GET' && runEventsMatch) {
+        const events = orchestrator.store.listRunEvents(decodeURIComponent(runEventsMatch[1]));
+        return sendJson(res, 200, { events });
+      }
+
+      const confirmDispatchMatch = pathname.match(/^\/api\/runs\/([^/]+)\/confirm-dispatch$/);
+      if (method === 'POST' && confirmDispatchMatch) {
+        const run = await orchestrator.confirmDispatch(decodeURIComponent(confirmDispatchMatch[1]));
+        return sendJson(res, 202, { run });
+      }
+
+      const runAbortMatch = pathname.match(/^\/api\/runs\/([^/]+)\/abort$/);
+      if (method === 'POST' && runAbortMatch) {
+        const aborted = orchestrator.abortRun(decodeURIComponent(runAbortMatch[1]));
+        return sendJson(res, 200, { aborted });
+      }
+
+      // Approvals
+      if (method === 'GET' && pathname === '/api/approvals') {
+        return sendJson(res, 200, { pending: orchestrator.approvals.listPending() });
+      }
+      const approvalResolveMatch = pathname.match(/^\/api\/approvals\/([^/]+)\/resolve$/);
+      if (method === 'POST' && approvalResolveMatch) {
+        const body = await readJsonBody<ResolveApprovalInput>(req);
+        const ok = orchestrator.resolveApproval(decodeURIComponent(approvalResolveMatch[1]), body.decision);
+        return sendJson(res, ok ? 200 : 404, { ok });
+      }
+
+      // Raw Artifact Streaming (supports video Range requests, HTML, PDF, images)
+      const artifactRawMatch = pathname.match(/^\/api\/artifacts\/([^/]+)\/raw$/);
+      if (method === 'GET' && artifactRawMatch) {
+        const id = decodeURIComponent(artifactRawMatch[1]);
+        const wsId = url.searchParams.get('workspaceId') || '';
+        const artifacts = wsId ? orchestrator.store.listArtifacts(wsId) : [];
+        const item = artifacts.find((a) => a.id === id);
+        if (!item || !fs.existsSync(item.localPath)) {
+          return sendJson(res, 404, { error: 'Artifact not found' });
+        }
+        return streamFileWithRange(req, res, item.localPath, item.mimeType);
+      }
+
+      sendJson(res, 404, { error: `Route not found: ${method} ${pathname}` });
+    } catch (err) {
+      sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  const wss = new WebSocketServer({ server, path: '/ws' });
+  wss.on('connection', (socket) => {
+    wsClients.add(socket);
+    socket.on('close', () => wsClients.delete(socket));
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, host, () => resolve());
+  });
+
+  const addr = server.address();
+  const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+
+  return {
+    host,
+    port: actualPort,
+    url: `http://${host}:${actualPort}`,
+    orchestrator,
+    close: async () => {
+      orchestrator.off('event', onEvent);
+      orchestrator.off('research', onResearch);
+      for (const client of wsClients) client.close();
+      wsClients.clear();
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      orchestrator.store.close();
+    },
+  };
+}
+
+function setCorsHeaders(res: http.ServerResponse): void {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+}
+
+function sendJson(res: http.ServerResponse, status: number, data: unknown): void {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(data));
+}
+
+async function readJsonBody<T>(req: http.IncomingMessage): Promise<T> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+  }
+  const text = Buffer.concat(chunks).toString('utf8').trim();
+  if (!text) return {} as T;
+  return JSON.parse(text) as T;
+}
+
+function streamFileWithRange(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  filePath: string,
+  mimeType: string,
+): void {
+  const stat = fs.statSync(filePath);
+  const total = stat.size;
+  const range = req.headers.range;
+
+  if (range) {
+    const match = range.match(/bytes=(\d*)-(\d*)/);
+    const start = match?.[1] ? Number(match[1]) : 0;
+    const end = match?.[2] ? Math.min(total - 1, Number(match[2])) : total - 1;
+    res.writeHead(206, {
+      'Content-Range': `bytes ${start}-${end}/${total}`,
+      'Accept-Ranges': 'bytes',
+      'Content-Length': end - start + 1,
+      'Content-Type': mimeType,
+    });
+    fs.createReadStream(filePath, { start, end }).pipe(res);
+    return;
+  }
+
+  res.writeHead(200, {
+    'Content-Length': total,
+    'Accept-Ranges': 'bytes',
+    'Content-Type': mimeType,
+  });
+  fs.createReadStream(filePath).pipe(res);
+}
+
+function guessMimeFromExt(ext: string): string {
+  const map: Record<string, string> = {
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp',
+    '.gif': 'image/gif',
+    '.svg': 'image/svg+xml',
+    '.pdf': 'application/pdf',
+    '.md': 'text/markdown',
+    '.txt': 'text/plain',
+    '.json': 'application/json',
+    '.csv': 'text/csv',
+    '.html': 'text/html',
+    '.py': 'text/x-python',
+    '.ts': 'text/typescript',
+    '.tsx': 'text/typescript',
+    '.js': 'text/javascript',
+  };
+  return map[ext.toLowerCase()] ?? 'application/octet-stream';
+}
+
+async function pickNativeFolder(): Promise<string | null> {
+  if (process.platform !== 'win32') return null;
+  const script = [
+    'Add-Type -AssemblyName System.Windows.Forms',
+    '[System.Windows.Forms.Application]::EnableVisualStyles()',
+    '$dlg = New-Object System.Windows.Forms.FolderBrowserDialog',
+    "$dlg.Description = '选择本地 Windows 项目文件夹'",
+    '$dlg.UseDescriptionForTitle = $true',
+    '$dlg.ShowNewFolderButton = $true',
+    '$owner = New-Object System.Windows.Forms.Form',
+    '$owner.TopMost = $true',
+    "$owner.StartPosition = 'CenterScreen'",
+    '$res = $dlg.ShowDialog($owner)',
+    '$owner.Dispose()',
+    'if ($res -eq [System.Windows.Forms.DialogResult]::OK -and $dlg.SelectedPath) {',
+    '  [Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+    '  Write-Output $dlg.SelectedPath',
+    '}',
+  ].join('\n');
+  try {
+    const { stdout } = await execFileAsync(
+      'powershell.exe',
+      ['-NoProfile', '-STA', '-Command', script],
+      { timeout: 120000, windowsHide: true },
+    );
+    const chosen = stdout.trim();
+    return chosen || null;
+  } catch {
+    return null;
+  }
+}

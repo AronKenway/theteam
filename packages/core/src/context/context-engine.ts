@@ -1,0 +1,520 @@
+import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import {
+  DISPATCH_NEEDS_CONFIRMATION_MARKER,
+  HANDOFF_END_MARKER,
+  HANDOFF_START_MARKER,
+  type ContextItem,
+  type ContextPack,
+  type RunRequest,
+} from '@theteam/shared';
+import type { HarnessStore } from '../storage/workspace-store.js';
+import { VirtualPathMapper } from '../bridge/virtual-fs.js';
+import {
+  ancestorsTopo,
+  hashText,
+  indexGraph,
+  pathPitfalls,
+  renderNodeBlock,
+  renderPathBlock,
+  renderPitfallsBlock,
+  renderStagesBlock,
+} from '../research/research-graph.js';
+
+const execFileAsync = promisify(execFile);
+
+/**
+ * Rough token estimator that accounts for mixed CJK (~1.6 chars/token) and Latin/code (~4 chars/token).
+ */
+export function estimateTokens(text: string): number {
+  if (!text) return 0;
+  let cjkCount = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0x4e00 && code <= 0x9fff) cjkCount++;
+  }
+  const nonCjk = text.length - cjkCount;
+  return Math.ceil(cjkCount / 1.5 + nonCjk / 4);
+}
+
+/**
+ * Preamble for a run another model dispatched via peer_dispatch. Unconfirmed dispatches carry the
+ * user's own request so the executor can judge intent; the executor — not a UI prompt — is the gate.
+ */
+export function renderDispatchBlock(dispatch: NonNullable<RunRequest['dispatch']>): string {
+  if (dispatch.confirmed) {
+    return [
+      '<dispatch_note>',
+      `下面的指令由 ${dispatch.fromDisplay} 派发。执行方上次对它提出了顾虑，用户看过后已确认继续，请直接执行，不需要再做意图自检。`,
+      ...(dispatch.priorConcern?.trim() ? ['', '上次提出的顾虑（仅供参考，执行时可顺带规避）：', dispatch.priorConcern.trim().slice(0, 2000)] : []),
+      '</dispatch_note>',
+    ].join('\n');
+  }
+  return [
+    '<dispatch_check>',
+    `下面 <user_request> 里的指令不是用户本人发的，而是 ${dispatch.fromDisplay} 代用户派发给你的执行任务。你拥有和平时被用户直接 @ 时相同的权限，可以直接改文件、跑命令。`,
+    '',
+    '派发方当时收到的用户原话如下（这才是用户的真实意图）：',
+    '<original_user_request>',
+    dispatch.userIntent.trim() || '（派发方没有附上用户原话）',
+    '</original_user_request>',
+    '',
+    '开工前先对照用户原话和项目上下文自检两件事：',
+    '1. 这条指令是否符合用户的意图（包括改动范围：要改的文件、要执行的命令是否都在用户想要的范围内）；',
+    '2. 这条指令是否有必要做（不是重复劳动、不是已经完成的事、不会做无用功）。',
+    '',
+    '两条都满足：直接执行，不要再向用户确认。',
+    `任一条不满足：不要修改任何文件，也不要执行任何有副作用的命令；回复第一行严格写 \`${DISPATCH_NEEDS_CONFIRMATION_MARKER}\`，然后用几句话说明哪里偏离了用户意图或为什么没必要。用户确认后会重新派给你。`,
+    '</dispatch_check>',
+  ].join('\n');
+}
+
+export function extractHandoffBlock(text: string): string | null {
+  const startIdx = text.indexOf(HANDOFF_START_MARKER);
+  if (startIdx === -1) return null;
+  const endIdx = text.indexOf(HANDOFF_END_MARKER, startIdx + HANDOFF_START_MARKER.length);
+  if (endIdx === -1) return null;
+  const inner = text.slice(startIdx + HANDOFF_START_MARKER.length, endIdx).trim();
+  return inner || null;
+}
+
+export class ContextEngine {
+  constructor(private readonly store: HarnessStore) {}
+
+  async buildPack(
+    workspaceId: string,
+    taskId: string,
+    options?: {
+      overrides?: Array<Partial<ContextItem> & { id: string }>;
+      extraFilePaths?: string[];
+      includeGitDiff?: boolean;
+    },
+  ): Promise<ContextPack> {
+    const ws = this.store.getWorkspace(workspaceId);
+    if (!ws) throw new Error(`Workspace not found: ${workspaceId}`);
+    const docs = this.store.readTaskDocs(taskId);
+    const imported = this.store.readTaskImportedDocs(taskId);
+    const mapper = new VirtualPathMapper(ws.rootPath);
+    const research = this.buildResearchLayers(workspaceId, taskId);
+
+    // STRICT CACHE-FIRST ORDERING (least-frequently changed -> most-frequently changed):
+    // 1. spec.md (frozen/static)
+    // 2. memory.md (low-frequency decisions)
+    // 3. imported-recent.md (frozen verbatim hot window from imported ClaudeWeb chat -> high prefix cache hit!)
+    // 4. imported-transcript.md (full lossless archive, off by default to save tokens)
+    // 5. extraFilePaths (stable reference files)
+    // 6. handoff.md (changes each turn -> placed AFTER static blocks so it never busts their cache!)
+    // 7. git-diff (most volatile -> placed last!)
+    const specItem: ContextItem = {
+      id: 'spec',
+      kind: 'spec',
+      label: 'Task Spec (spec.md)',
+      enabled: true,
+      estimatedTokens: estimateTokens(docs.spec),
+      contentPreview: docs.spec.slice(0, 260),
+      content: docs.spec,
+    };
+    const memoryItem: ContextItem = {
+      id: 'memory',
+      kind: 'memory',
+      label: 'Project Memory (memory.md)',
+      enabled: true,
+      estimatedTokens: estimateTokens(docs.memory),
+      contentPreview: docs.memory.slice(0, 260),
+      content: docs.memory,
+    };
+
+    // Linear tasks: original order, byte-identical to before the research DAG existed.
+    // Research-node tasks: workspace-shared memory.md first so every branch shares that prefix cache,
+    // then stage skeleton -> ancestor published cards -> pitfalls (all change rarely), then task-level docs.
+    const items: ContextItem[] = research
+      ? [memoryItem, ...research.prefixItems, specItem]
+      : [specItem, memoryItem];
+
+    if (imported.recent.trim()) {
+      items.push({
+        id: 'imported-recent',
+        kind: 'imported-recent',
+        label: '导入历史 · 最近原话热窗口 (冻结缓存前缀)',
+        enabled: true,
+        path: imported.recentPath,
+        estimatedTokens: estimateTokens(imported.recent),
+        contentPreview: imported.recent.slice(0, 260),
+        content: imported.recent,
+      });
+    }
+
+    if (imported.transcript.trim()) {
+      items.push({
+        id: 'imported-full',
+        kind: 'imported-full',
+        label: '导入历史 · 完整无损底稿 (按需勾选)',
+        enabled: false,
+        path: imported.transcriptPath,
+        estimatedTokens: estimateTokens(imported.transcript),
+        contentPreview: imported.transcript.slice(0, 260),
+        content: imported.transcript,
+      });
+    }
+
+    if (research) items.push(research.nodeItem);
+
+    for (const relPath of options?.extraFilePaths ?? []) {
+      try {
+        const hostPath = mapper.toHostPath(relPath);
+        const content = await fs.readFile(hostPath, 'utf8');
+        const virt = mapper.toVirtualPath(hostPath);
+        items.push({
+          id: `file:${virt}`,
+          kind: 'file',
+          label: virt,
+          path: virt,
+          enabled: true,
+          estimatedTokens: estimateTokens(content),
+          contentPreview: content.slice(0, 260),
+          content,
+        });
+      } catch {
+        // skip unreadable or invalid paths
+      }
+    }
+
+    items.push({
+      id: 'handoff',
+      kind: 'handoff',
+      label: 'Latest Handoff (handoff.md)',
+      enabled: true,
+      estimatedTokens: estimateTokens(docs.handoff),
+      contentPreview: docs.handoff.slice(0, 260),
+      content: docs.handoff,
+    });
+
+    const diffText = await readGitDiffSafe(ws.rootPath);
+    if (diffText) {
+      const sanitizedDiff = mapper.sanitizeOutput(diffText);
+      items.push({
+        id: 'git-diff',
+        kind: 'git-diff',
+        label: 'Working Tree Git Diff',
+        enabled: options?.includeGitDiff ?? false,
+        estimatedTokens: estimateTokens(sanitizedDiff),
+        contentPreview: sanitizedDiff.slice(0, 260),
+        content: sanitizedDiff,
+      });
+    }
+
+    if (options?.overrides?.length) {
+      const overrideMap = new Map(options.overrides.map((o) => [o.id, o]));
+      for (const item of items) {
+        const patch = overrideMap.get(item.id);
+        if (patch) {
+          if (patch.enabled !== undefined) item.enabled = patch.enabled;
+          if (patch.content !== undefined) {
+            item.content = patch.content;
+            item.estimatedTokens = estimateTokens(patch.content);
+            item.contentPreview = patch.content.slice(0, 260);
+          }
+        }
+      }
+    }
+
+    const enabledItems = items.filter((i) => i.enabled && i.content && i.content.trim().length > 0);
+    const renderedPromptPrefix = enabledItems
+      .map((item) => `### [Context: ${item.label}]\n${item.content!.trim()}`)
+      .join('\n\n---\n\n');
+
+    const totalEstimatedTokens = enabledItems.reduce((acc, i) => acc + i.estimatedTokens, 0);
+
+    const pack: ContextPack = {
+      taskId,
+      items: items.map(({ content: _omit, ...meta }) => meta),
+      totalEstimatedTokens,
+      renderedPromptPrefix,
+    };
+
+    if (research) {
+      const researchEnabled = enabledItems.filter((i) => i.kind.startsWith('research-'));
+      const researchRendered = researchEnabled
+        .map((item) => `### [Context: ${item.label}]\n${item.content!.trim()}`)
+        .join('\n\n---\n\n');
+      pack.researchRendered = researchRendered;
+      pack.researchHash = hashText(researchRendered);
+      pack.researchSummary = research.summary;
+    }
+    return pack;
+  }
+
+  /**
+   * Builds the research-DAG context layers for a task bound to a node in a research-enabled workspace.
+   * Returns null for every linear task so their context stays byte-identical.
+   */
+  private buildResearchLayers(
+    workspaceId: string,
+    taskId: string,
+  ): {
+    prefixItems: ContextItem[];
+    nodeItem: ContextItem;
+    summary: NonNullable<ContextPack['researchSummary']>;
+  } | null {
+    const ws = this.store.getWorkspace(workspaceId);
+    const task = this.store.getTask(taskId);
+    if (!ws?.researchEnabled || !task?.nodeId) return null;
+    const node = this.store.getResearchNode(task.nodeId);
+    if (!node || node.workspaceId !== workspaceId) return null;
+
+    const stages = this.store.listResearchStages(workspaceId);
+    const index = indexGraph(this.store.listResearchNodes(workspaceId), this.store.listResearchEdges(workspaceId));
+    const ancestors = ancestorsTopo(index, node.id);
+    const pitfalls = pathPitfalls(index, node.id);
+
+    const make = (id: string, kind: ContextItem['kind'], label: string, content: string): ContextItem => ({
+      id,
+      kind,
+      label,
+      enabled: true,
+      estimatedTokens: estimateTokens(content),
+      contentPreview: content.slice(0, 260),
+      content,
+    });
+
+    const prefixItems: ContextItem[] = [];
+    const stagesText = renderStagesBlock(stages);
+    if (stagesText) prefixItems.push(make('research-stages', 'research-stages', '研究主干阶段', stagesText));
+    const pathText = renderPathBlock(ancestors, stages);
+    if (pathText) {
+      prefixItems.push(make('research-path', 'research-path', `研究路径 · ${ancestors.length} 个祖先已发布结论`, pathText));
+    }
+    const pitfallText = renderPitfallsBlock(pitfalls, stages, estimateTokens);
+    if (pitfallText) {
+      prefixItems.push(make('research-pitfalls', 'research-pitfalls', `避坑区 · ${pitfalls.length} 条已淘汰分支`, pitfallText));
+    }
+
+    const stageTitle = node.stageId ? stages.find((s) => s.id === node.stageId)?.title : undefined;
+    return {
+      prefixItems,
+      nodeItem: make('research-node', 'research-node', `当前研究节点 · ${node.title}`, renderNodeBlock(node, stages)),
+      summary: {
+        nodeTitle: node.title,
+        stageTitle,
+        ancestorCount: ancestors.length,
+        pitfallCount: pitfalls.length,
+      },
+    };
+  }
+
+  renderDispatchPrompt(
+    request: RunRequest,
+    options?: {
+      resumeMode?: 'full' | 'same-model-delta' | 'peer-delta';
+      peerUpdates?: string;
+      /** Research layers changed since this resumed session last saw them (e.g. a sibling got rejected). */
+      contextUpdate?: string;
+    },
+  ): string {
+    const mode = options?.resumeMode ?? 'full';
+    const parts: string[] = [];
+
+    if (mode === 'full') {
+      const profile = this.store.getUserProfile();
+      const salutation = profile.preferredTitle?.trim() || profile.displayName?.trim();
+      const profileLines: string[] = [];
+      if (salutation) {
+        profileLines.push(`当前用户希望你称呼 TA 为「${salutation}」，请在回复中自然使用这一称呼。`);
+      }
+      if (profile.displayName?.trim() && profile.preferredTitle?.trim() && profile.displayName.trim() !== profile.preferredTitle.trim()) {
+        profileLines.push(`用户显示名：${profile.displayName.trim()}`);
+      }
+      if (profile.bio?.trim()) {
+        profileLines.push(`用户背景与协作偏好：\n${profile.bio.trim()}`);
+      }
+      if (profileLines.length > 0) {
+        parts.push(`<user_profile>\n${profileLines.join('\n')}\n</user_profile>`);
+      }
+
+      if (request.contextPack.renderedPromptPrefix.trim()) {
+        parts.push(
+          `<myharness_context>\n${request.contextPack.renderedPromptPrefix.trim()}\n</myharness_context>`,
+        );
+      }
+    } else {
+      if (options?.contextUpdate?.trim()) {
+        parts.push(
+          [
+            '<context_update>',
+            '研究进度树自你上次看到后已变化，以下是最新的研究路径 / 避坑区 / 当前节点（以此为准，覆盖之前的版本）：',
+            '',
+            options.contextUpdate.trim(),
+            '</context_update>',
+          ].join('\n'),
+        );
+      }
+      if (mode === 'peer-delta' && options?.peerUpdates?.trim()) {
+        parts.push(`<peer_updates>\n${options.peerUpdates.trim()}\n</peer_updates>`);
+      }
+    }
+    // In 'same-model-delta', we intentionally omit redundant <myharness_context> so the provider's
+    // existing resumed session prefix remains 100% byte-identical -> maximum prompt cache hit rate!
+
+    if (request.skillInstructions?.length) {
+      const skillBlocks = request.skillInstructions.map(
+        (s) => `<active_skill name="${s.name}">\n${s.content.trim()}\n</active_skill>`,
+      );
+      parts.push(skillBlocks.join('\n\n'));
+    }
+
+    if (request.attachments?.length) {
+      const attLines: string[] = ['<attached_files>'];
+      for (const att of request.attachments) {
+        if (att.isImage) {
+          if (request.provider === 'claude-vps') {
+            attLines.push(
+              `- [Image] ${att.name} (${att.mimeType}, ${att.size} bytes) — Call mcp__myharness__workspace_read_attachment(filename="${att.id}") to view this screenshot/image directly.`,
+            );
+          } else if (request.provider === 'codex-local') {
+            attLines.push(
+              `- [Image] ${att.name} (${att.mimeType}, attached natively via -i flag; local path: ${att.localPath})`,
+            );
+          } else {
+            attLines.push(
+              `- [Image] ${att.name} (${att.mimeType}) — Local file path: ${att.localPath} (use read_file to inspect this image).`,
+            );
+          }
+        } else {
+          let inlineText: string | null = null;
+          if (att.size <= 80_000 && fsSync.existsSync(att.localPath)) {
+            try {
+              const raw = fsSync.readFileSync(att.localPath);
+              // Treat as UTF-8 text if it contains no NUL bytes
+              if (!raw.includes(0)) {
+                inlineText = raw.toString('utf8');
+              }
+            } catch {
+              inlineText = null;
+            }
+          }
+          if (inlineText !== null) {
+            attLines.push(`### Attached File: ${att.name}\n\`\`\`\n${inlineText.slice(0, 60000)}\n\`\`\``);
+          } else if (request.provider === 'claude-vps') {
+            attLines.push(
+              `- [File] ${att.name} (${att.mimeType}, ${att.size} bytes) — Call mcp__myharness__workspace_read_attachment(filename="${att.id}") if needed.`,
+            );
+          } else {
+            attLines.push(`- [File] ${att.name} (${att.mimeType}, ${att.size} bytes) — Local path: ${att.localPath}`);
+          }
+        }
+      }
+      attLines.push('</attached_files>');
+      parts.push(attLines.join('\n'));
+    }
+
+    if (request.dispatch) {
+      parts.push(renderDispatchBlock(request.dispatch));
+    }
+
+    parts.push(`<user_request>\n${request.userMessage.trim()}\n</user_request>`);
+
+    if (request.requireStructuredHandoff) {
+      parts.push(
+        [
+          '<handoff_protocol>',
+          '完成本次任务后，请在回复末尾附上一段简明的结构化交接摘要（供下一轮其他模型接手），严格包裹在如下标记之间：',
+          HANDOFF_START_MARKER,
+          '## 本轮完成',
+          '- ...',
+          '## 关键改动与决策',
+          '- ...',
+          '## 待办与风险',
+          '- ...',
+          HANDOFF_END_MARKER,
+          '</handoff_protocol>',
+        ].join('\n'),
+      );
+    }
+
+    return parts.join('\n\n');
+  }
+
+  extractAndPersistHandoff(taskId: string, finalText: string, providerLabel?: string): string | null {
+    const extracted = extractHandoffBlock(finalText);
+    if (!extracted) return null;
+    const task = this.store.getTask(taskId);
+    const prev = task ? this.store.readTaskDocs(taskId).handoff.trim() : '';
+    const timestamp = new Date().toISOString();
+    const authorTag = providerLabel ? ` by ${providerLabel}` : '';
+    const header = `# Handoff (Updated${authorTag} at ${timestamp})\n\n`;
+    const markdown = `${header}${extracted}\n`;
+
+    // Archive previous handoff to append-only handoff-log.md before overwriting
+    if (task && prev && !prev.includes('尚无交接记录')) {
+      const logPath = path.join(path.dirname(task.handoffPath), 'handoff-log.md');
+      void fs.appendFile(logPath, `\n\n---\n\n${prev}\n`, 'utf8').catch(() => {});
+    }
+
+    this.store.writeTaskDocs(taskId, { handoff: markdown });
+    return markdown;
+  }
+
+  async getWorkspaceGitDiff(workspaceRoot: string): Promise<string> {
+    return readGitDiffSafe(workspaceRoot);
+  }
+
+  async listWorkspaceFiles(workspaceRoot: string, maxFiles = 250): Promise<string[]> {
+    const mapper = new VirtualPathMapper(workspaceRoot);
+    const results: string[] = [];
+
+    const walk = async (dir: string, depth: number) => {
+      if (depth > 5 || results.length >= maxFiles) return;
+      const entries = await fs.readdir(dir, { withFileTypes: true });
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        if (results.length >= maxFiles) break;
+        if (
+          entry.name === '.git' ||
+          entry.name === 'node_modules' ||
+          entry.name === 'dist' ||
+          entry.name === 'target' ||
+          entry.name === '.myharness'
+        ) {
+          continue;
+        }
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          await walk(full, depth + 1);
+        } else {
+          results.push(mapper.toVirtualPath(full));
+        }
+      }
+    };
+
+    try {
+      await walk(workspaceRoot, 0);
+    } catch {
+      // ignore invalid dir
+    }
+    return results;
+  }
+}
+
+async function readGitDiffSafe(workspaceRoot: string): Promise<string> {
+  try {
+    const { stdout } = await execFileAsync('git', ['diff', 'HEAD'], {
+      cwd: workspaceRoot,
+      timeout: 8000,
+      maxBuffer: 2 * 1024 * 1024,
+      windowsHide: true,
+    });
+    if (stdout.trim()) return stdout.slice(0, 60000);
+    const { stdout: unstaged } = await execFileAsync('git', ['diff'], {
+      cwd: workspaceRoot,
+      timeout: 8000,
+      maxBuffer: 2 * 1024 * 1024,
+      windowsHide: true,
+    });
+    return unstaged.slice(0, 60000);
+  } catch {
+    return '';
+  }
+}

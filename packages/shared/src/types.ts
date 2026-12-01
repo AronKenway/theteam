@@ -1,0 +1,359 @@
+export type ProviderId = 'claude-vps' | 'codex-local' | 'gemini-local';
+
+export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
+
+export type PermissionTier = 'read-only' | 'guided' | 'full-auto';
+
+export interface QuotaResetCredit {
+  id: string;
+  resetType: string;
+  status: 'available' | 'redeemed' | 'expired' | string;
+  grantedAt?: number;
+  expiresAt?: number;
+  redeemedAt?: number;
+  title?: string;
+  description?: string;
+}
+
+export type ConsumeResetCreditOutcome = 'reset' | 'nothingToReset' | 'noCredit' | 'alreadyRedeemed' | string;
+
+export interface ProviderQuota {
+  provider: ProviderId;
+  remainingPct: number | null;
+  fiveHourRemainingPct?: number;
+  fiveHourResetsAt?: number;
+  sevenDayRemainingPct?: number;
+  sevenDayResetsAt?: number;
+  resetCreditsAvailable?: number;
+  resetCredits?: QuotaResetCredit[];
+  source: 'live' | 'estimated' | 'unavailable';
+  updatedAt: string;
+}
+
+export type SessionStrategy = 'resume' | 'fresh';
+
+export type StorageMode = 'external' | 'project-local';
+
+export interface WorkspaceConfig {
+  id: string;
+  name: string;
+  rootPath: string;
+  storageMode: StorageMode;
+  vpsProfileId?: string;
+  /** Research DAG mode (opt-in). Linear projects keep this false and behave exactly as before. */
+  researchEnabled?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+// ---- Research DAG (科研进度树) ----
+
+export type ResearchNodeStatus = 'exploring' | 'active' | 'verified' | 'rejected';
+
+export interface ResearchStage {
+  id: string;
+  workspaceId: string;
+  title: string;
+  orderIndex: number;
+  color?: string;
+}
+
+export interface ResearchNode {
+  id: string;
+  workspaceId: string;
+  stageId?: string;
+  title: string;
+  status: ResearchNodeStatus;
+  /** Live working card (结论摘要), edited freely. */
+  cardMd: string;
+  /** Frozen card that descendants see. Only changes on explicit publish / verify / reject. */
+  publishedCardMd: string;
+  cardVersion: number;
+  metrics: Record<string, string | number | boolean>;
+  rejectReason: string;
+  rejectEvidence: string;
+  reconsiderWhen: string;
+  /** AI-drafted tombstones stay unconfirmed (only a one-liner is injected) until the user confirms. */
+  tombstoneConfirmed: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ResearchEdge {
+  workspaceId: string;
+  fromId: string;
+  toId: string;
+}
+
+export interface ResearchGraph {
+  workspaceId: string;
+  enabled: boolean;
+  stages: ResearchStage[];
+  nodes: ResearchNode[];
+  edges: ResearchEdge[];
+  /** nodeId -> bound task ids (oldest first) */
+  nodeTasks: Record<string, string[]>;
+}
+
+export interface VpsProfile {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  username: string;
+  authMethod: 'password' | 'key' | 'agent';
+  hasPassword?: boolean;
+  privateKeyPath?: string;
+  runAsUser?: string;
+  claudeBinPath?: string;
+}
+
+export interface TaskState {
+  id: string;
+  workspaceId: string;
+  title: string;
+  status: 'active' | 'archived';
+  specPath: string;
+  memoryPath: string;
+  handoffPath: string;
+  providerSessions: Partial<Record<ProviderId, string>>;
+  /** Research DAG node this conversation belongs to (null/undefined for linear tasks). */
+  nodeId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ContextItemKind =
+  | 'spec'
+  | 'memory'
+  | 'imported-recent'
+  | 'imported-full'
+  | 'handoff'
+  | 'file'
+  | 'file-slice'
+  | 'git-diff'
+  | 'note'
+  | 'research-stages'
+  | 'research-path'
+  | 'research-pitfalls'
+  | 'research-node';
+
+export interface ContextItem {
+  id: string;
+  kind: ContextItemKind;
+  label: string;
+  enabled: boolean;
+  path?: string;
+  lineRange?: [number, number];
+  estimatedTokens: number;
+  contentPreview?: string;
+  content?: string;
+}
+
+export interface ContextPack {
+  taskId: string;
+  items: ContextItem[];
+  totalEstimatedTokens: number;
+  renderedPromptPrefix: string;
+  /** Present only for research-node tasks: hash of the enabled research layers (for resume sync). */
+  researchHash?: string;
+  /** Rendered enabled research layers, re-sent as <context_update> when a resumed session is stale. */
+  researchRendered?: string;
+  /** Breadcrumb summary, e.g. 「正问题模型 › 方案 B」+ counts. */
+  researchSummary?: { nodeTitle: string; stageTitle?: string; ancestorCount: number; pitfallCount: number };
+}
+
+export interface AttachmentItem {
+  id: string;
+  name: string;
+  localPath: string;
+  mimeType: string;
+  size: number;
+  isImage: boolean;
+  previewUrl?: string;
+}
+
+export interface RunRequest {
+  runId: string;
+  workspaceId: string;
+  taskId: string;
+  provider: ProviderId;
+  model?: string;
+  effort?: ReasoningEffort;
+  permission: PermissionTier;
+  sessionStrategy: SessionStrategy;
+  userMessage: string;
+  attachments?: AttachmentItem[];
+  skillInstructions?: Array<{ name: string; content: string }>;
+  contextPack: ContextPack;
+  requireStructuredHandoff: boolean;
+  /**
+   * Set when another model dispatched this run via peer_dispatch. Unless `confirmed`, the executor
+   * must first check the order against `userIntent` and ask the user instead of acting if it deviates.
+   */
+  dispatch?: { fromDisplay: string; userIntent: string; confirmed: boolean; priorConcern?: string };
+}
+
+export interface ApprovalRequest {
+  approvalId: string;
+  runId: string;
+  provider: ProviderId;
+  toolName: string;
+  riskLevel: 'medium' | 'high';
+  summary: string;
+  payload: Record<string, unknown>;
+  createdAt: string;
+}
+
+export type ApprovalDecision = 'allow-once' | 'allow-run' | 'deny';
+
+export type ArtifactKind =
+  | 'html'
+  | 'pdf'
+  | 'pptx'
+  | 'video'
+  | 'image'
+  | 'markdown'
+  | 'mermaid';
+
+export interface ArtifactItem {
+  id: string;
+  runId: string;
+  workspaceId: string;
+  kind: ArtifactKind;
+  title: string;
+  localPath: string;
+  mimeType: string;
+  createdAt: string;
+}
+
+export interface ProviderHealth {
+  provider: ProviderId;
+  available: boolean;
+  version?: string;
+  detail?: string;
+}
+
+export interface RunRecord {
+  id: string;
+  workspaceId: string;
+  taskId: string;
+  provider: ProviderId;
+  model?: string;
+  effort?: ReasoningEffort;
+  permission: PermissionTier;
+  sessionStrategy: SessionStrategy;
+  sessionId?: string;
+  userMessage: string;
+  attachments?: AttachmentItem[];
+  finalText: string;
+  status: 'running' | 'completed' | 'error' | 'aborted';
+  errorMessage?: string;
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedTokens?: number;
+  /** True single-call context window occupancy (distinct from multi-step cumulative inputTokens). */
+  contextTokens?: number;
+  startedAt: string;
+  finishedAt?: string;
+}
+
+export interface VpsClaudeSessionSummary {
+  sessionId: string;
+  remotePath: string;
+  projectSlug: string;
+  title: string;
+  firstUserPreview: string;
+  turnCount: number;
+  sizeBytes: number;
+  updatedAt: string;
+}
+
+export interface ImportVpsSessionResult {
+  task: TaskState;
+  importedTurns: number;
+  recentTurnsSaved: number;
+  transcriptPath: string;
+  recentPath: string;
+  memoryMerged: boolean;
+  distillRunId?: string;
+}
+
+export type SkillSource = 'myharness' | 'workspace' | 'antigravity' | 'codex';
+
+export interface SkillItem {
+  id: string;
+  name: string;
+  description: string;
+  source: SkillSource;
+  filePath: string;
+  enabled: boolean;
+  editable: boolean;
+  content?: string;
+}
+
+export type McpTransport = 'stdio' | 'http';
+
+export interface McpServerConfig {
+  id: string;
+  name: string;
+  transport: McpTransport;
+  command?: string;
+  args?: string[];
+  cwd?: string;
+  env?: Record<string, string>;
+  url?: string;
+  enabled: boolean;
+  description?: string;
+  source?: 'myharness' | 'codex' | 'antigravity';
+}
+
+export interface McpProbeResult {
+  ok: boolean;
+  serverName?: string;
+  tools: Array<{ name: string; description?: string }>;
+  error?: string;
+}
+
+export type NormalizedEvent =
+  | { type: 'run.created'; runId: string; record: RunRecord; ts: number }
+  | { type: 'run.started'; runId: string; provider: ProviderId; sessionId?: string; ts: number }
+  | { type: 'text.delta'; runId: string; delta: string; ts: number }
+  | { type: 'thinking.delta'; runId: string; delta: string; ts: number }
+  | { type: 'tool.started'; runId: string; callId: string; toolName: string; inputSummary: string; ts: number }
+  | { type: 'tool.finished'; runId: string; callId: string; ok: boolean; outputSummary: string; durationMs: number; ts: number }
+  | { type: 'approval.required'; runId: string; request: ApprovalRequest; ts: number }
+  | { type: 'approval.resolved'; runId: string; approvalId: string; decision: ApprovalDecision; ts: number }
+  | { type: 'artifact.detected'; runId: string; artifact: ArtifactItem; ts: number }
+  | { type: 'handoff.extracted'; runId: string; markdown: string; ts: number }
+  | { type: 'usage.updated'; runId: string; inputTokens?: number; outputTokens?: number; cachedTokens?: number; contextTokens?: number; ts: number }
+  | { type: 'quota.updated'; runId: string; quota: ProviderQuota; ts: number }
+  | { type: 'run.completed'; runId: string; sessionId?: string; exitCode: number; ts: number }
+  | { type: 'run.error'; runId: string; code: string; message: string; recoverable: boolean; ts: number };
+
+/**
+ * Research graph changed. Broadcast on the same WebSocket as run events but deliberately
+ * NOT part of NormalizedEvent: it has no runId and must never reach run-state reducers.
+ * `workspaceId` may be absent (e.g. stage deletion) — clients should then refresh the active workspace.
+ */
+export interface ResearchUpdatedEvent {
+  type: 'research.updated';
+  workspaceId?: string;
+  nodeId?: string;
+}
+
+export interface UserProfile {
+  /** Display name shown on user bubbles and sidebar (e.g. "Aron"). */
+  displayName: string;
+  /** Optional explicit salutation all 3 AI models should use when addressing the user. */
+  preferredTitle?: string;
+  /** Personal background / collaboration preferences injected into all 3 AI models. */
+  bio?: string;
+  /** Built-in gradient preset key when no custom avatar image is uploaded. */
+  avatarPreset?: string;
+  /** Optional emoji or short monogram shown inside preset avatar. */
+  avatarEmoji?: string;
+  /** Optional locally uploaded avatar encoded as a compact data URL (never sent to models). */
+  avatarDataUrl?: string;
+  updatedAt?: string;
+}

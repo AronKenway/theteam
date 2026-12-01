@@ -1,0 +1,1504 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import type {
+  ArtifactItem,
+  CreateResearchNodeInput,
+  NormalizedEvent,
+  ProviderId,
+  ProviderQuota,
+  ReasoningEffort,
+  ResearchEdge,
+  ResearchGraph,
+  ResearchNode,
+  ResearchNodeStatus,
+  ResearchStage,
+  RunRecord,
+  SaveVpsProfileInput,
+  StorageMode,
+  TaskState,
+  UpdateResearchNodeInput,
+  VpsProfile,
+  WorkspaceConfig,
+} from '@theteam/shared';
+import { DEFAULT_RESEARCH_STAGES, wouldCreateCycle } from '../research/research-graph.js';
+import { SecretBox } from './secret-box.js';
+
+export function getDefaultAppDataDir(): string {
+  if (process.env.THETEAM_DATA_DIR) {
+    return path.resolve(process.env.THETEAM_DATA_DIR);
+  }
+  if (process.env.MYHARNESS_DATA_DIR) {
+    return path.resolve(process.env.MYHARNESS_DATA_DIR);
+  }
+  if (process.platform === 'win32' && process.env.APPDATA) {
+    const legacyDir = path.join(process.env.APPDATA, 'myharness');
+    const nextDir = path.join(process.env.APPDATA, 'theteam');
+    if (!fs.existsSync(nextDir) && fs.existsSync(path.join(legacyDir, 'myharness.db'))) {
+      return legacyDir;
+    }
+    return nextDir;
+  }
+  const legacyHome = path.join(os.homedir(), '.myharness');
+  const nextHome = path.join(os.homedir(), '.theteam');
+  if (!fs.existsSync(nextHome) && fs.existsSync(path.join(legacyHome, 'myharness.db'))) {
+    return legacyHome;
+  }
+  return nextHome;
+}
+
+export class HarnessStore {
+  readonly dataDir: string;
+  private readonly db: DatabaseSync;
+  private readonly secrets: SecretBox;
+
+  constructor(dataDir: string = getDefaultAppDataDir()) {
+    this.dataDir = path.resolve(dataDir);
+    fs.mkdirSync(this.dataDir, { recursive: true });
+    this.secrets = new SecretBox(this.dataDir);
+    const legacyDb = path.join(this.dataDir, 'myharness.db');
+    const nextDb = path.join(this.dataDir, 'theteam.db');
+    this.db = new DatabaseSync(fs.existsSync(legacyDb) ? legacyDb : nextDb);
+    this.initSchema();
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  private initSchema(): void {
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE IF NOT EXISTS vps_profiles (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        host TEXT NOT NULL,
+        port INTEGER NOT NULL DEFAULT 22,
+        username TEXT NOT NULL,
+        auth_method TEXT NOT NULL DEFAULT 'password',
+        encrypted_password TEXT,
+        private_key_path TEXT,
+        run_as_user TEXT,
+        claude_bin_path TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS workspaces (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        root_path TEXT NOT NULL,
+        storage_mode TEXT NOT NULL DEFAULT 'external',
+        vps_profile_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS tasks (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active',
+        spec_path TEXT NOT NULL,
+        memory_path TEXT NOT NULL,
+        handoff_path TEXT NOT NULL,
+        provider_sessions TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS runs (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT,
+        permission TEXT NOT NULL,
+        session_strategy TEXT NOT NULL,
+        session_id TEXT,
+        user_message TEXT NOT NULL,
+        final_text TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL,
+        error_message TEXT,
+        input_tokens INTEGER,
+        output_tokens INTEGER,
+        started_at TEXT NOT NULL,
+        finished_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS run_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        ts INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS artifacts (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        title TEXT NOT NULL,
+        local_path TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS provider_quotas (
+        provider TEXT PRIMARY KEY,
+        payload_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS mcp_servers (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        transport TEXT NOT NULL DEFAULT 'stdio',
+        payload_json TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS skill_prefs (
+        skill_id TEXT PRIMARY KEY,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS app_settings (
+        key TEXT PRIMARY KEY,
+        value_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `);
+
+    // Safe migrations for existing databases
+    const cols = this.db.prepare('PRAGMA table_info(vps_profiles)').all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === 'encrypted_password')) {
+      this.db.exec('ALTER TABLE vps_profiles ADD COLUMN encrypted_password TEXT');
+    }
+    const runCols = this.db.prepare('PRAGMA table_info(runs)').all() as Array<{ name: string }>;
+    if (!runCols.some((c) => c.name === 'effort')) {
+      this.db.exec('ALTER TABLE runs ADD COLUMN effort TEXT');
+    }
+    if (!runCols.some((c) => c.name === 'cached_tokens')) {
+      this.db.exec('ALTER TABLE runs ADD COLUMN cached_tokens INTEGER');
+    }
+    if (!runCols.some((c) => c.name === 'context_tokens')) {
+      this.db.exec('ALTER TABLE runs ADD COLUMN context_tokens INTEGER');
+    }
+    if (!runCols.some((c) => c.name === 'attachments_json')) {
+      this.db.exec('ALTER TABLE runs ADD COLUMN attachments_json TEXT');
+    }
+
+    // ---- Research DAG (科研进度树) — purely additive; linear projects never touch these ----
+    const wsCols = this.db.prepare('PRAGMA table_info(workspaces)').all() as Array<{ name: string }>;
+    if (!wsCols.some((c) => c.name === 'research_enabled')) {
+      this.db.exec('ALTER TABLE workspaces ADD COLUMN research_enabled INTEGER NOT NULL DEFAULT 0');
+    }
+    const taskCols = this.db.prepare('PRAGMA table_info(tasks)').all() as Array<{ name: string }>;
+    if (!taskCols.some((c) => c.name === 'node_id')) {
+      this.db.exec('ALTER TABLE tasks ADD COLUMN node_id TEXT');
+    }
+    if (!taskCols.some((c) => c.name === 'provider_context_hashes')) {
+      this.db.exec("ALTER TABLE tasks ADD COLUMN provider_context_hashes TEXT NOT NULL DEFAULT '{}'");
+    }
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS research_stages (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        order_index INTEGER NOT NULL,
+        color TEXT
+      );
+      CREATE TABLE IF NOT EXISTS research_nodes (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        stage_id TEXT,
+        title TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'exploring'
+          CHECK (status IN ('exploring','active','verified','rejected')),
+        card_md TEXT NOT NULL DEFAULT '',
+        published_card_md TEXT NOT NULL DEFAULT '',
+        card_version INTEGER NOT NULL DEFAULT 0,
+        metrics_json TEXT NOT NULL DEFAULT '{}',
+        reject_reason TEXT NOT NULL DEFAULT '',
+        reject_evidence TEXT NOT NULL DEFAULT '',
+        reconsider_when TEXT NOT NULL DEFAULT '',
+        tombstone_confirmed INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS research_edges (
+        workspace_id TEXT NOT NULL,
+        from_id TEXT NOT NULL,
+        to_id TEXT NOT NULL,
+        PRIMARY KEY (from_id, to_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_research_nodes_ws ON research_nodes(workspace_id);
+      CREATE INDEX IF NOT EXISTS idx_research_edges_ws ON research_edges(workspace_id);
+      CREATE INDEX IF NOT EXISTS idx_tasks_node ON tasks(node_id);
+    `);
+  }
+
+  // ---- VPS Profiles ----
+
+  listVpsProfiles(): VpsProfile[] {
+    const rows = this.db.prepare('SELECT * FROM vps_profiles ORDER BY name ASC').all() as Record<string, unknown>[];
+    return rows.map(rowToVpsProfile);
+  }
+
+  getVpsProfile(id: string): VpsProfile | null {
+    const row = this.db.prepare('SELECT * FROM vps_profiles WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    return row ? rowToVpsProfile(row) : null;
+  }
+
+  saveVpsProfile(input: SaveVpsProfileInput): VpsProfile {
+    const id = input.id || randomUUID();
+    const existingRow = input.id
+      ? (this.db.prepare('SELECT encrypted_password FROM vps_profiles WHERE id = ?').get(id) as
+          | { encrypted_password: string | null }
+          | undefined)
+      : undefined;
+
+    const encryptedPassword =
+      input.password && input.password.length > 0
+        ? this.secrets.encrypt(input.password)
+        : (existingRow?.encrypted_password ?? null);
+
+    this.db
+      .prepare(
+        `INSERT INTO vps_profiles (id, name, host, port, username, auth_method, encrypted_password, private_key_path, run_as_user, claude_bin_path)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           host = excluded.host,
+           port = excluded.port,
+           username = excluded.username,
+           auth_method = excluded.auth_method,
+           encrypted_password = excluded.encrypted_password,
+           private_key_path = excluded.private_key_path,
+           run_as_user = excluded.run_as_user,
+           claude_bin_path = excluded.claude_bin_path`,
+      )
+      .run(
+        id,
+        input.name,
+        input.host,
+        input.port || 22,
+        input.username,
+        input.authMethod || 'password',
+        encryptedPassword,
+        input.privateKeyPath ?? null,
+        input.runAsUser ?? null,
+        input.claudeBinPath ?? null,
+      );
+    return this.getVpsProfile(id)!;
+  }
+
+  getVpsProfilePassword(id: string): string | null {
+    const row = this.db
+      .prepare('SELECT encrypted_password FROM vps_profiles WHERE id = ?')
+      .get(id) as { encrypted_password: string | null } | undefined;
+    if (!row?.encrypted_password) return null;
+    return this.secrets.decrypt(row.encrypted_password);
+  }
+
+  deleteVpsProfile(id: string): void {
+    this.db.prepare('DELETE FROM vps_profiles WHERE id = ?').run(id);
+    this.db.prepare('UPDATE workspaces SET vps_profile_id = NULL WHERE vps_profile_id = ?').run(id);
+  }
+
+  // ---- Workspaces ----
+
+  listWorkspaces(): WorkspaceConfig[] {
+    const rows = this.db.prepare('SELECT * FROM workspaces ORDER BY updated_at DESC').all() as Record<string, unknown>[];
+    return rows.map(rowToWorkspace);
+  }
+
+  getWorkspace(id: string): WorkspaceConfig | null {
+    const row = this.db.prepare('SELECT * FROM workspaces WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    return row ? rowToWorkspace(row) : null;
+  }
+
+  createWorkspace(input: {
+    name: string;
+    rootPath: string;
+    storageMode?: StorageMode;
+    vpsProfileId?: string;
+  }): WorkspaceConfig {
+    const id = randomUUID();
+    const now = new Date().toISOString();
+    const rootPath = path.resolve(input.rootPath);
+    const storageMode: StorageMode = input.storageMode ?? 'external';
+
+    this.db
+      .prepare(
+        `INSERT INTO workspaces (id, name, root_path, storage_mode, vps_profile_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(id, input.name, rootPath, storageMode, input.vpsProfileId ?? null, now, now);
+
+    const ws = this.getWorkspace(id)!;
+    this.ensureWorkspaceMetaDir(ws);
+    return ws;
+  }
+
+  updateWorkspace(
+    id: string,
+    patch: { name?: string; storageMode?: StorageMode; vpsProfileId?: string | null },
+  ): WorkspaceConfig | null {
+    const existing = this.getWorkspace(id);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    const nextName = patch.name ?? existing.name;
+    const nextMode = patch.storageMode ?? existing.storageMode;
+    const nextVps = patch.vpsProfileId === undefined ? existing.vpsProfileId : patch.vpsProfileId ?? undefined;
+
+    this.db
+      .prepare('UPDATE workspaces SET name = ?, storage_mode = ?, vps_profile_id = ?, updated_at = ? WHERE id = ?')
+      .run(nextName, nextMode, nextVps ?? null, now, id);
+
+    const updated = this.getWorkspace(id)!;
+    if (nextMode !== existing.storageMode) {
+      this.migrateWorkspaceDocs(existing, updated);
+    }
+    return updated;
+  }
+
+  getWorkspaceMetaDir(ws: WorkspaceConfig): string {
+    if (ws.storageMode === 'project-local') {
+      return path.join(ws.rootPath, '.myharness');
+    }
+    return path.join(this.dataDir, 'workspaces', ws.id);
+  }
+
+  ensureWorkspaceMetaDir(ws: WorkspaceConfig): string {
+    const dir = this.getWorkspaceMetaDir(ws);
+    fs.mkdirSync(path.join(dir, 'tasks'), { recursive: true });
+    const memoryPath = path.join(dir, 'memory.md');
+    if (!fs.existsSync(memoryPath)) {
+      fs.writeFileSync(
+        memoryPath,
+        `# Project Memory — ${ws.name}\n\n- 技术栈与关键约定：\n- 架构决策记录：\n`,
+        'utf8',
+      );
+    }
+    return dir;
+  }
+
+  private migrateWorkspaceDocs(oldWs: WorkspaceConfig, newWs: WorkspaceConfig): void {
+    const oldDir = this.getWorkspaceMetaDir(oldWs);
+    const newDir = this.ensureWorkspaceMetaDir(newWs);
+    const oldMem = path.join(oldDir, 'memory.md');
+    const newMem = path.join(newDir, 'memory.md');
+    if (fs.existsSync(oldMem)) {
+      fs.copyFileSync(oldMem, newMem);
+    }
+
+    const tasks = this.listTasks(newWs.id);
+    for (const task of tasks) {
+      const nextTaskDir = path.join(newDir, 'tasks', task.id);
+      fs.mkdirSync(nextTaskDir, { recursive: true });
+      const nextSpec = path.join(nextTaskDir, 'spec.md');
+      const nextHandoff = path.join(nextTaskDir, 'handoff.md');
+      if (fs.existsSync(task.specPath)) fs.copyFileSync(task.specPath, nextSpec);
+      if (fs.existsSync(task.handoffPath)) fs.copyFileSync(task.handoffPath, nextHandoff);
+      this.db
+        .prepare('UPDATE tasks SET spec_path = ?, memory_path = ?, handoff_path = ? WHERE id = ?')
+        .run(nextSpec, newMem, nextHandoff, task.id);
+    }
+  }
+
+  getWorkspaceAttachmentsDir(workspaceId: string): string {
+    const dir = path.join(this.dataDir, 'workspaces', workspaceId, 'attachments');
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
+  deleteWorkspace(workspaceId: string): void {
+    this.db.prepare('DELETE FROM run_events WHERE run_id IN (SELECT id FROM runs WHERE workspace_id = ?)').run(workspaceId);
+    this.db.prepare('DELETE FROM runs WHERE workspace_id = ?').run(workspaceId);
+    this.db.prepare('DELETE FROM artifacts WHERE workspace_id = ?').run(workspaceId);
+    this.db.prepare('DELETE FROM tasks WHERE workspace_id = ?').run(workspaceId);
+    this.db.prepare('DELETE FROM research_edges WHERE workspace_id = ?').run(workspaceId);
+    this.db.prepare('DELETE FROM research_nodes WHERE workspace_id = ?').run(workspaceId);
+    this.db.prepare('DELETE FROM research_stages WHERE workspace_id = ?').run(workspaceId);
+    this.db.prepare('DELETE FROM workspaces WHERE id = ?').run(workspaceId);
+  }
+
+  // ---- Research DAG ----
+
+  setResearchEnabled(workspaceId: string, enabled: boolean): WorkspaceConfig | null {
+    const ws = this.getWorkspace(workspaceId);
+    if (!ws) return null;
+    this.db.prepare('UPDATE workspaces SET research_enabled = ? WHERE id = ?').run(enabled ? 1 : 0, workspaceId);
+    if (enabled && this.listResearchStages(workspaceId).length === 0) {
+      DEFAULT_RESEARCH_STAGES.forEach((title, i) => this.createResearchStage(workspaceId, title, i));
+    }
+    return this.getWorkspace(workspaceId);
+  }
+
+  listResearchStages(workspaceId: string): ResearchStage[] {
+    const rows = this.db
+      .prepare('SELECT * FROM research_stages WHERE workspace_id = ? ORDER BY order_index ASC, id ASC')
+      .all(workspaceId) as Record<string, unknown>[];
+    return rows.map(rowToStage);
+  }
+
+  createResearchStage(workspaceId: string, title: string, orderIndex?: number, color?: string): ResearchStage {
+    const id = randomUUID();
+    const idx =
+      orderIndex ??
+      Number(
+        (this.db
+          .prepare('SELECT COALESCE(MAX(order_index), -1) + 1 AS n FROM research_stages WHERE workspace_id = ?')
+          .get(workspaceId) as { n: number }).n,
+      );
+    this.db
+      .prepare('INSERT INTO research_stages (id, workspace_id, title, order_index, color) VALUES (?, ?, ?, ?, ?)')
+      .run(id, workspaceId, title.trim().slice(0, 40) || '未命名阶段', idx, color ?? null);
+    return rowToStage(this.db.prepare('SELECT * FROM research_stages WHERE id = ?').get(id) as Record<string, unknown>);
+  }
+
+  updateResearchStage(id: string, patch: { title?: string; orderIndex?: number; color?: string | null }): ResearchStage | null {
+    const row = this.db.prepare('SELECT * FROM research_stages WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const cur = rowToStage(row);
+    this.db
+      .prepare('UPDATE research_stages SET title = ?, order_index = ?, color = ? WHERE id = ?')
+      .run(
+        patch.title?.trim().slice(0, 40) || cur.title,
+        patch.orderIndex ?? cur.orderIndex,
+        patch.color === undefined ? cur.color ?? null : patch.color,
+        id,
+      );
+    return rowToStage(this.db.prepare('SELECT * FROM research_stages WHERE id = ?').get(id) as Record<string, unknown>);
+  }
+
+  /** Deleting a stage keeps its nodes (they just become stage-less). */
+  deleteResearchStage(id: string): void {
+    this.db.prepare('UPDATE research_nodes SET stage_id = NULL WHERE stage_id = ?').run(id);
+    this.db.prepare('DELETE FROM research_stages WHERE id = ?').run(id);
+  }
+
+  listResearchNodes(workspaceId: string): ResearchNode[] {
+    const rows = this.db
+      .prepare('SELECT * FROM research_nodes WHERE workspace_id = ? ORDER BY created_at ASC, id ASC')
+      .all(workspaceId) as Record<string, unknown>[];
+    return rows.map(rowToResearchNode);
+  }
+
+  getResearchNode(id: string): ResearchNode | null {
+    const row = this.db.prepare('SELECT * FROM research_nodes WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    return row ? rowToResearchNode(row) : null;
+  }
+
+  listResearchEdges(workspaceId: string): ResearchEdge[] {
+    const rows = this.db
+      .prepare('SELECT * FROM research_edges WHERE workspace_id = ? ORDER BY from_id ASC, to_id ASC')
+      .all(workspaceId) as Array<{ workspace_id: string; from_id: string; to_id: string }>;
+    return rows.map((r) => ({ workspaceId: r.workspace_id, fromId: r.from_id, toId: r.to_id }));
+  }
+
+  getResearchGraph(workspaceId: string): ResearchGraph {
+    const ws = this.getWorkspace(workspaceId);
+    const taskRows = this.db
+      .prepare('SELECT id, node_id FROM tasks WHERE workspace_id = ? AND node_id IS NOT NULL ORDER BY created_at ASC, id ASC')
+      .all(workspaceId) as Array<{ id: string; node_id: string }>;
+    const nodeTasks: Record<string, string[]> = {};
+    for (const r of taskRows) (nodeTasks[r.node_id] ??= []).push(r.id);
+    return {
+      workspaceId,
+      enabled: Boolean(ws?.researchEnabled),
+      stages: this.listResearchStages(workspaceId),
+      nodes: this.listResearchNodes(workspaceId),
+      edges: this.listResearchEdges(workspaceId),
+      nodeTasks,
+    };
+  }
+
+  createResearchNode(workspaceId: string, input: CreateResearchNodeInput): ResearchNode {
+    if (!this.getWorkspace(workspaceId)) throw new Error(`Workspace not found: ${workspaceId}`);
+    const title = input.title.trim().slice(0, 60);
+    if (!title) throw new Error('节点标题不能为空');
+    const parentIds = Array.from(new Set(input.parentIds ?? []));
+    for (const pid of parentIds) {
+      const p = this.getResearchNode(pid);
+      if (!p || p.workspaceId !== workspaceId) throw new Error(`父节点不存在或不属于当前项目: ${pid}`);
+    }
+    const id = randomUUID();
+    const now = new Date().toISOString();
+    this.db.exec('BEGIN');
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO research_nodes (id, workspace_id, stage_id, title, status, card_md, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(id, workspaceId, input.stageId ?? null, title, input.status ?? 'exploring', input.cardMd ?? '', now, now);
+      const ins = this.db.prepare('INSERT INTO research_edges (workspace_id, from_id, to_id) VALUES (?, ?, ?)');
+      for (const pid of parentIds) ins.run(workspaceId, pid, id);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return this.getResearchNode(id)!;
+  }
+
+  updateResearchNode(id: string, patch: UpdateResearchNodeInput): ResearchNode | null {
+    const cur = this.getResearchNode(id);
+    if (!cur) return null;
+    const next = {
+      title: patch.title !== undefined ? patch.title.trim().slice(0, 60) || cur.title : cur.title,
+      stageId: patch.stageId === undefined ? cur.stageId ?? null : patch.stageId,
+      status: patch.status ?? cur.status,
+      cardMd: patch.cardMd ?? cur.cardMd,
+      metrics: patch.metrics ?? cur.metrics,
+      rejectReason: patch.rejectReason ?? cur.rejectReason,
+      rejectEvidence: patch.rejectEvidence ?? cur.rejectEvidence,
+      reconsiderWhen: patch.reconsiderWhen ?? cur.reconsiderWhen,
+      tombstoneConfirmed: patch.tombstoneConfirmed ?? cur.tombstoneConfirmed,
+    };
+    if (!RESEARCH_STATUSES.includes(next.status)) throw new Error(`非法节点状态: ${next.status}`);
+    // Reviving a rejected node clears its confirmation flag (tombstone text is kept for history).
+    if (cur.status === 'rejected' && next.status !== 'rejected' && patch.tombstoneConfirmed === undefined) {
+      next.tombstoneConfirmed = false;
+    }
+    this.db
+      .prepare(
+        `UPDATE research_nodes SET title = ?, stage_id = ?, status = ?, card_md = ?, metrics_json = ?,
+           reject_reason = ?, reject_evidence = ?, reconsider_when = ?, tombstone_confirmed = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        next.title,
+        next.stageId,
+        next.status,
+        next.cardMd,
+        JSON.stringify(sortObject(next.metrics)),
+        next.rejectReason,
+        next.rejectEvidence,
+        next.reconsiderWhen,
+        next.tombstoneConfirmed ? 1 : 0,
+        new Date().toISOString(),
+        id,
+      );
+    // Verified / rejected = conclusion reached -> auto-publish the card for descendants.
+    if (next.status !== cur.status && (next.status === 'verified' || next.status === 'rejected')) {
+      return this.publishResearchCard(id);
+    }
+    return this.getResearchNode(id);
+  }
+
+  /** Freeze the current working card as the version descendants see. No-op if unchanged. */
+  publishResearchCard(id: string): ResearchNode | null {
+    const cur = this.getResearchNode(id);
+    if (!cur) return null;
+    if (cur.publishedCardMd === cur.cardMd && cur.cardVersion > 0) return cur;
+    this.db
+      .prepare(
+        'UPDATE research_nodes SET published_card_md = card_md, card_version = card_version + 1, updated_at = ? WHERE id = ?',
+      )
+      .run(new Date().toISOString(), id);
+    return this.getResearchNode(id);
+  }
+
+  /** Nodes with children cannot be deleted — reject them instead so the branch history survives. */
+  deleteResearchNode(id: string): void {
+    const hasChildren = this.db.prepare('SELECT 1 FROM research_edges WHERE from_id = ? LIMIT 1').get(id);
+    if (hasChildren) throw new Error('该节点还有子节点，不能删除；如方向已放弃，请改为「标记淘汰」。');
+    this.db.prepare('DELETE FROM research_edges WHERE to_id = ?').run(id);
+    this.db.prepare('UPDATE tasks SET node_id = NULL WHERE node_id = ?').run(id);
+    this.db.prepare('DELETE FROM research_nodes WHERE id = ?').run(id);
+  }
+
+  addResearchEdge(fromId: string, toId: string): ResearchEdge {
+    const from = this.getResearchNode(fromId);
+    const to = this.getResearchNode(toId);
+    if (!from || !to) throw new Error('节点不存在');
+    if (from.workspaceId !== to.workspaceId) throw new Error('不能跨项目连接节点');
+    const edges = this.listResearchEdges(from.workspaceId);
+    if (edges.some((e) => e.fromId === fromId && e.toId === toId)) {
+      return { workspaceId: from.workspaceId, fromId, toId };
+    }
+    if (wouldCreateCycle(edges, fromId, toId)) throw new Error('该连线会形成环，研究树必须是有向无环图。');
+    this.db
+      .prepare('INSERT INTO research_edges (workspace_id, from_id, to_id) VALUES (?, ?, ?)')
+      .run(from.workspaceId, fromId, toId);
+    return { workspaceId: from.workspaceId, fromId, toId };
+  }
+
+  removeResearchEdge(fromId: string, toId: string): void {
+    this.db.prepare('DELETE FROM research_edges WHERE from_id = ? AND to_id = ?').run(fromId, toId);
+  }
+
+  setTaskNode(taskId: string, nodeId: string | null): TaskState | null {
+    const task = this.getTask(taskId);
+    if (!task) return null;
+    if (nodeId) {
+      const node = this.getResearchNode(nodeId);
+      if (!node || node.workspaceId !== task.workspaceId) throw new Error('节点不存在或不属于该对话所在项目');
+    }
+    this.db
+      .prepare('UPDATE tasks SET node_id = ?, updated_at = ? WHERE id = ?')
+      .run(nodeId, new Date().toISOString(), taskId);
+    return this.getTask(taskId);
+  }
+
+  getTaskContextHashes(taskId: string): Partial<Record<ProviderId, string>> {
+    const row = this.db.prepare('SELECT provider_context_hashes FROM tasks WHERE id = ?').get(taskId) as
+      | { provider_context_hashes: string }
+      | undefined;
+    try {
+      return JSON.parse(row?.provider_context_hashes || '{}');
+    } catch {
+      return {};
+    }
+  }
+
+  setTaskContextHash(taskId: string, provider: ProviderId, hash: string | null): void {
+    const next = { ...this.getTaskContextHashes(taskId) } as Record<string, string>;
+    if (hash) next[provider] = hash;
+    else delete next[provider];
+    this.db.prepare('UPDATE tasks SET provider_context_hashes = ? WHERE id = ?').run(JSON.stringify(next), taskId);
+  }
+
+  // ---- Tasks ----
+
+  listTasks(workspaceId: string): TaskState[] {
+    const rows = this.db
+      .prepare('SELECT * FROM tasks WHERE workspace_id = ? ORDER BY updated_at DESC')
+      .all(workspaceId) as Record<string, unknown>[];
+    return rows.map(rowToTask);
+  }
+
+  getTask(taskId: string): TaskState | null {
+    const row = this.db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId) as Record<string, unknown> | undefined;
+    return row ? rowToTask(row) : null;
+  }
+
+  createTask(workspaceId: string, title: string, initialSpec?: string): TaskState {
+    const ws = this.getWorkspace(workspaceId);
+    if (!ws) throw new Error(`Workspace not found: ${workspaceId}`);
+    const baseDir = this.ensureWorkspaceMetaDir(ws);
+
+    const id = randomUUID();
+    const now = new Date().toISOString();
+    const taskDir = path.join(baseDir, 'tasks', id);
+    fs.mkdirSync(taskDir, { recursive: true });
+
+    const specPath = path.join(taskDir, 'spec.md');
+    const memoryPath = path.join(baseDir, 'memory.md');
+    const handoffPath = path.join(taskDir, 'handoff.md');
+
+    fs.writeFileSync(
+      specPath,
+      initialSpec?.trim()
+        ? initialSpec
+        : `# Task Spec: ${title}\n\n## 目标\n\n## 约束与边界\n\n## 验收标准\n`,
+      'utf8',
+    );
+    fs.writeFileSync(
+      handoffPath,
+      `# Handoff — ${title}\n\n尚无交接记录。首次执行后将自动汇总进展与下一步。\n`,
+      'utf8',
+    );
+
+    this.db
+      .prepare(
+        `INSERT INTO tasks (id, workspace_id, title, status, spec_path, memory_path, handoff_path, provider_sessions, created_at, updated_at)
+         VALUES (?, ?, ?, 'active', ?, ?, ?, '{}', ?, ?)`,
+      )
+      .run(id, workspaceId, title, specPath, memoryPath, handoffPath, now, now);
+
+    return this.getTask(id)!;
+  }
+
+  readTaskDocs(taskId: string): { spec: string; memory: string; handoff: string } {
+    const task = this.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    return {
+      spec: safeReadFile(task.specPath),
+      memory: safeReadFile(task.memoryPath),
+      handoff: safeReadFile(task.handoffPath),
+    };
+  }
+
+  getTaskImportedPaths(taskId: string): { recentPath: string; transcriptPath: string } {
+    const task = this.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    const dir = path.dirname(task.specPath);
+    return {
+      recentPath: path.join(dir, 'imported-recent.md'),
+      transcriptPath: path.join(dir, 'imported-transcript.md'),
+    };
+  }
+
+  readTaskImportedDocs(taskId: string): {
+    recentPath: string;
+    transcriptPath: string;
+    recent: string;
+    transcript: string;
+  } {
+    const { recentPath, transcriptPath } = this.getTaskImportedPaths(taskId);
+    return {
+      recentPath,
+      transcriptPath,
+      recent: safeReadFile(recentPath),
+      transcript: safeReadFile(transcriptPath),
+    };
+  }
+
+  writeTaskDocs(taskId: string, docs: { spec?: string; memory?: string; handoff?: string }): void {
+    const task = this.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    if (docs.spec !== undefined) {
+      fs.mkdirSync(path.dirname(task.specPath), { recursive: true });
+      fs.writeFileSync(task.specPath, docs.spec, 'utf8');
+    }
+    if (docs.memory !== undefined) {
+      fs.mkdirSync(path.dirname(task.memoryPath), { recursive: true });
+      fs.writeFileSync(task.memoryPath, docs.memory, 'utf8');
+    }
+    if (docs.handoff !== undefined) {
+      fs.mkdirSync(path.dirname(task.handoffPath), { recursive: true });
+      fs.writeFileSync(task.handoffPath, docs.handoff, 'utf8');
+    }
+    this.db.prepare('UPDATE tasks SET updated_at = ? WHERE id = ?').run(new Date().toISOString(), taskId);
+  }
+
+  updateTaskProviderSession(taskId: string, provider: ProviderId, sessionId: string): void {
+    const task = this.getTask(taskId);
+    if (!task) return;
+    const next = { ...task.providerSessions, [provider]: sessionId };
+    this.db
+      .prepare('UPDATE tasks SET provider_sessions = ?, updated_at = ? WHERE id = ?')
+      .run(JSON.stringify(next), new Date().toISOString(), taskId);
+  }
+
+  renameTask(taskId: string, title: string): TaskState | null {
+    const clean = title.trim().slice(0, 80);
+    if (!clean) return this.getTask(taskId);
+    this.db
+      .prepare('UPDATE tasks SET title = ?, updated_at = ? WHERE id = ?')
+      .run(clean, new Date().toISOString(), taskId);
+    return this.getTask(taskId);
+  }
+
+  setTaskStatus(taskId: string, status: 'active' | 'archived'): TaskState | null {
+    const task = this.getTask(taskId);
+    if (!task) return null;
+    this.db
+      .prepare('UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?')
+      .run(status, new Date().toISOString(), taskId);
+    return this.getTask(taskId);
+  }
+
+  moveTaskToWorkspace(taskId: string, targetWorkspaceId: string): TaskState | null {
+    const task = this.getTask(taskId);
+    if (!task) return null;
+    if (task.workspaceId === targetWorkspaceId) return task;
+    const targetWs = this.getWorkspace(targetWorkspaceId);
+    if (!targetWs) throw new Error(`Target workspace not found: ${targetWorkspaceId}`);
+
+    const targetMetaDir = this.ensureWorkspaceMetaDir(targetWs);
+    const newTaskDir = path.join(targetMetaDir, 'tasks', task.id);
+    fs.mkdirSync(newTaskDir, { recursive: true });
+
+    const oldTaskDir = path.dirname(task.specPath);
+    if (fs.existsSync(oldTaskDir) && path.resolve(oldTaskDir) !== path.resolve(newTaskDir)) {
+      for (const file of fs.readdirSync(oldTaskDir)) {
+        const src = path.join(oldTaskDir, file);
+        const dst = path.join(newTaskDir, file);
+        try {
+          if (fs.statSync(src).isFile()) {
+            fs.copyFileSync(src, dst);
+          }
+        } catch {
+          // ignore individual copy errors
+        }
+      }
+    }
+
+    const newSpecPath = path.join(newTaskDir, 'spec.md');
+    const newMemoryPath = path.join(targetMetaDir, 'memory.md');
+    const newHandoffPath = path.join(newTaskDir, 'handoff.md');
+    const now = new Date().toISOString();
+
+    this.db
+      .prepare(
+        `UPDATE tasks
+         SET workspace_id = ?, spec_path = ?, memory_path = ?, handoff_path = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(targetWorkspaceId, newSpecPath, newMemoryPath, newHandoffPath, now, taskId);
+    // Research nodes are workspace-scoped: a moved conversation is cleanly unbound (no dangling refs).
+    this.db
+      .prepare("UPDATE tasks SET node_id = NULL, provider_context_hashes = '{}' WHERE id = ?")
+      .run(taskId);
+    this.db
+      .prepare('UPDATE runs SET workspace_id = ? WHERE task_id = ?')
+      .run(targetWorkspaceId, taskId);
+
+    return this.getTask(taskId);
+  }
+
+  deleteTask(taskId: string): void {
+    this.db.prepare('DELETE FROM run_events WHERE run_id IN (SELECT id FROM runs WHERE task_id = ?)').run(taskId);
+    this.db.prepare('DELETE FROM runs WHERE task_id = ?').run(taskId);
+    this.db.prepare('DELETE FROM tasks WHERE id = ?').run(taskId);
+  }
+
+  // ---- MCP Servers & Skill Prefs ----
+
+  listMcpServers(): import('@theteam/shared').McpServerConfig[] {
+    const rows = this.db
+      .prepare('SELECT payload_json, enabled FROM mcp_servers ORDER BY name ASC')
+      .all() as Array<{ payload_json: string; enabled: number }>;
+    const out: import('@theteam/shared').McpServerConfig[] = [];
+    for (const r of rows) {
+      try {
+        const cfg = JSON.parse(r.payload_json) as import('@theteam/shared').McpServerConfig;
+        out.push({ ...cfg, enabled: Boolean(r.enabled) });
+      } catch {
+        // ignore malformed row
+      }
+    }
+    return out;
+  }
+
+  saveMcpServer(input: Partial<import('@theteam/shared').McpServerConfig> & { name: string }): import('@theteam/shared').McpServerConfig {
+    const id = input.id?.trim() || randomUUID();
+    const cfg: import('@theteam/shared').McpServerConfig = {
+      id,
+      name: input.name.trim(),
+      transport: input.transport === 'http' ? 'http' : 'stdio',
+      command: input.command?.trim() || undefined,
+      args: Array.isArray(input.args) ? input.args.map(String) : undefined,
+      cwd: input.cwd?.trim() || undefined,
+      env: input.env && typeof input.env === 'object' ? input.env : undefined,
+      url: input.url?.trim() || undefined,
+      enabled: input.enabled ?? true,
+      description: input.description?.trim() || undefined,
+      source: input.source ?? 'myharness',
+    };
+    this.db
+      .prepare(
+        `INSERT INTO mcp_servers (id, name, transport, payload_json, enabled, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           transport = excluded.transport,
+           payload_json = excluded.payload_json,
+           enabled = excluded.enabled,
+           updated_at = excluded.updated_at`,
+      )
+      .run(id, cfg.name, cfg.transport, JSON.stringify(cfg), cfg.enabled ? 1 : 0, new Date().toISOString());
+    return cfg;
+  }
+
+  deleteMcpServer(id: string): void {
+    this.db.prepare('DELETE FROM mcp_servers WHERE id = ?').run(id);
+  }
+
+  getSkillPrefs(): Map<string, boolean> {
+    const rows = this.db
+      .prepare('SELECT skill_id, enabled FROM skill_prefs')
+      .all() as Array<{ skill_id: string; enabled: number }>;
+    return new Map(rows.map((r) => [r.skill_id, Boolean(r.enabled)]));
+  }
+
+  setSkillEnabled(skillId: string, enabled: boolean): void {
+    this.db
+      .prepare(
+        `INSERT INTO skill_prefs (skill_id, enabled, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(skill_id) DO UPDATE SET
+           enabled = excluded.enabled,
+           updated_at = excluded.updated_at`,
+      )
+      .run(skillId, enabled ? 1 : 0, new Date().toISOString());
+  }
+
+  // ---- User Profile (shared across all 3 AI models & desktop UI) ----
+
+  getUserProfile(): import('@theteam/shared').UserProfile {
+    const row = this.db
+      .prepare('SELECT value_json FROM app_settings WHERE key = ?')
+      .get('user_profile') as { value_json: string } | undefined;
+    if (!row) {
+      return { displayName: '', avatarPreset: 'prism-blue' };
+    }
+    try {
+      const parsed = JSON.parse(row.value_json) as Partial<import('@theteam/shared').UserProfile>;
+      return {
+        displayName: typeof parsed.displayName === 'string' ? parsed.displayName : '',
+        preferredTitle: typeof parsed.preferredTitle === 'string' ? parsed.preferredTitle : undefined,
+        bio: typeof parsed.bio === 'string' ? parsed.bio : undefined,
+        avatarPreset: typeof parsed.avatarPreset === 'string' ? parsed.avatarPreset : 'prism-blue',
+        avatarEmoji: typeof parsed.avatarEmoji === 'string' ? parsed.avatarEmoji : undefined,
+        avatarDataUrl: typeof parsed.avatarDataUrl === 'string' ? parsed.avatarDataUrl : undefined,
+        updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : undefined,
+      };
+    } catch {
+      return { displayName: '', avatarPreset: 'prism-blue' };
+    }
+  }
+
+  saveUserProfile(
+    patch: Partial<import('@theteam/shared').UserProfile>,
+  ): import('@theteam/shared').UserProfile {
+    const cur = this.getUserProfile();
+    const avatarRaw =
+      patch.avatarDataUrl !== undefined ? patch.avatarDataUrl : cur.avatarDataUrl;
+    if (avatarRaw && avatarRaw.length > 512 * 1024) {
+      throw new Error('头像图片过大，请选择较小的图片（压缩后需小于 512KB）');
+    }
+    const next: import('@theteam/shared').UserProfile = {
+      displayName: (patch.displayName !== undefined ? patch.displayName : cur.displayName).trim().slice(0, 48),
+      preferredTitle:
+        (patch.preferredTitle !== undefined ? patch.preferredTitle : cur.preferredTitle)?.trim().slice(0, 48) ||
+        undefined,
+      bio: (patch.bio !== undefined ? patch.bio : cur.bio)?.trim().slice(0, 1200) || undefined,
+      avatarPreset: (patch.avatarPreset !== undefined ? patch.avatarPreset : cur.avatarPreset)?.trim() || 'prism-blue',
+      avatarEmoji:
+        (patch.avatarEmoji !== undefined ? patch.avatarEmoji : cur.avatarEmoji)?.trim().slice(0, 8) || undefined,
+      avatarDataUrl: avatarRaw ? avatarRaw.trim() : undefined,
+      updatedAt: new Date().toISOString(),
+    };
+    this.db
+      .prepare(
+        `INSERT INTO app_settings (key, value_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           value_json = excluded.value_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run('user_profile', JSON.stringify(next), next.updatedAt!);
+    return next;
+  }
+
+  // ---- Runs & Events ----
+
+  createRunRecord(rec: RunRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO runs (id, workspace_id, task_id, provider, model, effort, permission, session_strategy, session_id, user_message, attachments_json, final_text, status, error_message, input_tokens, output_tokens, cached_tokens, context_tokens, started_at, finished_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        rec.id,
+        rec.workspaceId,
+        rec.taskId,
+        rec.provider,
+        rec.model ?? null,
+        rec.effort ?? null,
+        rec.permission,
+        rec.sessionStrategy,
+        rec.sessionId ?? null,
+        rec.userMessage,
+        rec.attachments && rec.attachments.length > 0 ? JSON.stringify(rec.attachments) : null,
+        rec.finalText,
+        rec.status,
+        rec.errorMessage ?? null,
+        rec.inputTokens ?? null,
+        rec.outputTokens ?? null,
+        rec.cachedTokens ?? null,
+        rec.contextTokens ?? null,
+        rec.startedAt,
+        rec.finishedAt ?? null,
+      );
+  }
+
+  finishRunRecord(
+    runId: string,
+    patch: {
+      status: RunRecord['status'];
+      finalText: string;
+      sessionId?: string;
+      errorMessage?: string;
+      inputTokens?: number;
+      outputTokens?: number;
+      cachedTokens?: number;
+      contextTokens?: number;
+    },
+  ): void {
+    this.db
+      .prepare(
+        `UPDATE runs
+         SET status = ?, final_text = ?, session_id = COALESCE(?, session_id),
+             error_message = ?, input_tokens = COALESCE(?, input_tokens),
+             output_tokens = COALESCE(?, output_tokens),
+             cached_tokens = COALESCE(?, cached_tokens),
+             context_tokens = COALESCE(?, context_tokens),
+             finished_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.status,
+        patch.finalText,
+        patch.sessionId ?? null,
+        patch.errorMessage ?? null,
+        patch.inputTokens ?? null,
+        patch.outputTokens ?? null,
+        patch.cachedTokens ?? null,
+        patch.contextTokens ?? null,
+        new Date().toISOString(),
+        runId,
+      );
+  }
+
+  getRun(runId: string): RunRecord | null {
+    const row = this.db.prepare('SELECT * FROM runs WHERE id = ?').get(runId) as Record<string, unknown> | undefined;
+    return row ? rowToRun(row) : null;
+  }
+
+  /** Marks any leftover `running` rows from a crashed/restarted daemon instance as `aborted`. */
+  markStaleRunningRunsAborted(): number {
+    const res = this.db
+      .prepare('UPDATE runs SET status = ?, finished_at = ? WHERE status = ?')
+      .run('aborted', new Date().toISOString(), 'running');
+    return Number(res.changes ?? 0);
+  }
+
+  listRuns(taskId: string): RunRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM runs WHERE task_id = ? ORDER BY started_at ASC, rowid ASC')
+      .all(taskId) as Record<string, unknown>[];
+    return rows.map(rowToRun);
+  }
+
+  listRunsPaginated(
+    taskId: string,
+    options: { limit: number; beforeSeq?: number },
+  ): { runs: RunRecord[]; totalCount: number; hasMore: boolean; oldestSeq?: number } {
+    const limit = Math.min(100, Math.max(1, options.limit));
+    const countRow = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM runs WHERE task_id = ?')
+      .get(taskId) as { cnt: number };
+    const totalCount = Number(countRow?.cnt ?? 0);
+
+    const rows =
+      options.beforeSeq !== undefined
+        ? (this.db
+            .prepare(
+              `SELECT rowid AS _seq, * FROM runs
+               WHERE task_id = ? AND rowid < ?
+               ORDER BY rowid DESC
+               LIMIT ?`,
+            )
+            .all(taskId, options.beforeSeq, limit + 1) as Array<Record<string, unknown> & { _seq: number }>)
+        : (this.db
+            .prepare(
+              `SELECT rowid AS _seq, * FROM runs
+               WHERE task_id = ?
+               ORDER BY rowid DESC
+               LIMIT ?`,
+            )
+            .all(taskId, limit + 1) as Array<Record<string, unknown> & { _seq: number }>);
+
+    const hasMore = rows.length > limit;
+    const pageDesc = hasMore ? rows.slice(0, limit) : rows;
+    const pageAsc = pageDesc.reverse();
+    const oldestSeq = pageAsc.length > 0 ? Number(pageAsc[0]._seq) : undefined;
+
+    return {
+      runs: pageAsc.map(rowToRun),
+      totalCount,
+      hasMore,
+      oldestSeq,
+    };
+  }
+
+  appendRunEvent(event: NormalizedEvent): void {
+    this.db
+      .prepare('INSERT INTO run_events (run_id, event_type, payload_json, ts) VALUES (?, ?, ?, ?)')
+      .run(event.runId, event.type, JSON.stringify(event), event.ts);
+  }
+
+  listRunEvents(runId: string): NormalizedEvent[] {
+    const rows = this.db
+      .prepare('SELECT payload_json FROM run_events WHERE run_id = ? ORDER BY id ASC')
+      .all(runId) as Array<{ payload_json: string }>;
+    return rows.map((r) => JSON.parse(r.payload_json) as NormalizedEvent);
+  }
+
+  private syncRecentTranscriptFromRuns(taskId: string, runs: RunRecord[], headerLabel: string): void {
+    const completed = runs.filter((r) => r.status === 'completed' && (r.userMessage.trim() || r.finalText.trim()));
+    const { recentPath } = this.getTaskImportedPaths(taskId);
+    if (completed.length === 0) return;
+    const recentSlice = completed.slice(-8);
+    const startIdx = Math.max(1, completed.length - recentSlice.length + 1);
+    const body = recentSlice
+      .map((r, i) => {
+        const idx = startIdx + i;
+        return [
+          `## Turn ${idx} (${r.provider})`,
+          '',
+          `### User`,
+          r.userMessage.trim(),
+          '',
+          `### Assistant`,
+          r.finalText.trim(),
+          '',
+        ].join('\n');
+      })
+      .join('\n---\n\n');
+    const md = `# ${headerLabel}（最近 ${recentSlice.length} 轮）\n\n${body}`;
+    fs.mkdirSync(path.dirname(recentPath), { recursive: true });
+    fs.writeFileSync(recentPath, md, 'utf8');
+  }
+
+  /**
+   * Rewinds a conversation starting from `runId` (inclusive), deleting `runId` and all subsequent runs
+   * (Claude Desktop-style Edit & Rewind). Clears providerSessions so resumed CLIs never hallucinate
+   * retracted turns, and snapshots the remaining recent history into `imported-recent.md`.
+   */
+  rewindTaskFromRun(
+    taskId: string,
+    runId: string,
+  ): { deletedRunIds: string[]; remainingCount: number } {
+    const task = this.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+
+    const target = this.db
+      .prepare('SELECT rowid AS _seq FROM runs WHERE id = ? AND task_id = ?')
+      .get(runId, taskId) as { _seq: number } | undefined;
+    if (!target) throw new Error(`Run not found in task: ${runId}`);
+
+    const toDelete = this.db
+      .prepare('SELECT id FROM runs WHERE task_id = ? AND rowid >= ? ORDER BY rowid ASC')
+      .all(taskId, target._seq) as Array<{ id: string }>;
+    const deletedRunIds = toDelete.map((r) => r.id);
+
+    for (const delId of deletedRunIds) {
+      this.db.prepare('DELETE FROM run_events WHERE run_id = ?').run(delId);
+      this.db.prepare('DELETE FROM artifacts WHERE run_id = ?').run(delId);
+    }
+    this.db.prepare('DELETE FROM runs WHERE task_id = ? AND rowid >= ?').run(taskId, target._seq);
+
+    // Clear provider CLI session pointers so models re-sync cleanly from the rewound history
+    this.db
+      .prepare(
+        "UPDATE tasks SET provider_sessions = '{}', provider_context_hashes = '{}', updated_at = ? WHERE id = ?",
+      )
+      .run(new Date().toISOString(), taskId);
+
+    const remaining = this.listRuns(taskId);
+    this.syncRecentTranscriptFromRuns(taskId, remaining, `撤回后保留的上下文记录`);
+
+    return { deletedRunIds, remainingCount: remaining.length };
+  }
+
+  /** Removes a single run record (e.g. cleaning up an aborted/empty bubble) without touching later turns. */
+  deleteSingleRun(taskId: string, runId: string): boolean {
+    const target = this.db
+      .prepare('SELECT id FROM runs WHERE id = ? AND task_id = ?')
+      .get(runId, taskId);
+    if (!target) return false;
+    this.db.prepare('DELETE FROM run_events WHERE run_id = ?').run(runId);
+    this.db.prepare('DELETE FROM artifacts WHERE run_id = ?').run(runId);
+    this.db.prepare('DELETE FROM runs WHERE id = ? AND task_id = ?').run(runId, taskId);
+    return true;
+  }
+
+  /**
+   * Creates an independent branched conversation from `upToRunId` (Claude Desktop-style "Branch from here"):
+   * - Copies all runs up to (and optionally including) `upToRunId` into a new task in the same workspace.
+   * - Copies task docs (`spec.md`, `handoff.md`, `handoff-log.md`, `imported-transcript.md`) and freezes
+   *   the branched conversation's recent turns into `imported-recent.md` so all 3 models seamlessly inherit
+   *   context up to the exact branch point.
+   */
+  branchTaskFromRun(
+    taskId: string,
+    upToRunId: string,
+    options?: { includeTargetRun?: boolean; title?: string },
+  ): { task: TaskState; copiedTurns: number } {
+    const sourceTask = this.getTask(taskId);
+    if (!sourceTask) throw new Error(`Task not found: ${taskId}`);
+
+    const target = this.db
+      .prepare('SELECT rowid AS _seq FROM runs WHERE id = ? AND task_id = ?')
+      .get(upToRunId, taskId) as { _seq: number } | undefined;
+    if (!target) throw new Error(`Run not found in task: ${upToRunId}`);
+
+    const includeTarget = options?.includeTargetRun !== false;
+    const op = includeTarget ? '<=' : '<';
+    const rows = this.db
+      .prepare(`SELECT * FROM runs WHERE task_id = ? AND rowid ${op} ? ORDER BY rowid ASC`)
+      .all(taskId, target._seq) as Record<string, unknown>[];
+    const sourceRuns = rows.map(rowToRun);
+
+    const baseTitle = sourceTask.title.replace(/\s*·\s*分支(?:\s*\d+)?$/, '').trim();
+    const branchTitle = (options?.title?.trim() || `${baseTitle} · 分支`).slice(0, 64);
+    const newTask = this.createTask(sourceTask.workspaceId, branchTitle);
+    if (sourceTask.nodeId) {
+      this.setTaskNode(newTask.id, sourceTask.nodeId);
+    }
+
+    // Copy task-local documents (spec, handoff, logs) into the new branch directory
+    const oldDir = path.dirname(sourceTask.specPath);
+    const newDir = path.dirname(newTask.specPath);
+    fs.mkdirSync(newDir, { recursive: true });
+    for (const file of ['spec.md', 'handoff.md', 'handoff-log.md', 'imported-transcript.md']) {
+      const src = path.join(oldDir, file);
+      const dst = path.join(newDir, file);
+      if (fs.existsSync(src)) {
+        try {
+          fs.copyFileSync(src, dst);
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    for (const r of sourceRuns) {
+      this.createRunRecord({
+        ...r,
+        id: randomUUID(),
+        taskId: newTask.id,
+        sessionId: undefined,
+      });
+    }
+
+    this.syncRecentTranscriptFromRuns(newTask.id, sourceRuns, `分支起点前对话记忆：${branchTitle}`);
+
+    return {
+      task: this.getTask(newTask.id)!,
+      copiedTurns: sourceRuns.length,
+    };
+  }
+
+  // ---- Artifacts ----
+
+  saveArtifact(item: ArtifactItem): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO artifacts (id, run_id, workspace_id, kind, title, local_path, mime_type, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        item.id,
+        item.runId,
+        item.workspaceId,
+        item.kind,
+        item.title,
+        item.localPath,
+        item.mimeType,
+        item.createdAt,
+      );
+  }
+
+  listArtifacts(workspaceId: string): ArtifactItem[] {
+    const rows = this.db
+      .prepare('SELECT * FROM artifacts WHERE workspace_id = ? ORDER BY created_at DESC')
+      .all(workspaceId) as Record<string, unknown>[];
+    return rows.map(rowToArtifact);
+  }
+
+  // ---- Provider Quotas ----
+
+  saveProviderQuota(quota: ProviderQuota): void {
+    let toSave = quota;
+    if (quota.resetCreditsAvailable === undefined && quota.resetCredits === undefined) {
+      try {
+        const existingRow = this.db
+          .prepare('SELECT payload_json FROM provider_quotas WHERE provider = ?')
+          .get(quota.provider) as { payload_json: string } | undefined;
+        if (existingRow?.payload_json) {
+          const prev = JSON.parse(existingRow.payload_json) as ProviderQuota;
+          if (prev.resetCreditsAvailable !== undefined || prev.resetCredits !== undefined) {
+            toSave = {
+              ...quota,
+              resetCreditsAvailable: prev.resetCreditsAvailable,
+              resetCredits: prev.resetCredits,
+            };
+          }
+        }
+      } catch {
+        // ignore parse errors
+      }
+    }
+    this.db
+      .prepare(
+        `INSERT INTO provider_quotas (provider, payload_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(provider) DO UPDATE SET
+           payload_json = excluded.payload_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(toSave.provider, JSON.stringify(toSave), toSave.updatedAt);
+  }
+
+  listProviderQuotas(): ProviderQuota[] {
+    const rows = this.db
+      .prepare('SELECT payload_json FROM provider_quotas')
+      .all() as Array<{ payload_json: string }>;
+    return rows
+      .map((r) => {
+        try {
+          return JSON.parse(r.payload_json) as ProviderQuota;
+        } catch {
+          return null;
+        }
+      })
+      .filter((q): q is ProviderQuota => q !== null);
+  }
+}
+
+function safeReadFile(p: string): string {
+  try {
+    return fs.readFileSync(p, 'utf8');
+  } catch {
+    return '';
+  }
+}
+
+function rowToVpsProfile(row: Record<string, unknown>): VpsProfile {
+  const rawMethod = String(row.auth_method ?? 'password');
+  const authMethod: VpsProfile['authMethod'] =
+    rawMethod === 'key' ? 'key' : rawMethod === 'agent' ? 'agent' : 'password';
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    host: String(row.host),
+    port: Number(row.port ?? 22),
+    username: String(row.username),
+    authMethod,
+    hasPassword: Boolean(row.encrypted_password),
+    privateKeyPath: row.private_key_path ? String(row.private_key_path) : undefined,
+    runAsUser: row.run_as_user ? String(row.run_as_user) : undefined,
+    claudeBinPath: row.claude_bin_path ? String(row.claude_bin_path) : undefined,
+  };
+}
+
+function rowToWorkspace(row: Record<string, unknown>): WorkspaceConfig {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    rootPath: String(row.root_path),
+    storageMode: row.storage_mode === 'project-local' ? 'project-local' : 'external',
+    vpsProfileId: row.vps_profile_id ? String(row.vps_profile_id) : undefined,
+    researchEnabled: Boolean(row.research_enabled),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function rowToTask(row: Record<string, unknown>): TaskState {
+  let providerSessions: Partial<Record<ProviderId, string>> = {};
+  try {
+    providerSessions = JSON.parse(String(row.provider_sessions || '{}'));
+  } catch {
+    providerSessions = {};
+  }
+  return {
+    id: String(row.id),
+    workspaceId: String(row.workspace_id),
+    title: String(row.title),
+    status: row.status === 'archived' ? 'archived' : 'active',
+    specPath: String(row.spec_path),
+    memoryPath: String(row.memory_path),
+    handoffPath: String(row.handoff_path),
+    providerSessions,
+    nodeId: row.node_id ? String(row.node_id) : undefined,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+const RESEARCH_STATUSES: ResearchNodeStatus[] = ['exploring', 'active', 'verified', 'rejected'];
+
+function sortObject<T extends Record<string, unknown>>(obj: T): T {
+  const out: Record<string, unknown> = {};
+  for (const k of Object.keys(obj ?? {}).sort()) out[k] = obj[k];
+  return out as T;
+}
+
+function rowToStage(row: Record<string, unknown>): ResearchStage {
+  return {
+    id: String(row.id),
+    workspaceId: String(row.workspace_id),
+    title: String(row.title),
+    orderIndex: Number(row.order_index ?? 0),
+    color: row.color ? String(row.color) : undefined,
+  };
+}
+
+function rowToResearchNode(row: Record<string, unknown>): ResearchNode {
+  let metrics: ResearchNode['metrics'] = {};
+  try {
+    const parsed = JSON.parse(String(row.metrics_json || '{}'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) metrics = parsed;
+  } catch {
+    metrics = {};
+  }
+  const status = String(row.status) as ResearchNodeStatus;
+  return {
+    id: String(row.id),
+    workspaceId: String(row.workspace_id),
+    stageId: row.stage_id ? String(row.stage_id) : undefined,
+    title: String(row.title),
+    status: RESEARCH_STATUSES.includes(status) ? status : 'exploring',
+    cardMd: String(row.card_md ?? ''),
+    publishedCardMd: String(row.published_card_md ?? ''),
+    cardVersion: Number(row.card_version ?? 0),
+    metrics,
+    rejectReason: String(row.reject_reason ?? ''),
+    rejectEvidence: String(row.reject_evidence ?? ''),
+    reconsiderWhen: String(row.reconsider_when ?? ''),
+    tombstoneConfirmed: Boolean(row.tombstone_confirmed),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function rowToRun(row: Record<string, unknown>): RunRecord {
+  let attachments: RunRecord['attachments'];
+  if (typeof row.attachments_json === 'string' && row.attachments_json.trim()) {
+    try {
+      const parsed = JSON.parse(row.attachments_json);
+      if (Array.isArray(parsed) && parsed.length > 0) attachments = parsed;
+    } catch {
+      // ignore malformed JSON
+    }
+  }
+  return {
+    id: String(row.id),
+    workspaceId: String(row.workspace_id),
+    taskId: String(row.task_id),
+    provider: String(row.provider) as ProviderId,
+    model: row.model ? String(row.model) : undefined,
+    effort: row.effort ? (String(row.effort) as ReasoningEffort) : undefined,
+    permission: String(row.permission) as RunRecord['permission'],
+    sessionStrategy: String(row.session_strategy) as RunRecord['sessionStrategy'],
+    sessionId: row.session_id ? String(row.session_id) : undefined,
+    userMessage: String(row.user_message),
+    attachments,
+    finalText: String(row.final_text ?? ''),
+    status: String(row.status) as RunRecord['status'],
+    errorMessage: row.error_message ? String(row.error_message) : undefined,
+    inputTokens: row.input_tokens !== null && row.input_tokens !== undefined ? Number(row.input_tokens) : undefined,
+    outputTokens: row.output_tokens !== null && row.output_tokens !== undefined ? Number(row.output_tokens) : undefined,
+    cachedTokens: row.cached_tokens !== null && row.cached_tokens !== undefined ? Number(row.cached_tokens) : undefined,
+    contextTokens: row.context_tokens !== null && row.context_tokens !== undefined ? Number(row.context_tokens) : undefined,
+    startedAt: String(row.started_at),
+    finishedAt: row.finished_at ? String(row.finished_at) : undefined,
+  };
+}
+
+function rowToArtifact(row: Record<string, unknown>): ArtifactItem {
+  return {
+    id: String(row.id),
+    runId: String(row.run_id),
+    workspaceId: String(row.workspace_id),
+    kind: String(row.kind) as ArtifactItem['kind'],
+    title: String(row.title),
+    localPath: String(row.local_path),
+    mimeType: String(row.mime_type),
+    createdAt: String(row.created_at),
+  };
+}

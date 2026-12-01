@@ -1,0 +1,495 @@
+import type {
+  ApprovalDecision,
+  ApprovalRequest,
+  ArtifactItem,
+  AttachmentItem,
+  ConsumeResetCreditOutcome,
+  ContextItem,
+  ContextPack,
+  CreateResearchNodeInput,
+  CreateTaskInput,
+  CreateWorkspaceInput,
+  ProviderId,
+  ResearchGraph,
+  ResearchNode,
+  ResearchStage,
+  UpdateResearchNodeInput,
+  ImportVpsSessionInput,
+  ImportVpsSessionResult,
+  McpProbeResult,
+  McpServerConfig,
+  NormalizedEvent,
+  ResearchUpdatedEvent,
+  ParallelReviewInput,
+  ProviderHealth,
+  ProviderQuota,
+  RoundtableInput,
+  RunRecord,
+  SaveVpsProfileInput,
+  SkillItem,
+  StartRunInput,
+  TaskState,
+  UpdateTaskDocsInput,
+  UpdateWorkspaceInput,
+  VpsClaudeSessionSummary,
+  VpsProfile,
+  WorkspaceConfig,
+} from '@theteam/shared';
+
+const DEFAULT_DAEMON_URL = 'http://127.0.0.1:47821';
+
+let cachedDaemonUrl: string | null = null;
+
+export async function getDaemonUrl(): Promise<string> {
+  if (cachedDaemonUrl) return cachedDaemonUrl;
+  try {
+    const win = window as unknown as { __TAURI_INTERNALS__?: unknown };
+    if (win.__TAURI_INTERNALS__) {
+      const { invoke } = await import('@tauri-apps/api/core');
+      cachedDaemonUrl = await invoke<string>('get_daemon_url');
+      return cachedDaemonUrl;
+    }
+  } catch {
+    // Fallback to default loopback daemon URL in browser preview
+  }
+  cachedDaemonUrl = DEFAULT_DAEMON_URL;
+  return cachedDaemonUrl;
+}
+
+export async function openInLocalIde(targetPath: string): Promise<void> {
+  try {
+    const win = window as unknown as { __TAURI_INTERNALS__?: unknown };
+    if (win.__TAURI_INTERNALS__) {
+      const { invoke } = await import('@tauri-apps/api/core');
+      await invoke('open_in_ide', { targetPath });
+      return;
+    }
+  } catch (err) {
+    console.error('open_in_ide failed:', err);
+  }
+  await navigator.clipboard?.writeText(targetPath);
+}
+
+export async function openExternalPath(targetPath: string): Promise<void> {
+  try {
+    const win = window as unknown as { __TAURI_INTERNALS__?: unknown };
+    if (win.__TAURI_INTERNALS__) {
+      const { invoke } = await import('@tauri-apps/api/core');
+      await invoke('open_external_path', { targetPath });
+      return;
+    }
+  } catch (err) {
+    console.error('open_external_path failed:', err);
+  }
+  await navigator.clipboard?.writeText(targetPath);
+}
+
+export async function pickLocalFolder(): Promise<string | null> {
+  try {
+    const win = window as unknown as { __TAURI_INTERNALS__?: unknown };
+    if (win.__TAURI_INTERNALS__) {
+      const { invoke } = await import('@tauri-apps/api/core');
+      return await invoke<string | null>('pick_folder');
+    }
+  } catch (err) {
+    console.error('Tauri pick_folder failed, falling back to daemon:', err);
+  }
+  try {
+    const res = await apiFetch<{ path: string | null }>('/api/system/pick-folder', { method: 'POST' });
+    return res.path;
+  } catch {
+    return null;
+  }
+}
+
+async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const base = await getDaemonUrl();
+  const resp = await fetch(`${base}${path}`, {
+    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
+    ...init,
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error((data as { error?: string }).error || `HTTP ${resp.status}`);
+  }
+  return data as T;
+}
+
+export const daemonApi = {
+  health: () => apiFetch<{ ok: boolean; pid: number; dataDir: string }>('/api/health'),
+
+  providersHealth: (workspaceId?: string) =>
+    apiFetch<{ providers: ProviderHealth[] }>(
+      `/api/providers/health${workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : ''}`,
+    ),
+
+  providersQuotas: (refresh?: boolean) =>
+    apiFetch<{ quotas: ProviderQuota[] }>(`/api/providers/quotas${refresh ? '?refresh=1' : ''}`),
+
+  consumeCodexResetCredit: (creditId?: string) =>
+    apiFetch<{ outcome: ConsumeResetCreditOutcome; quota: ProviderQuota | null }>(
+      '/api/providers/codex-local/reset-credit',
+      {
+        method: 'POST',
+        body: JSON.stringify(creditId ? { creditId } : {}),
+      },
+    ),
+
+  // VPS Profiles
+  listVpsProfiles: () => apiFetch<{ profiles: VpsProfile[] }>('/api/vps-profiles'),
+  saveVpsProfile: (input: SaveVpsProfileInput) =>
+    apiFetch<{ profile: VpsProfile }>('/api/vps-profiles', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  deleteVpsProfile: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/vps-profiles/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  // ClaudeWeb Read-Only VPS Session Importer
+  listVpsClaudeWebSessions: (workspaceId?: string, vpsProfileId?: string) => {
+    const params = new URLSearchParams();
+    if (workspaceId) params.set('workspaceId', workspaceId);
+    if (vpsProfileId) params.set('vpsProfileId', vpsProfileId);
+    const qs = params.toString();
+    return apiFetch<{ sessions: VpsClaudeSessionSummary[] }>(
+      `/api/vps/claudeweb-sessions${qs ? `?${qs}` : ''}`,
+    );
+  },
+  importVpsClaudeWebSession: (input: ImportVpsSessionInput) =>
+    apiFetch<ImportVpsSessionResult>('/api/vps/claudeweb-import', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+
+  // Workspaces
+  listWorkspaces: () => apiFetch<{ workspaces: WorkspaceConfig[] }>('/api/workspaces'),
+  createWorkspace: (input: CreateWorkspaceInput) =>
+    apiFetch<{ workspace: WorkspaceConfig }>('/api/workspaces', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  updateWorkspace: (id: string, patch: UpdateWorkspaceInput) =>
+    apiFetch<{ workspace: WorkspaceConfig }>(`/api/workspaces/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  deleteWorkspace: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/workspaces/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  uploadAttachment: (
+    workspaceId: string,
+    payload: { name?: string; mimeType?: string; dataBase64?: string; sourcePath?: string },
+  ) =>
+    apiFetch<{ attachment: AttachmentItem }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/attachments`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  attachmentFullUrl: async (relativeUrl: string) => {
+    const base = await getDaemonUrl();
+    return relativeUrl.startsWith('http') ? relativeUrl : `${base}${relativeUrl}`;
+  },
+  listWorkspaceFiles: (workspaceId: string) =>
+    apiFetch<{ files: string[] }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/files`),
+  getGitDiff: (workspaceId: string) =>
+    apiFetch<{ diff: string }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/git-diff`),
+
+  // Tasks
+  listTasks: (workspaceId: string) =>
+    apiFetch<{ tasks: TaskState[] }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/tasks`),
+  createTask: (workspaceId: string, input: CreateTaskInput) =>
+    apiFetch<{ task: TaskState }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/tasks`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  updateTask: (
+    taskId: string,
+    patch: { title?: string; status?: 'active' | 'archived'; workspaceId?: string },
+  ) =>
+    apiFetch<{ task: TaskState }>(`/api/tasks/${encodeURIComponent(taskId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  renameTask: (taskId: string, title: string) =>
+    apiFetch<{ task: TaskState }>(`/api/tasks/${encodeURIComponent(taskId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ title }),
+    }),
+  deleteTask: (taskId: string) =>
+    apiFetch<{ ok: boolean }>(`/api/tasks/${encodeURIComponent(taskId)}`, { method: 'DELETE' }),
+  rewindTask: (taskId: string, runId: string) =>
+    apiFetch<{ deletedRunIds: string[]; remainingCount: number }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/rewind`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ runId }),
+      },
+    ),
+  branchTask: (
+    taskId: string,
+    payload: { upToRunId: string; includeTargetRun?: boolean; title?: string },
+  ) =>
+    apiFetch<{ task: TaskState; copiedTurns: number }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/branch`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  deleteRun: (taskId: string, runId: string) =>
+    apiFetch<{ ok: boolean }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/runs/${encodeURIComponent(runId)}`,
+      { method: 'DELETE' },
+    ),
+  setTaskNode: (taskId: string, nodeId: string | null) =>
+    apiFetch<{ task: TaskState }>(`/api/tasks/${encodeURIComponent(taskId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ nodeId }),
+    }),
+
+  // Research DAG (科研进度树)
+  getResearchGraph: (workspaceId: string) =>
+    apiFetch<{ graph: ResearchGraph }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/research`),
+  setResearchEnabled: (workspaceId: string, enabled: boolean) =>
+    apiFetch<{ graph: ResearchGraph }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/research`, {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled }),
+    }),
+  createResearchStage: (workspaceId: string, title: string) =>
+    apiFetch<{ stage: ResearchStage }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/research/stages`, {
+      method: 'POST',
+      body: JSON.stringify({ title }),
+    }),
+  updateResearchStage: (stageId: string, patch: { title?: string; orderIndex?: number }) =>
+    apiFetch<{ stage: ResearchStage }>(`/api/research/stages/${encodeURIComponent(stageId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  deleteResearchStage: (stageId: string) =>
+    apiFetch<{ ok: boolean }>(`/api/research/stages/${encodeURIComponent(stageId)}`, { method: 'DELETE' }),
+  createResearchNode: (workspaceId: string, input: CreateResearchNodeInput) =>
+    apiFetch<{ node: ResearchNode }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/research/nodes`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  updateResearchNode: (nodeId: string, patch: UpdateResearchNodeInput) =>
+    apiFetch<{ node: ResearchNode }>(`/api/research/nodes/${encodeURIComponent(nodeId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  deleteResearchNode: (nodeId: string) =>
+    apiFetch<{ ok: boolean }>(`/api/research/nodes/${encodeURIComponent(nodeId)}`, { method: 'DELETE' }),
+  publishResearchCard: (nodeId: string) =>
+    apiFetch<{ node: ResearchNode }>(`/api/research/nodes/${encodeURIComponent(nodeId)}/publish`, { method: 'POST' }),
+  openResearchNodeTask: (nodeId: string) =>
+    apiFetch<{ task: TaskState }>(`/api/research/nodes/${encodeURIComponent(nodeId)}/open-task`, { method: 'POST' }),
+  draftResearchNode: (nodeId: string, kind: 'card' | 'tombstone', provider?: ProviderId) =>
+    apiFetch<{ run: RunRecord }>(`/api/research/nodes/${encodeURIComponent(nodeId)}/draft`, {
+      method: 'POST',
+      body: JSON.stringify({ kind, provider }),
+    }),
+  addResearchEdge: (fromId: string, toId: string) =>
+    apiFetch<{ ok: boolean }>('/api/research/edges', { method: 'POST', body: JSON.stringify({ fromId, toId }) }),
+  removeResearchEdge: (fromId: string, toId: string) =>
+    apiFetch<{ ok: boolean }>('/api/research/edges', { method: 'DELETE', body: JSON.stringify({ fromId, toId }) }),
+
+  // User Profile (global display name, preferred salutation, bio, avatar)
+  getUserProfile: () =>
+    apiFetch<{ profile: import('@theteam/shared').UserProfile }>('/api/user-profile'),
+  saveUserProfile: (patch: Partial<import('@theteam/shared').UserProfile>) =>
+    apiFetch<{ profile: import('@theteam/shared').UserProfile }>('/api/user-profile', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+
+  // Skills Registry
+  listSkills: (workspaceId?: string) =>
+    apiFetch<{ skills: SkillItem[] }>(
+      `/api/skills${workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : ''}`,
+    ),
+  getSkillDetail: (skillId: string, workspaceId?: string) =>
+    apiFetch<{ skill: SkillItem }>(
+      `/api/skills/${encodeURIComponent(skillId)}${workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : ''}`,
+    ),
+  saveCustomSkill: (input: { name: string; description: string; body: string }) =>
+    apiFetch<{ skill: SkillItem }>('/api/skills', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  setSkillEnabled: (skillId: string, enabled: boolean) =>
+    apiFetch<{ ok: boolean }>(`/api/skills/${encodeURIComponent(skillId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled }),
+    }),
+  deleteCustomSkill: (skillId: string) =>
+    apiFetch<{ ok: boolean }>(`/api/skills/${encodeURIComponent(skillId)}`, { method: 'DELETE' }),
+
+  // MCP Servers
+  listMcpServers: () => apiFetch<{ servers: McpServerConfig[] }>('/api/mcp-servers'),
+  saveMcpServer: (input: Partial<McpServerConfig> & { name: string }) =>
+    apiFetch<{ server: McpServerConfig }>('/api/mcp-servers', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  deleteMcpServer: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/mcp-servers/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  probeMcpServer: (id: string) =>
+    apiFetch<McpProbeResult>(`/api/mcp-servers/${encodeURIComponent(id)}/probe`, { method: 'POST' }),
+  importLocalMcpServers: () =>
+    apiFetch<{ imported: McpServerConfig[]; totalDiscovered: number; servers: McpServerConfig[] }>(
+      '/api/mcp-servers/import-local',
+      { method: 'POST' },
+    ),
+  readTaskDocs: (taskId: string) =>
+    apiFetch<{ docs: { spec: string; memory: string; handoff: string } }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/docs`,
+    ),
+  writeTaskDocs: (taskId: string, docs: UpdateTaskDocsInput) =>
+    apiFetch<{ ok: boolean }>(`/api/tasks/${encodeURIComponent(taskId)}/docs`, {
+      method: 'PUT',
+      body: JSON.stringify(docs),
+    }),
+  buildContextPack: (
+    taskId: string,
+    body: {
+      overrides?: Array<Partial<ContextItem> & { id: string }>;
+      extraFilePaths?: string[];
+      includeGitDiff?: boolean;
+    },
+  ) =>
+    apiFetch<{ pack: ContextPack }>(`/api/tasks/${encodeURIComponent(taskId)}/context-pack`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  redistillHandoff: (taskId: string) =>
+    apiFetch<{ run: RunRecord }>(`/api/tasks/${encodeURIComponent(taskId)}/redistill-handoff`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+
+  // Runs (supports paginated lazy loading for long conversations)
+  listRuns: (taskId: string, options?: { limit?: number; beforeSeq?: number }) => {
+    const params = new URLSearchParams();
+    if (options?.limit) params.set('limit', String(options.limit));
+    if (options?.beforeSeq !== undefined) params.set('beforeSeq', String(options.beforeSeq));
+    const qs = params.toString();
+    return apiFetch<{
+      runs: RunRecord[];
+      totalCount: number;
+      hasMore: boolean;
+      oldestSeq?: number;
+    }>(`/api/tasks/${encodeURIComponent(taskId)}/runs${qs ? `?${qs}` : ''}`);
+  },
+  listRunEvents: (runId: string) =>
+    apiFetch<{ events: NormalizedEvent[] }>(`/api/runs/${encodeURIComponent(runId)}/events`),
+  startRun: (input: StartRunInput) =>
+    apiFetch<{ run: RunRecord }>('/api/runs', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  startParallelReview: (input: ParallelReviewInput) =>
+    apiFetch<{ runs: RunRecord[] }>('/api/runs/parallel-review', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  startRoundtable: (input: RoundtableInput) =>
+    apiFetch<{ roundtableId: string; participants: string[] }>('/api/runs/roundtable', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  abortRun: (runId: string) =>
+    apiFetch<{ aborted: boolean }>(`/api/runs/${encodeURIComponent(runId)}/abort`, { method: 'POST' }),
+  /** Re-run a peer_dispatch order the executing model flagged as off-intent, without the self-check. */
+  confirmDispatch: (runId: string) =>
+    apiFetch<{ run: RunRecord }>(`/api/runs/${encodeURIComponent(runId)}/confirm-dispatch`, { method: 'POST' }),
+
+  // Approvals
+  listApprovals: () => apiFetch<{ pending: ApprovalRequest[] }>('/api/approvals'),
+  resolveApproval: (approvalId: string, decision: ApprovalDecision) =>
+    apiFetch<{ ok: boolean }>(`/api/approvals/${encodeURIComponent(approvalId)}/resolve`, {
+      method: 'POST',
+      body: JSON.stringify({ decision }),
+    }),
+
+  // Artifacts
+  listArtifacts: (workspaceId: string) =>
+    apiFetch<{ artifacts: ArtifactItem[] }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/artifacts`,
+    ),
+  registerArtifact: (workspaceId: string, localPath: string) =>
+    apiFetch<{ artifact: ArtifactItem }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/artifacts`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ localPath }),
+      },
+    ),
+  artifactRawUrl: async (workspaceId: string, artifactId: string) => {
+    const base = await getDaemonUrl();
+    return `${base}/api/artifacts/${encodeURIComponent(artifactId)}/raw?workspaceId=${encodeURIComponent(workspaceId)}`;
+  },
+};
+
+export function subscribeEvents(
+  onEvent: (ev: NormalizedEvent) => void,
+  onStatus?: (connected: boolean) => void,
+  onResearch?: (ev: ResearchUpdatedEvent) => void,
+): () => void {
+  let ws: WebSocket | null = null;
+  let closed = false;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const connect = async () => {
+    if (closed) return;
+    const base = await getDaemonUrl();
+    if (closed) return;
+    const wsUrl = base.replace(/^http/, 'ws') + '/ws';
+    try {
+      const socket = new WebSocket(wsUrl);
+      ws = socket;
+      socket.onopen = () => {
+        if (closed) {
+          socket.close();
+          return;
+        }
+        onStatus?.(true);
+      };
+      socket.onmessage = (msg) => {
+        if (closed) return;
+        try {
+          const parsed = JSON.parse(String(msg.data)) as NormalizedEvent | ResearchUpdatedEvent;
+          // Research events have no runId; keep them out of the run event stream entirely.
+          if (parsed.type === 'research.updated') {
+            onResearch?.(parsed);
+            return;
+          }
+          onEvent(parsed);
+        } catch {
+          // ignore malformed messages
+        }
+      };
+      socket.onclose = () => {
+        if (ws === socket) ws = null;
+        onStatus?.(false);
+        if (!closed) {
+          retryTimer = setTimeout(() => void connect(), 2000);
+        }
+      };
+      socket.onerror = () => socket.close();
+    } catch {
+      onStatus?.(false);
+      if (!closed) {
+        retryTimer = setTimeout(() => void connect(), 2000);
+      }
+    }
+  };
+
+  void connect();
+
+  return () => {
+    closed = true;
+    if (retryTimer) clearTimeout(retryTimer);
+    ws?.close();
+  };
+}

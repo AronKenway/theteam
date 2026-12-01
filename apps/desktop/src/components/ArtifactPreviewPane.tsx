@@ -1,0 +1,273 @@
+import React, { useEffect, useState } from 'react';
+import {
+  ExternalLink,
+  FileText,
+  Film,
+  Globe,
+  Image as ImageIcon,
+  Plus,
+  Presentation,
+  RefreshCw,
+} from 'lucide-react';
+import type { ArtifactItem, WorkspaceConfig } from '@theteam/shared';
+import { daemonApi, openExternalPath } from '../lib/api';
+import { RichMarkdown } from './RichMarkdown';
+
+interface ArtifactPreviewPaneProps {
+  workspace: WorkspaceConfig;
+  artifacts: ArtifactItem[];
+  selectedArtifact: ArtifactItem | null;
+  onSelectArtifact: (item: ArtifactItem) => void;
+  onArtifactAdded: () => Promise<void>;
+}
+
+export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
+  workspace,
+  artifacts,
+  selectedArtifact,
+  onSelectArtifact,
+  onArtifactAdded,
+}) => {
+  const [rawUrl, setRawUrl] = useState<string>('');
+  const [mdContent, setMdContent] = useState<string>('');
+  const [customUrl, setCustomUrl] = useState<string>('');
+  const [activeBrowserUrl, setActiveBrowserUrl] = useState<string>('');
+  const [manualPath, setManualPath] = useState<string>('');
+  const [frameKey, setFrameKey] = useState(0);
+  const [addingError, setAddingError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!selectedArtifact) {
+      setRawUrl('');
+      setMdContent('');
+      return;
+    }
+    setActiveBrowserUrl('');
+    let active = true;
+    daemonApi.artifactRawUrl(workspace.id, selectedArtifact.id).then(async (url) => {
+      if (!active) return;
+      setRawUrl(url);
+      if (selectedArtifact.kind === 'markdown') {
+        const res = await fetch(url);
+        if (active && res.ok) {
+          setMdContent(await res.text());
+        }
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [selectedArtifact, workspace.id]);
+
+  const handleOpenUrl = (e: React.FormEvent) => {
+    e.preventDefault();
+    const u = customUrl.trim();
+    if (!u) return;
+    setActiveBrowserUrl(/^https?:\/\//i.test(u) ? u : `http://${u}`);
+    setFrameKey((k) => k + 1);
+  };
+
+  const handleRegisterFile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!manualPath.trim()) return;
+    setAddingError(null);
+    try {
+      const { artifact } = await daemonApi.registerArtifact(workspace.id, manualPath.trim());
+      setManualPath('');
+      await onArtifactAdded();
+      onSelectArtifact(artifact);
+    } catch (err) {
+      setAddingError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const renderIcon = (kind: ArtifactItem['kind']) => {
+    switch (kind) {
+      case 'html':
+        return <Globe className="h-3.5 w-3.5 text-[#5CC6FC]" />;
+      case 'video':
+        return <Film className="h-3.5 w-3.5 text-[#9B72CB]" />;
+      case 'image':
+        return <ImageIcon className="h-3.5 w-3.5 text-emerald-400" />;
+      case 'pptx':
+        return <Presentation className="h-3.5 w-3.5 text-amber-400" />;
+      default:
+        return <FileText className="h-3.5 w-3.5 text-[#E07A57]" />;
+    }
+  };
+
+  return (
+    <div className="flex h-full flex-col bg-[var(--bg-sidebar)] text-[var(--text-primary)]">
+      {/* URL Bar + File Attach */}
+      <div className="space-y-2 border-b border-[var(--border-subtle)] p-3">
+        <form onSubmit={handleOpenUrl} className="flex items-center gap-1.5">
+          <div className="flex flex-1 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1.5 text-xs">
+            <Globe className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+            <input
+              value={customUrl}
+              onChange={(e) => setCustomUrl(e.target.value)}
+              placeholder="预览 URL（如 http://localhost:3000 或 HTML PPT）"
+              className="w-full bg-transparent text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+            />
+          </div>
+          <button
+            type="submit"
+            className="rounded-lg bg-[var(--accent-solid)] px-2.5 py-1.5 text-xs font-medium text-white hover:opacity-90"
+          >
+            打开
+          </button>
+          <button
+            type="button"
+            onClick={() => setFrameKey((k) => k + 1)}
+            title="刷新预览"
+            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] p-1.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+          </button>
+        </form>
+
+        <form onSubmit={handleRegisterFile} className="flex items-center gap-1.5">
+          <input
+            value={manualPath}
+            onChange={(e) => setManualPath(e.target.value)}
+            placeholder="挂载本地产物（slides.html / demo.mp4 / report.pdf / deck.pptx）"
+            className="flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1 font-mono text-xs text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)] focus:border-[var(--accent)]"
+          />
+          <button
+            type="submit"
+            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+          >
+            <Plus className="h-3 w-3" />
+            添加
+          </button>
+        </form>
+        {addingError && <p className="text-[11px] text-rose-400">{addingError}</p>}
+
+        {artifacts.length > 0 && (
+          <div className="flex gap-1.5 overflow-x-auto pb-0.5 pt-1">
+            {artifacts.map((art) => {
+              const active = !activeBrowserUrl && selectedArtifact?.id === art.id;
+              return (
+                <button
+                  key={art.id}
+                  type="button"
+                  onClick={() => onSelectArtifact(art)}
+                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition ${
+                    active
+                      ? 'border-[var(--accent)] bg-[var(--accent-soft)] font-medium text-[var(--text-primary)]'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]'
+                  }`}
+                >
+                  {renderIcon(art.kind)}
+                  <span className="max-w-[140px] truncate">{art.title}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Preview Stage */}
+      <div className="relative flex-1 overflow-auto bg-[var(--bg-canvas)]">
+        {activeBrowserUrl ? (
+          <iframe
+            key={frameKey}
+            src={activeBrowserUrl}
+            title="Built-in Preview Browser"
+            className="h-full w-full border-0 bg-white"
+            sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads"
+          />
+        ) : !selectedArtifact ? (
+          <div className="flex h-full flex-col items-center justify-center p-8 text-center text-xs text-[var(--text-muted)]">
+            <Globe className="mb-3 h-8 w-8 opacity-45" />
+            <p className="font-medium text-[var(--text-primary)]">Artifacts 光学预览台</p>
+            <p className="mt-1 max-w-xs leading-relaxed">
+              HTML 交互页、PDF/HTML 幻灯片、MP4/WebM 视频、图片与 Markdown 产物将自动在此处无损预览。
+            </p>
+          </div>
+        ) : (
+          <div className="flex h-full flex-col">
+            <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-card)] px-3.5 py-2 text-xs">
+              <div className="flex min-w-0 items-center gap-2">
+                {renderIcon(selectedArtifact.kind)}
+                <span className="truncate font-medium">{selectedArtifact.title}</span>
+                <span className="rounded bg-[var(--bg-hover)] px-1.5 py-0.5 font-mono text-[10px] uppercase text-[var(--text-muted)]">
+                  {selectedArtifact.kind}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void openExternalPath(selectedArtifact.localPath)}
+                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--border-subtle)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <ExternalLink className="h-3 w-3" />
+                系统应用打开
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-auto">
+              {(selectedArtifact.kind === 'html' || selectedArtifact.kind === 'pdf') && rawUrl && (
+                <iframe
+                  key={`${selectedArtifact.id}-${frameKey}`}
+                  src={rawUrl}
+                  title={selectedArtifact.title}
+                  className="h-full w-full border-0 bg-white"
+                  sandbox={
+                    selectedArtifact.kind === 'html'
+                      ? 'allow-scripts allow-same-origin allow-forms allow-popups'
+                      : undefined
+                  }
+                />
+              )}
+
+              {selectedArtifact.kind === 'video' && rawUrl && (
+                <div className="flex h-full items-center justify-center bg-black p-4">
+                  <video key={rawUrl} src={rawUrl} controls className="max-h-full max-w-full rounded-lg shadow-lg" />
+                </div>
+              )}
+
+              {selectedArtifact.kind === 'image' && rawUrl && (
+                <div className="flex h-full items-center justify-center p-6">
+                  <img
+                    src={rawUrl}
+                    alt={selectedArtifact.title}
+                    className="max-h-full max-w-full rounded-xl border border-[var(--border-subtle)] object-contain shadow-lg"
+                  />
+                </div>
+              )}
+
+              {selectedArtifact.kind === 'markdown' && (
+                <div className="mx-auto max-w-3xl p-6">
+                  <RichMarkdown content={mdContent} />
+                </div>
+              )}
+
+              {selectedArtifact.kind === 'pptx' && (
+                <div className="flex h-full flex-col items-center justify-center p-8 text-center">
+                  <div className="prism-card max-w-sm rounded-2xl p-6">
+                    <Presentation className="mx-auto mb-3 h-10 w-10 text-amber-400" />
+                    <h4 className="text-sm font-semibold">{selectedArtifact.title}</h4>
+                    <p className="mt-1 break-all font-mono text-[11px] text-[var(--text-muted)]">
+                      {selectedArtifact.localPath}
+                    </p>
+                    <p className="mt-3 text-xs leading-relaxed text-[var(--text-secondary)]">
+                      可直接唤起本机 PowerPoint / WPS 演示，或让 Agent 导出为 PDF / HTML Slides 在此面板翻页预览。
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => void openExternalPath(selectedArtifact.localPath)}
+                      className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent-solid)] px-4 py-2 text-xs font-medium text-white hover:opacity-90"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      用本机 PowerPoint 打开
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};

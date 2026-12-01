@@ -1,0 +1,15 @@
+node_modules/
+dist/
+target/
+.theteam/
+.myharness/
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.lnk
+.DS_Store
+Thumbs.db
+apps/desktop/src-tauri/gen/schemas/

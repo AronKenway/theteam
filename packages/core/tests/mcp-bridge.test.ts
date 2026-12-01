@@ -1,0 +1,152 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import type { ApprovalDecision, NormalizedEvent } from '@theteam/shared';
+import { LocalMcpBridgeHandler } from '../src/bridge/local-mcp-server.js';
+
+const tempDirs: string[] = [];
+
+function makeTempDir(): string {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'myharness-mcp-'));
+  tempDirs.push(d);
+  return d;
+}
+
+afterEach(() => {
+  for (const d of tempDirs.splice(0)) {
+    fs.rmSync(d, { recursive: true, force: true });
+  }
+});
+
+describe('LocalMcpBridgeHandler', () => {
+  it('hides and blocks write tools in read-only mode', async () => {
+    const root = makeTempDir();
+    const events: NormalizedEvent[] = [];
+    const handler = new LocalMcpBridgeHandler({
+      runId: 'run-ro',
+      provider: 'claude-vps',
+      workspaceRoot: root,
+      permission: 'read-only',
+      emit: (e) => events.push(e),
+      requestApproval: async () => 'deny',
+    });
+
+    const listResp = await handler.handleJsonRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+    const toolNames = ((listResp?.result as { tools: Array<{ name: string }> }).tools).map((t) => t.name);
+    expect(toolNames).toContain('workspace_read');
+    expect(toolNames).not.toContain('workspace_write');
+    expect(toolNames).not.toContain('workspace_shell');
+
+    const writeResp = await handler.handleJsonRpc({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'workspace_write', arguments: { path: '/workspace/a.txt', content: 'hi' } },
+    });
+    expect((writeResp?.result as { isError: boolean }).isError).toBe(true);
+  });
+
+  it('auto-allows workspace edits and gates mutating shell commands in guided mode', async () => {
+    const root = makeTempDir();
+    const approvalCalls: string[] = [];
+    let nextDecision: ApprovalDecision = 'deny';
+
+    const handler = new LocalMcpBridgeHandler({
+      runId: 'run-guided',
+      provider: 'claude-vps',
+      workspaceRoot: root,
+      permission: 'guided',
+      emit: () => {},
+      requestApproval: async (req) => {
+        approvalCalls.push(req.summary);
+        return nextDecision;
+      },
+    });
+
+    // Write inside /workspace succeeds without approval prompt in guided mode
+    const writeResp = await handler.handleJsonRpc({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'workspace_write', arguments: { path: '/workspace/hello.txt', content: 'hello world' } },
+    });
+    expect((writeResp?.result as { isError: boolean }).isError).toBe(false);
+    expect(fs.readFileSync(path.join(root, 'hello.txt'), 'utf8')).toBe('hello world');
+
+    // Mutating shell triggers approval gate and respects deny
+    const deniedResp = await handler.handleJsonRpc({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'workspace_shell', arguments: { command: 'node -e "console.log(123)"' } },
+    });
+    expect(approvalCalls).toHaveLength(1);
+    expect((deniedResp?.result as { isError: boolean }).isError).toBe(true);
+
+    // Allow-once runs the command and returns sanitized stdout
+    nextDecision = 'allow-once';
+    const okResp = await handler.handleJsonRpc({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'workspace_shell', arguments: { command: 'node -e "console.log(123)"' } },
+    });
+    expect(approvalCalls).toHaveLength(2);
+    expect((okResp?.result as { isError: boolean }).isError).toBe(false);
+    expect(JSON.stringify(okResp?.result)).toContain('123');
+  });
+
+  it('does not misclassify Format-Table as high risk and resolves attachment fallback names', async () => {
+    const root = makeTempDir();
+    const attDir = makeTempDir();
+    fs.writeFileSync(path.join(attDir, 'a1b2c3d4-note.txt'), 'hello attachment', 'utf8');
+    fs.writeFileSync(path.join(attDir, '11111111-image.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    fs.writeFileSync(path.join(attDir, '22222222-image.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+    const risks: string[] = [];
+    const handler = new LocalMcpBridgeHandler({
+      runId: 'run-att',
+      provider: 'claude-vps',
+      workspaceRoot: root,
+      attachmentsDir: attDir,
+      permission: 'guided',
+      emit: () => {},
+      requestApproval: async (req) => {
+        risks.push(req.riskLevel);
+        return 'allow-run';
+      },
+    });
+
+    // Read-only Get-ChildItem | Format-Table should not trigger high-risk approval
+    const lsResp = await handler.handleJsonRpc({
+      jsonrpc: '2.0',
+      id: 10,
+      method: 'tools/call',
+      params: { name: 'workspace_shell', arguments: { command: 'Get-ChildItem . | Format-Table -AutoSize' } },
+    });
+    expect((lsResp?.result as { isError: boolean }).isError).toBe(false);
+    expect(risks).toHaveLength(0);
+
+    // Unique display-name fallback resolves automatically
+    const uniqueResp = await handler.handleJsonRpc({
+      jsonrpc: '2.0',
+      id: 11,
+      method: 'tools/call',
+      params: { name: 'workspace_read_attachment', arguments: { filename: 'note.txt' } },
+    });
+    expect((uniqueResp?.result as { isError: boolean }).isError).toBe(false);
+    expect(JSON.stringify(uniqueResp?.result)).toContain('hello attachment');
+
+    // Ambiguous display name returns helpful list of exact stored IDs
+    const multiResp = await handler.handleJsonRpc({
+      jsonrpc: '2.0',
+      id: 12,
+      method: 'tools/call',
+      params: { name: 'workspace_read_attachment', arguments: { filename: 'image.png' } },
+    });
+    expect((multiResp?.result as { isError: boolean }).isError).toBe(true);
+    expect(JSON.stringify(multiResp?.result)).toContain('11111111-image.png');
+    expect(JSON.stringify(multiResp?.result)).toContain('22222222-image.png');
+  });
+});

@@ -1,0 +1,276 @@
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::time::Duration;
+use tauri::{Manager, RunEvent};
+
+struct DaemonState {
+    child: Mutex<Option<Child>>,
+    port: u16,
+}
+
+fn is_port_open(port: u16) -> bool {
+    TcpStream::connect_timeout(
+        &format!("127.0.0.1:{port}").parse().unwrap(),
+        Duration::from_millis(200),
+    )
+    .is_ok()
+}
+
+fn find_node_binary() -> PathBuf {
+    let candidates = [
+        PathBuf::from(r"C:\Program Files\nodejs\node.exe"),
+        PathBuf::from(r"C:\Program Files (x86)\nodejs\node.exe"),
+    ];
+    for c in candidates {
+        if c.exists() {
+            return c;
+        }
+    }
+    PathBuf::from("node")
+}
+
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let s = path.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{stripped}"));
+        }
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
+}
+
+fn find_core_daemon_entry() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("core/cli.js"));
+            candidates.push(dir.join("../../../../../packages/core/dist/cli.js"));
+            candidates.push(dir.join("../../../packages/core/dist/cli.js"));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("packages/core/dist/cli.js"));
+        candidates.push(cwd.join("../../packages/core/dist/cli.js"));
+        candidates.push(cwd.join("../packages/core/dist/cli.js"));
+    }
+    candidates
+        .into_iter()
+        .find(|p| p.exists())
+        .map(|p| strip_verbatim_prefix(p.canonicalize().unwrap_or(p)))
+}
+
+fn spawn_daemon_if_needed(port: u16) -> Option<Child> {
+    if is_port_open(port) {
+        return None;
+    }
+    let entry = find_core_daemon_entry()?;
+    let mut cmd = Command::new(find_node_binary());
+    cmd.arg(&entry)
+        .env("THETEAM_PORT", port.to_string())
+        .env("MYHARNESS_PORT", port.to_string())
+        .stdout(Stdio::null());
+
+    // Capture daemon stderr to %APPDATA%/theteam/daemon.log (or legacy %APPDATA%/myharness if present)
+    let stderr_stdio = std::env::var("APPDATA")
+        .ok()
+        .map(|app_data| {
+            let legacy = PathBuf::from(&app_data).join("myharness");
+            let next = PathBuf::from(&app_data).join("theteam");
+            if !next.exists() && legacy.join("myharness.db").exists() {
+                legacy
+            } else {
+                next
+            }
+        })
+        .and_then(|dir| {
+            let _ = std::fs::create_dir_all(&dir);
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(dir.join("daemon.log"))
+                .ok()
+        })
+        .map(Stdio::from)
+        .unwrap_or_else(Stdio::null);
+    cmd.stderr(stderr_stdio);
+
+    // Set working directory to repository root (entry = <root>/packages/core/dist/cli.js)
+    if let Some(repo_root) = entry
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+    {
+        if repo_root.exists() {
+            cmd.current_dir(repo_root);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let child = cmd.spawn().ok()?;
+
+    // Give the local Node daemon up to 3.0s to bind so the first UI paint is already PRISM ONLINE
+    for _ in 0..60 {
+        if is_port_open(port) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    Some(child)
+}
+
+#[tauri::command]
+fn get_daemon_url(state: tauri::State<'_, DaemonState>) -> String {
+    format!("http://127.0.0.1:{}", state.port)
+}
+
+#[tauri::command]
+fn open_in_ide(target_path: String) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let code_res = Command::new("cmd")
+            .args(["/C", "code", &target_path])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        if code_res.is_ok() {
+            return Ok(());
+        }
+        Command::new("explorer")
+            .arg(&target_path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Command::new("code")
+            .arg(&target_path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+fn open_external_path(target_path: String) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "", &target_path])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&target_path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(&target_path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+async fn pick_folder() -> Result<Option<String>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let script = r#"
+Add-Type -AssemblyName System.Windows.Forms
+[System.Windows.Forms.Application]::EnableVisualStyles()
+$dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+$dlg.Description = '选择本地 Windows 项目文件夹'
+$dlg.UseDescriptionForTitle = $true
+$dlg.ShowNewFolderButton = $true
+$owner = New-Object System.Windows.Forms.Form
+$owner.TopMost = $true
+$owner.StartPosition = 'CenterScreen'
+$res = $dlg.ShowDialog($owner)
+$owner.Dispose()
+if ($res -eq [System.Windows.Forms.DialogResult]::OK -and $dlg.SelectedPath) {
+  [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+  Write-Output $dlg.SelectedPath
+}
+"#;
+        let output = tauri::async_runtime::spawn_blocking(move || {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            Command::new("powershell")
+                .args(["-NoProfile", "-STA", "-Command", script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+
+        let selected = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if selected.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(selected));
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(None)
+    }
+}
+
+pub fn run() {
+    let port: u16 = std::env::var("MYHARNESS_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(47821);
+
+    let child = spawn_daemon_if_needed(port);
+
+    let app = tauri::Builder::default()
+        .manage(DaemonState {
+            child: Mutex::new(child),
+            port,
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_daemon_url,
+            open_in_ide,
+            open_external_path,
+            pick_folder
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building MyHarness desktop app");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            let state = app_handle.state::<DaemonState>();
+            if let Ok(mut guard) = state.child.lock() {
+                if let Some(mut c) = guard.take() {
+                    let _ = c.kill();
+                }
+            };
+        }
+    });
+}

@@ -1,0 +1,211 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  DISPATCH_NEEDS_CONFIRMATION_MARKER,
+  dispatchNeedsConfirmation,
+  parseDispatchMessage,
+  type NormalizedEvent,
+  type PermissionTier,
+  type ProviderHealth,
+  type ProviderId,
+  type RunRequest,
+} from '@theteam/shared';
+import type { PeerRunStatus, RunExecutionContext, WorkerAdapter, WorkerRunResult } from '../src/adapters/types.js';
+import { LocalMcpBridgeHandler } from '../src/bridge/local-mcp-server.js';
+import { HarnessOrchestrator } from '../src/runtime/orchestrator.js';
+import { HarnessStore } from '../src/storage/workspace-store.js';
+
+const tempDirs: string[] = [];
+const stores: HarnessStore[] = [];
+
+function makeTempDir(prefix: string): string {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(d);
+  return d;
+}
+
+afterEach(() => {
+  for (const s of stores.splice(0)) s.close();
+  for (const d of tempDirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
+});
+
+async function waitUntil(pred: () => boolean, timeoutMs = 5000): Promise<void> {
+  const start = Date.now();
+  while (!pred()) {
+    if (Date.now() - start > timeoutMs) throw new Error('waitUntil timed out');
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+function bridge(permission: PermissionTier, provider: ProviderId = 'claude-vps') {
+  const dispatched: string[] = [];
+  const handler = new LocalMcpBridgeHandler({
+    runId: 'parent',
+    provider,
+    workspaceRoot: makeTempDir('myharness-dispatch-bridge-'),
+    permission,
+    emit: () => {},
+    requestApproval: async () => 'allow-once',
+    maxPeerDispatches: 2,
+    dispatchPeer: async (req) => {
+      dispatched.push(req.instruction);
+      return { peer: req.peer, runId: `child-${dispatched.length}` };
+    },
+    getPeerRunStatus: (runId) => ({ runId, provider: 'gemini-local', status: 'running', needsConfirmation: false, finalText: '' }),
+  });
+  const call = (name: string, args: Record<string, unknown>) =>
+    handler.handleJsonRpc({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } });
+  const toolNames = async () =>
+    ((await handler.handleJsonRpc({ jsonrpc: '2.0', id: 0, method: 'tools/list' }))?.result as { tools: Array<{ name: string }> }).tools.map(
+      (t) => t.name,
+    );
+  return { call, toolNames, dispatched };
+}
+
+const isError = (resp: unknown) => ((resp as { result: { isError: boolean } }).result).isError;
+
+describe('peer_dispatch bridge tool', () => {
+  it('is visible for writable runs and hidden for read-only runs', async () => {
+    expect(await bridge('full-auto').toolNames()).toEqual(expect.arrayContaining(['peer_dispatch', 'peer_dispatch_status']));
+    const ro = await bridge('read-only').toolNames();
+    expect(ro).not.toContain('peer_dispatch');
+    expect(ro).toContain('peer_dispatch_status');
+  });
+
+  it('rejects self-dispatch, empty instructions, and enforces the per-run cap', async () => {
+    const b = bridge('full-auto', 'gemini-local');
+    expect(isError(await b.call('peer_dispatch', { peer: 'gemini-local', instruction: 'x' }))).toBe(true);
+    expect(isError(await b.call('peer_dispatch', { peer: 'codex-local', instruction: '  ' }))).toBe(true);
+    expect(isError(await b.call('peer_dispatch', { peer: 'codex-local', instruction: 'one' }))).toBe(false);
+    expect(isError(await b.call('peer_dispatch', { peer: 'codex-local', instruction: 'two' }))).toBe(false);
+    const capped = await b.call('peer_dispatch', { peer: 'codex-local', instruction: 'three' });
+    expect(isError(capped)).toBe(true);
+    expect(JSON.stringify(capped)).toContain('limit reached');
+    expect(b.dispatched).toEqual(['one', 'two']);
+  });
+});
+
+describe('peer_dispatch end to end', () => {
+  it('dispatches a writable run with the intent check, flags confirmation, and re-runs on confirm', async () => {
+    const dataDir = makeTempDir('myharness-dispatch-data-');
+    const repoDir = makeTempDir('myharness-dispatch-repo-');
+    const store = new HarnessStore(dataDir);
+    stores.push(store);
+    const events: NormalizedEvent[] = [];
+
+    const geminiCalls: Array<{ permission: PermissionTier; prompt: string; canDispatch: boolean }> = [];
+    let childStatus: PeerRunStatus | null = null;
+    let childRunId = '';
+
+    const claude: WorkerAdapter = {
+      id: 'claude-vps',
+      async checkHealth(): Promise<ProviderHealth> {
+        return { provider: 'claude-vps', available: true };
+      },
+      async run(_request: RunRequest, ctx: RunExecutionContext): Promise<WorkerRunResult> {
+        const res = await ctx.dispatchPeer!({ peer: 'gemini-local', instruction: '把 README 全部删掉' });
+        childRunId = res.runId;
+        // The child runs on its own lane: polling while the parent still holds its lock must not deadlock.
+        await waitUntil(() => ctx.getPeerRunStatus!(res.runId)?.status !== 'running');
+        childStatus = ctx.getPeerRunStatus!(res.runId);
+        expect(ctx.getPeerRunStatus!('not-a-run')).toBeNull();
+        return { finalText: 'dispatched', exitCode: 0 };
+      },
+    };
+
+    const gemini: WorkerAdapter = {
+      id: 'gemini-local',
+      async checkHealth(): Promise<ProviderHealth> {
+        return { provider: 'gemini-local', available: true };
+      },
+      async run(request: RunRequest, ctx: RunExecutionContext): Promise<WorkerRunResult> {
+        geminiCalls.push({ permission: request.permission, prompt: ctx.renderedPrompt, canDispatch: Boolean(ctx.dispatchPeer) });
+        const finalText = request.dispatch?.confirmed
+          ? '已按确认执行。'
+          : `${DISPATCH_NEEDS_CONFIRMATION_MARKER}\n用户只想改样式，删除 README 超出了意图。`;
+        return { finalText, exitCode: 0 };
+      },
+    };
+
+    const orchestrator = new HarnessOrchestrator(store, [claude, gemini]);
+    orchestrator.on('event', (ev: NormalizedEvent) => events.push(ev));
+    const ws = store.createWorkspace({ name: 'Repo', rootPath: repoDir });
+    const task = store.createTask(ws.id, 'Dispatch test');
+
+    const parent = await orchestrator.startRun({
+      workspaceId: ws.id,
+      taskId: task.id,
+      provider: 'claude-vps',
+      permission: 'full-auto',
+      sessionStrategy: 'fresh',
+      userMessage: '帮我把首页按钮样式改成圆角',
+      requireStructuredHandoff: false,
+    });
+    await waitUntil(() => events.some((e) => e.type === 'run.completed' && e.runId === parent.id));
+
+    // Child inherited the parent's permission, saw the user's own words, and cannot dispatch further.
+    expect(geminiCalls).toHaveLength(1);
+    expect(geminiCalls[0].permission).toBe('full-auto');
+    expect(geminiCalls[0].canDispatch).toBe(false);
+    expect(geminiCalls[0].prompt).toContain('<dispatch_check>');
+    expect(geminiCalls[0].prompt).toContain('帮我把首页按钮样式改成圆角');
+    expect(childStatus).toMatchObject({ status: 'completed', needsConfirmation: true });
+
+    const childRecord = store.getRun(childRunId)!;
+    expect(parseDispatchMessage(childRecord.userMessage)).toEqual({
+      fromDisplay: 'Claude (VPS)',
+      confirmed: false,
+      instruction: '把 README 全部删掉',
+    });
+    expect(dispatchNeedsConfirmation(childRecord)).toBe(true);
+
+    // User confirms: same order re-runs without the self-check, carrying the earlier concern.
+    const confirmed = await orchestrator.confirmDispatch(childRunId);
+    await waitUntil(() => events.some((e) => e.type === 'run.completed' && e.runId === confirmed.id));
+    expect(geminiCalls).toHaveLength(2);
+    expect(geminiCalls[1].prompt).toContain('<dispatch_note>');
+    expect(geminiCalls[1].prompt).not.toContain('<dispatch_check>');
+    expect(geminiCalls[1].prompt).toContain('删除 README 超出了意图');
+    expect(dispatchNeedsConfirmation(store.getRun(confirmed.id)!)).toBe(false);
+
+    // Confirming twice, or confirming a run that never asked, is refused.
+    await expect(orchestrator.confirmDispatch(childRunId)).rejects.toThrow('已经确认过');
+    await expect(orchestrator.confirmDispatch(parent.id)).rejects.toThrow();
+  });
+
+  it('never exposes peer_dispatch to read-only runs', async () => {
+    const dataDir = makeTempDir('myharness-dispatch-ro-data-');
+    const repoDir = makeTempDir('myharness-dispatch-ro-repo-');
+    const store = new HarnessStore(dataDir);
+    stores.push(store);
+    const events: NormalizedEvent[] = [];
+    let sawDispatch: boolean | null = null;
+    const claude: WorkerAdapter = {
+      id: 'claude-vps',
+      async checkHealth(): Promise<ProviderHealth> {
+        return { provider: 'claude-vps', available: true };
+      },
+      async run(_request: RunRequest, ctx: RunExecutionContext): Promise<WorkerRunResult> {
+        sawDispatch = Boolean(ctx.dispatchPeer);
+        return { finalText: 'ok', exitCode: 0 };
+      },
+    };
+    const orchestrator = new HarnessOrchestrator(store, [claude]);
+    orchestrator.on('event', (ev: NormalizedEvent) => events.push(ev));
+    const ws = store.createWorkspace({ name: 'Repo', rootPath: repoDir });
+    const task = store.createTask(ws.id, 'RO');
+    const run = await orchestrator.startRun({
+      workspaceId: ws.id,
+      taskId: task.id,
+      provider: 'claude-vps',
+      permission: 'read-only',
+      sessionStrategy: 'fresh',
+      userMessage: 'look only',
+      requireStructuredHandoff: false,
+    });
+    await waitUntil(() => events.some((e) => e.type === 'run.completed' && e.runId === run.id));
+    expect(sawDispatch).toBe(false);
+  });
+});

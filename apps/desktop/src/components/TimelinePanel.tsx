@@ -1,0 +1,2013 @@
+import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowUp,
+  Check,
+  CheckCircle2,
+  Copy,
+  FileText,
+  GitBranch,
+  History,
+  ImagePlus,
+  Loader2,
+  MessagesSquare,
+  Pencil,
+  Plug,
+  Plus,
+  RotateCcw,
+  Sparkles,
+  Square,
+  Terminal,
+  Trash2,
+  Undo2,
+  Upload,
+  X,
+} from 'lucide-react';
+import type {
+  ApprovalDecision,
+  ApprovalRequest,
+  ArtifactItem,
+  AttachmentItem,
+  ContextPack,
+  McpServerConfig,
+  PermissionTier,
+  ProviderHealth,
+  ProviderId,
+  ResearchNode,
+  RunRecord,
+  SessionStrategy,
+  SkillItem,
+  UserProfile,
+} from '@theteam/shared';
+import { dispatchNeedsConfirmation, parseDispatchMessage } from '@theteam/shared';
+import { daemonApi, getDaemonUrl } from '../lib/api';
+import { AmbientAuraCanvas } from './AmbientAuraCanvas';
+import { ContextVialPopover } from './ContextVialPopover';
+import { LiveWorkProcess } from './LiveWorkProcess';
+import { AgentAvatar, GROUP_MEMBERS, type MemberConfig } from './MemberAvatars';
+import { ModelPickerPopover } from './ModelPickerPopover';
+import { PixelMascots } from './PixelMascots';
+import { RichMarkdown } from './RichMarkdown';
+import type { PrismThemeId } from './SettingsModal';
+import { SmoothCaretTextarea } from './SmoothCaretTextarea';
+import { StudioHomeCard } from './StudioHomeCard';
+
+export interface ToolCallView {
+  callId: string;
+  toolName: string;
+  inputSummary: string;
+  outputSummary?: string;
+  ok?: boolean;
+  durationMs?: number;
+  finished: boolean;
+}
+
+export interface LiveRunView {
+  record: RunRecord;
+  thinking: string;
+  text: string;
+  tools: ToolCallView[];
+  approvals: Array<{ request: ApprovalRequest; decision?: ApprovalDecision }>;
+  artifacts: ArtifactItem[];
+  handoffUpdated: boolean;
+  error?: string;
+}
+
+interface TimelinePanelProps {
+  workspaceId: string;
+  taskTitle: string;
+  workspaceName: string;
+  userProfile?: UserProfile | null;
+  researchNodePreview?: ResearchNode | null;
+  onEditResearchNode?: () => void;
+  runs: LiveRunView[];
+  totalRunsCount: number;
+  hasMoreRuns: boolean;
+  loadingMoreRuns: boolean;
+  provider: ProviderId;
+  memberConfigs: Record<ProviderId, MemberConfig>;
+  permission: PermissionTier;
+  sessionStrategy: SessionStrategy;
+  requireHandoff: boolean;
+  contextPack: ContextPack | null;
+  providerHealth: ProviderHealth[];
+  skills: SkillItem[];
+  mcpServers: McpServerConfig[];
+  theme: PrismThemeId;
+  showMascots: boolean;
+  showAura: boolean;
+  smoothCaret: boolean;
+  onChangeProvider: (p: ProviderId) => void;
+  onUpdateMemberConfig: (p: ProviderId, patch: Partial<MemberConfig>) => void;
+  onChangePermission: (p: PermissionTier) => void;
+  onChangeSessionStrategy: (s: SessionStrategy) => void;
+  onToggleRequireHandoff: () => void;
+  onToggleMcpServer: (server: McpServerConfig) => Promise<void>;
+  onOpenMcpSettings: () => void;
+  onSend: (
+    message: string,
+    targetProviders: ProviderId[],
+    attachments?: AttachmentItem[],
+    skillNames?: string[],
+  ) => Promise<void>;
+  onAbort: (runId: string) => Promise<void>;
+  onEditAndRewind: (
+    runId: string,
+    nextMessage: string,
+    targetProviders: ProviderId[],
+    attachments?: AttachmentItem[],
+  ) => Promise<void>;
+  onRetractFromRun: (runId: string) => Promise<void>;
+  onDeleteSingleRun: (runId: string) => Promise<void>;
+  onBranchFromRun: (runId: string, includeTargetRun: boolean) => Promise<void>;
+  onRetryRun: (
+    runId: string,
+    originalMessage: string,
+    targetProvider: ProviderId,
+    attachments?: AttachmentItem[],
+  ) => Promise<void>;
+  onLoadEarlierRuns: () => Promise<void>;
+  onParallelReview: () => Promise<void>;
+  onOpenRoundtable: (draftTopic: string) => void;
+  onResolveApproval: (approvalId: string, decision: ApprovalDecision) => Promise<void>;
+  onOpenArtifact: (artifact: ArtifactItem) => void;
+  onOpenContext: () => void;
+}
+
+const PERMISSION_LABEL: Record<PermissionTier, string> = {
+  'read-only': 'PLAN',
+  guided: 'GUIDED',
+  'full-auto': 'AUTO',
+};
+
+/** Shown under a dispatched run whose executor stopped to ask; confirming re-runs the same order without the self-check. */
+const DispatchConfirmBar: React.FC<{ runId: string }> = ({ runId }) => {
+  const [state, setState] = useState<'idle' | 'sending' | 'sent' | 'dismissed'>('idle');
+  const [error, setError] = useState<string | null>(null);
+  if (state === 'dismissed') return null;
+  const confirm = async () => {
+    setState('sending');
+    setError(null);
+    try {
+      await daemonApi.confirmDispatch(runId);
+      setState('sent');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setState('idle');
+    }
+  };
+  return (
+    <div className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+      <span className="min-w-0 flex-1">这条派发被执行方判断为可能偏离你的意图或没有必要，它还没有做任何改动。看完下面的理由后决定是否继续。</span>
+      {state === 'sent' ? (
+        <span className="font-medium text-emerald-300">已确认，已重新派发</span>
+      ) : (
+        <>
+          <button
+            type="button"
+            disabled={state === 'sending'}
+            onClick={() => void confirm()}
+            className="rounded-full border border-amber-400/50 bg-amber-500/20 px-2.5 py-0.5 font-medium hover:bg-amber-500/30 disabled:opacity-50"
+          >
+            {state === 'sending' ? '派发中…' : '确认执行'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setState('dismissed')}
+            className="rounded-full px-2 py-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
+          >
+            不用了
+          </button>
+        </>
+      )}
+      {error && <span className="w-full text-rose-300">{error}</span>}
+    </div>
+  );
+};
+
+function formatTime(iso?: string): string {
+  if (!iso) return '';
+  try {
+    const d = new Date(iso);
+    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  } catch {
+    return '';
+  }
+}
+
+const ALL_ORDERED_PROVIDERS: ProviderId[] = ['claude-vps', 'gemini-local', 'codex-local'];
+
+const MENTION_MENU_ITEMS: Array<{
+  key: string;
+  insert: string;
+  label: string;
+  desc: string;
+  who: ProviderId | 'all';
+}> = [
+  { key: 'claude', insert: '@claude ', label: '@Claude', desc: 'VPS · 深度架构与编码', who: 'claude-vps' },
+  { key: 'gemini', insert: '@gemini ', label: '@Gemini', desc: 'Antigravity · 全局视野与审阅', who: 'gemini-local' },
+  { key: 'codex', insert: '@codex ', label: '@Codex', desc: '本地 · 重构与边界验证', who: 'codex-local' },
+  {
+    key: 'all',
+    insert: '@claude @gemini @codex ',
+    label: '@All (全员)',
+    desc: '同时点名 Claude + Gemini + Codex 一起回复',
+    who: 'all',
+  },
+];
+
+/**
+ * Parses ALL @claude / @gemini / @antigravity / @codex / @all mentions anywhere in the user message,
+ * enabling multi-model group chat mentions like "@claude @gemini 对比一下这两个方案".
+ */
+function parseAllMentions(text: string): { targets: ProviderId[]; cleaned: string } {
+  const found: ProviderId[] = [];
+  const add = (p: ProviderId) => {
+    if (!found.includes(p)) found.push(p);
+  };
+
+  const mentionRe = /(?:^|\s)@(claude|gemini|antigravity|agy|codex|all)\b/gi;
+  for (const m of text.matchAll(mentionRe)) {
+    const tag = m[1].toLowerCase();
+    if (tag === 'all') {
+      ALL_ORDERED_PROVIDERS.forEach(add);
+    } else if (tag === 'claude') {
+      add('claude-vps');
+    } else if (tag === 'codex') {
+      add('codex-local');
+    } else {
+      add('gemini-local');
+    }
+  }
+
+  // Strip consecutive leading @mentions cleanly while keeping mid-sentence mentions intact
+  const cleaned = text.replace(/^(?:@(?:claude|gemini|antigravity|agy|codex|all)\b[\s,:，：]*)+/i, '').trim();
+  return { targets: found, cleaned: cleaned || text };
+}
+
+function parseSkillTokens(text: string): string[] {
+  const out: string[] = [];
+  for (const m of text.matchAll(/(?:^|\s)\/([a-zA-Z0-9\u4e00-\u9fa5_-]{2,48})\b/g)) {
+    const name = m[1];
+    if (!out.includes(name)) out.push(name);
+  }
+  return out;
+}
+
+interface ComposerTrigger {
+  kind: 'mention' | 'skill';
+  start: number;
+  end: number;
+  query: string;
+}
+
+function detectComposerTrigger(text: string, cursorPos: number): ComposerTrigger | null {
+  const safeCursor = Math.max(0, Math.min(cursorPos, text.length));
+  const before = text.slice(0, safeCursor);
+  const match = before.match(/(?:^|\s)([@/])([^\s@/]*)$/);
+  if (!match) return null;
+  const symbol = match[1];
+  const query = match[2];
+  const start = safeCursor - query.length - 1;
+  return {
+    kind: symbol === '@' ? 'mention' : 'skill',
+    start,
+    end: safeCursor,
+    query,
+  };
+}
+
+const RunBubbleRow = memo(function RunBubbleRow({
+  run,
+  daemonBase,
+  userProfile,
+  hideUserBubble,
+  mentionProvidersKey,
+  onChangeProvider,
+  onAbort,
+  onResolveApproval,
+  onOpenArtifact,
+  onPreviewImage,
+  onEditAndRewind,
+  onRetractToComposer,
+  onDeleteSingleRun,
+  onBranchFromRun,
+  onRetryRun,
+}: {
+  run: LiveRunView;
+  daemonBase: string;
+  userProfile?: UserProfile | null;
+  hideUserBubble: boolean;
+  mentionProvidersKey: string;
+  onChangeProvider: (p: ProviderId) => void;
+  onAbort: (runId: string) => Promise<void>;
+  onResolveApproval: (approvalId: string, decision: ApprovalDecision) => Promise<void>;
+  onOpenArtifact: (artifact: ArtifactItem) => void;
+  onPreviewImage: (url: string, name: string) => void;
+  onEditAndRewind: (
+    runId: string,
+    nextMessage: string,
+    targetProviders: ProviderId[],
+    attachments?: AttachmentItem[],
+  ) => Promise<void>;
+  onRetractToComposer: (
+    runId: string,
+    originalText: string,
+    originalAttachments?: AttachmentItem[],
+  ) => Promise<void>;
+  onDeleteSingleRun: (runId: string) => Promise<void>;
+  onBranchFromRun: (
+    runId: string,
+    includeTargetRun: boolean,
+    prefillText?: string,
+    prefillAttachments?: AttachmentItem[],
+  ) => Promise<void>;
+  onRetryRun: (
+    runId: string,
+    originalMessage: string,
+    targetProvider: ProviderId,
+    attachments?: AttachmentItem[],
+  ) => Promise<void>;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [editDraft, setEditDraft] = useState('');
+  const [busyAction, setBusyAction] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [dispatchExpanded, setDispatchExpanded] = useState(false);
+
+  const member = GROUP_MEMBERS[run.record.provider];
+  const mentionProviders = (
+    mentionProvidersKey ? mentionProvidersKey.split(',') : [run.record.provider]
+  ) as ProviderId[];
+  const isRunning = run.record.status === 'running';
+  const msg = run.record.userMessage;
+  const dispatchInfo = parseDispatchMessage(msg);
+  const isRoundtable = msg.startsWith('[多模型圆桌协商');
+  const isPeerConsult = msg.startsWith('[跨模型实时协商');
+  const systemBanner = dispatchInfo
+    ? `模型派发 · 来自 ${dispatchInfo.fromDisplay}`
+    : isRoundtable
+      ? msg.split('\n')[0].replace(/^\[|\]$/g, '')
+      : isPeerConsult
+        ? msg.split('\n')[0].replace(/^\[|\]$/g, '')
+        : null;
+  const peerQuestionPreview = dispatchInfo
+    ? dispatchInfo.instruction.replace(/\s+/g, ' ').trim()
+    : isPeerConsult
+      ? msg.split('\n').slice(1, 3).join(' ').trim()
+      : null;
+
+  const submitInlineEdit = async () => {
+    const clean = editDraft.trim();
+    if (!clean || busyAction) return;
+    setBusyAction(true);
+    try {
+      setEditing(false);
+      await onEditAndRewind(run.record.id, clean, mentionProviders, run.record.attachments);
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleCopyReply = async () => {
+    const text = run.text || run.record.finalText || '';
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      {systemBanner ? (
+        <div className="flex flex-col items-center gap-1.5 py-1">
+          <div className="inline-flex flex-wrap items-center justify-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-card)]/90 px-3 py-1 text-[11px] text-[var(--text-secondary)]">
+            <MessagesSquare className="h-3 w-3 shrink-0 text-[#9B72CB]" />
+            <span>{systemBanner}</span>
+            <span className="text-[var(--text-muted)]">→</span>
+            <span className="font-mono font-medium" style={{ color: member.color }}>
+              @{member.shortName}
+            </span>
+            {dispatchInfo?.confirmed && (
+              <span className="rounded-full bg-emerald-500/15 px-1.5 py-0.2 text-[10px] font-medium text-emerald-400">
+                已确认
+              </span>
+            )}
+            <span className="text-[10px] text-[var(--text-muted)]">{formatTime(run.record.startedAt)}</span>
+          </div>
+          {dispatchInfo ? (
+            <div className="flex max-w-2xl flex-col items-center">
+              <button
+                type="button"
+                onClick={() => setDispatchExpanded((v) => !v)}
+                className="max-w-xl truncate rounded-lg px-2 py-0.5 text-[11px] text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]"
+                title={dispatchExpanded ? '收起派发指令' : '点击查看完整派发指令'}
+              >
+                {dispatchExpanded ? '▾ 收起派发指令' : `▸ “${peerQuestionPreview}”`}
+              </button>
+              {dispatchExpanded && (
+                <div className="mt-1.5 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/80 px-3.5 py-2.5 text-left text-xs leading-relaxed text-[var(--text-secondary)] whitespace-pre-wrap break-words">
+                  {dispatchInfo.instruction}
+                </div>
+              )}
+            </div>
+          ) : (
+            peerQuestionPreview && (
+              <span className="max-w-lg truncate text-[10px] text-[var(--text-muted)]">
+                “{peerQuestionPreview}”
+              </span>
+            )
+          )}
+        </div>
+      ) : hideUserBubble ? null : (
+        <div className="group/user flex items-start justify-end gap-3">
+          <div className={`flex flex-col items-end ${editing ? 'w-[84%]' : 'max-w-[82%]'}`}>
+            <div className="mb-1 flex flex-wrap items-center justify-end gap-1.5 text-[11px] text-[var(--text-muted)]">
+              <span>{formatTime(run.record.startedAt)}</span>
+              {mentionProviders.map((pid) => {
+                const m = GROUP_MEMBERS[pid] ?? member;
+                return (
+                  <span
+                    key={pid}
+                    className="rounded px-1.5 py-0.2 font-mono text-[10px]"
+                    style={{ background: m.bubbleTint, color: m.color }}
+                  >
+                    @{m.shortName}
+                  </span>
+                );
+              })}
+              <span className="font-medium text-[var(--text-secondary)]">
+                {userProfile?.displayName?.trim() || '我'}
+              </span>
+            </div>
+
+            {editing ? (
+              <div className="w-full rounded-2xl rounded-tr-[4px] border border-[var(--accent)]/60 bg-[var(--bg-elevated)] p-3 shadow-lg">
+                <textarea
+                  autoFocus
+                  rows={Math.min(8, Math.max(2, editDraft.split('\n').length + 1))}
+                  value={editDraft}
+                  onChange={(e) => setEditDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') setEditing(false);
+                    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                      e.preventDefault();
+                      void submitInlineEdit();
+                    }
+                  }}
+                  className="harness-chat-text w-full resize-none bg-transparent leading-relaxed text-[var(--text-primary)] outline-none"
+                />
+                <div className="mt-2 flex items-center justify-between border-t border-[var(--border-subtle)] pt-2 text-[11px]">
+                  <span className="text-[10px] text-[var(--text-muted)]">
+                    将撤回此轮及之后消息并重新发送（Ctrl+Enter）
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setEditing(false)}
+                      className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!editDraft.trim() || busyAction}
+                      onClick={() => void submitInlineEdit()}
+                      className="rounded-lg bg-[var(--accent-solid)] px-3 py-1 font-medium text-white hover:opacity-90 disabled:opacity-45"
+                    >
+                      保存并重发
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <>
+                <div
+                  className="harness-chat-text rounded-2xl rounded-tr-[4px] border border-[#3186FF]/30 bg-gradient-to-br from-[#3186FF]/22 to-[#5B5CE6]/18 px-4 py-2.5 leading-relaxed text-[var(--text-primary)] shadow-[0_4px_16px_-6px_rgba(49,134,255,0.28)]"
+                  style={{ boxShadow: 'var(--specular-top), 0 4px 16px -6px rgba(49,134,255,0.2)' }}
+                >
+                  {msg && <div className="whitespace-pre-wrap">{msg}</div>}
+                  {run.record.attachments && run.record.attachments.length > 0 && (() => {
+                    const imgAtts = run.record.attachments.filter((a) => a.isImage);
+                    const fileAtts = run.record.attachments.filter((a) => !a.isImage);
+                    return (
+                      <div className={msg ? 'mt-2.5 space-y-2' : 'space-y-2'}>
+                        {imgAtts.length > 0 && (
+                          <div className="flex flex-wrap gap-2">
+                            {imgAtts.map((att, idx) => {
+                              const url = att.previewUrl
+                                ? att.previewUrl.startsWith('http')
+                                  ? att.previewUrl
+                                  : `${daemonBase}${att.previewUrl}`
+                                : `${daemonBase}/api/workspaces/${encodeURIComponent(run.record.workspaceId)}/attachments/${encodeURIComponent(att.id)}`;
+                              return (
+                                <button
+                                  key={att.id || idx}
+                                  type="button"
+                                  onClick={() => onPreviewImage(url, att.name || `图片 ${idx + 1}`)}
+                                  title={`点击查看大图 · ${att.name}`}
+                                  className="group/img relative overflow-hidden rounded-xl border border-white/15 bg-black/30 transition hover:border-[#5CC6FC]/70"
+                                >
+                                  <img
+                                    src={url}
+                                    alt={att.name}
+                                    loading="lazy"
+                                    className="max-h-44 max-w-[220px] object-cover transition-transform duration-200 group-hover/img:scale-[1.03]"
+                                  />
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                        {fileAtts.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5">
+                            {fileAtts.map((att, idx) => (
+                              <span
+                                key={att.id || idx}
+                                className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-black/20 px-2.5 py-1 text-[11px] text-[var(--text-primary)]"
+                              >
+                                <FileText className="h-3.5 w-3.5 text-[#5CC6FC]" />
+                                <span className="max-w-[180px] truncate">{att.name}</span>
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+                </div>
+                {/* Claude Desktop-style hover actions for user message */}
+                <div className="mt-1 flex items-center gap-1 opacity-0 transition-opacity group-hover/user:opacity-100">
+                  <button
+                    type="button"
+                    disabled={busyAction}
+                    onClick={() => {
+                      setEditDraft(msg);
+                      setEditing(true);
+                    }}
+                    title="撤回此轮并修改重发"
+                    className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <Pencil className="h-3 w-3" />
+                    <span>编辑重发</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busyAction}
+                    onClick={async () => {
+                      setBusyAction(true);
+                      try {
+                        await onBranchFromRun(run.record.id, false, msg, run.record.attachments);
+                      } finally {
+                        setBusyAction(false);
+                      }
+                    }}
+                    title="保留此轮之前的对话并开启新分支，把这句话填回输入框修改"
+                    className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[#5CC6FC]"
+                  >
+                    <GitBranch className="h-3 w-3" />
+                    <span>从此分支</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busyAction}
+                    onClick={async () => {
+                      setBusyAction(true);
+                      try {
+                        await onRetractToComposer(run.record.id, msg, run.record.attachments);
+                      } finally {
+                        setBusyAction(false);
+                      }
+                    }}
+                    title="撤回此轮及之后消息，并把原话放回输入框"
+                    className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] transition hover:bg-rose-500/12 hover:text-rose-400"
+                  >
+                    <Undo2 className="h-3 w-3" />
+                    <span>撤回</span>
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+          <AgentAvatar who="user" size={36} className="mt-0.5" userProfile={userProfile} />
+        </div>
+      )}
+
+      <div className="group/ai flex items-start gap-3">
+        <button
+          type="button"
+          onClick={() => onChangeProvider(run.record.provider)}
+          title={`点击切换到 @${member.shortName} 对话`}
+          className="mt-0.5 transition-transform hover:scale-105"
+        >
+          <AgentAvatar who={run.record.provider} size={36} />
+        </button>
+
+        <div className="min-w-0 max-w-[92%] flex-1">
+          <div className="mb-1 flex flex-wrap items-center gap-2 text-[11px]">
+            <span className="font-semibold" style={{ color: member.color }}>
+              {member.name}
+            </span>
+            {(run.record.model || run.record.effort) && (
+              <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-muted)]">
+                {[run.record.model, run.record.effort?.toUpperCase()].filter(Boolean).join(' · ')}
+              </span>
+            )}
+            <span className="font-mono text-[10px] text-[var(--text-muted)]">
+              {PERMISSION_LABEL[run.record.permission]}
+            </span>
+            {run.handoffUpdated && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-0.2 text-[10px] font-medium text-emerald-400">
+                <CheckCircle2 className="h-3 w-3" />
+                Handoff
+              </span>
+            )}
+            {(run.record.inputTokens || run.record.outputTokens || run.record.cachedTokens) && (() => {
+              const inTok = run.record.inputTokens ?? 0;
+              const outTok = run.record.outputTokens ?? 0;
+              const cachedTok = run.record.cachedTokens ?? 0;
+              const totalPrompt =
+                run.record.provider === 'claude-vps'
+                  ? inTok + cachedTok
+                  : Math.max(inTok, cachedTok);
+              const hitPct =
+                cachedTok > 0 && totalPrompt > 0
+                  ? Math.min(100, Math.round((cachedTok / totalPrompt) * 100))
+                  : 0;
+              return (
+                <span
+                  className="inline-flex items-center gap-1.5 font-mono text-[10px] text-[var(--text-muted)]"
+                  title={`输入 ${totalPrompt} tokens（其中缓存命中 ${cachedTok}） / 输出 ${outTok} tokens`}
+                >
+                  <span>
+                    {totalPrompt >= 1000 ? `${(totalPrompt / 1000).toFixed(1)}k` : totalPrompt}↑/{outTok}↓
+                  </span>
+                  {hitPct > 0 && (
+                    <span className="rounded-full bg-emerald-500/14 px-1.5 py-0.2 font-semibold text-emerald-400">
+                      ⚡ {hitPct}% 缓存
+                    </span>
+                  )}
+                </span>
+              );
+            })()}
+            {isRunning && (
+              <button
+                type="button"
+                onClick={() => void onAbort(run.record.id)}
+                className="inline-flex items-center gap-1 rounded-full border border-rose-500/35 bg-rose-500/15 px-2 py-0.2 text-[10px] font-medium text-rose-400 hover:bg-rose-500/25"
+              >
+                <Square className="h-2.5 w-2.5 fill-current" />
+                停止
+              </button>
+            )}
+          </div>
+
+          <div
+            className="min-w-0 max-w-full space-y-3 overflow-hidden rounded-2xl rounded-tl-[4px] border px-4 py-3.5 backdrop-blur-md"
+            style={{
+              background: `linear-gradient(165deg, ${member.bubbleTint}, var(--bg-card) 48%)`,
+              borderColor: member.bubbleBorder,
+              boxShadow: 'var(--specular-top), 0 8px 26px -14px rgba(0, 0, 0, 0.45)',
+            }}
+          >
+            {/* Dynamic Live Thinking & Working Rail (Auto-expands while running with live timer) */}
+            <LiveWorkProcess
+              thinking={run.thinking}
+              tools={run.tools}
+              isRunning={isRunning}
+              startedAt={run.record.startedAt}
+              finishedAt={run.record.finishedAt}
+              accentColor={member.color}
+            />
+
+            {/* peer_dispatch: the executing model judged the order off-intent / unnecessary and asked first */}
+            {dispatchNeedsConfirmation(run.record) && <DispatchConfirmBar runId={run.record.id} />}
+
+            {/* Guided Approval Cards */}
+            {run.approvals.length > 0 && (
+              <div className="space-y-2">
+                {run.approvals.map(({ request, decision }) => (
+                  <div
+                    key={request.approvalId}
+                    className={`rounded-xl border text-xs ${
+                      decision
+                        ? 'border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 px-3 py-2'
+                        : 'border-amber-400/50 bg-amber-500/12 p-3'
+                    }`}
+                  >
+                    <div className={`flex justify-between gap-3 ${decision ? 'items-center' : 'items-start'}`}>
+                      <div className={`flex min-w-0 flex-1 gap-2 ${decision ? 'items-center' : 'items-start'}`}>
+                        <Terminal className={`h-3.5 w-3.5 shrink-0 text-amber-400 ${decision ? '' : 'mt-0.5 h-4 w-4'}`} />
+                        {decision ? (
+                          <div className="flex min-w-0 flex-1 items-center gap-2">
+                            <span className="shrink-0 font-semibold text-[var(--text-secondary)]">
+                              {request.toolName}
+                            </span>
+                            <span
+                              title={request.summary}
+                              className="min-w-0 truncate font-mono text-[11px] text-[var(--text-muted)]"
+                            >
+                              {request.summary}
+                            </span>
+                          </div>
+                        ) : (
+                          <div className="min-w-0 flex-1">
+                            <div className="font-semibold text-[var(--text-primary)]">
+                              本地沙箱审批 · {request.toolName}
+                            </div>
+                            <div className="mt-1 break-all font-mono text-[11px] text-[var(--text-secondary)]">
+                              {request.summary}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                      {decision ? (
+                        <span className="shrink-0 whitespace-nowrap rounded-full border border-[var(--border-subtle)] px-2.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
+                          {decision === 'deny' ? '已拒绝' : decision === 'allow-run' ? '本轮放行' : '已允许'}
+                        </span>
+                      ) : (
+                        <div className="flex shrink-0 gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => void onResolveApproval(request.approvalId, 'allow-once')}
+                            className="whitespace-nowrap rounded-lg bg-[#3186FF] px-2.5 py-1 font-medium text-white hover:bg-[#2563EB]"
+                          >
+                            允许本次
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void onResolveApproval(request.approvalId, 'allow-run')}
+                            className="whitespace-nowrap rounded-lg bg-[#9B72CB] px-2.5 py-1 font-medium text-white hover:bg-[#8259B5]"
+                          >
+                            本轮放行
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void onResolveApproval(request.approvalId, 'deny')}
+                            className="whitespace-nowrap rounded-lg border border-[var(--border-strong)] px-2.5 py-1 text-[var(--text-secondary)] hover:text-rose-400"
+                          >
+                            拒绝
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Bubble Text Content (Markdown + KaTeX + Mermaid) */}
+            {run.text ? <RichMarkdown content={run.text} /> : null}
+
+            {/* Error */}
+            {(run.error || run.record.errorMessage) && (
+              <div className="flex items-start gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 p-2.5 text-xs text-rose-300">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                <pre className="whitespace-pre-wrap font-mono text-[11px]">
+                  {run.error || run.record.errorMessage}
+                </pre>
+              </div>
+            )}
+
+            {/* Artifact Preview Chips */}
+            {run.artifacts.length > 0 && (
+              <div className="flex flex-wrap gap-2 pt-1">
+                {run.artifacts.map((art) => (
+                  <button
+                    key={art.id}
+                    type="button"
+                    onClick={() => onOpenArtifact(art)}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-canvas)]/70 px-3 py-1 text-xs font-medium text-[var(--text-primary)] hover:border-[var(--accent)]"
+                  >
+                    <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
+                    <span>预览 {art.title}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Claude Desktop-style hover action bar under assistant reply */}
+          {!isRunning && (
+            <div className="mt-1 flex items-center gap-1 opacity-0 transition-opacity group-hover/ai:opacity-100">
+              {Boolean(run.text || run.record.finalText) && (
+                <button
+                  type="button"
+                  onClick={() => void handleCopyReply()}
+                  title="复制回复全文"
+                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                  <span>{copied ? '已复制' : '复制'}</span>
+                </button>
+              )}
+              {!systemBanner && (
+                <button
+                  type="button"
+                  disabled={busyAction}
+                  onClick={async () => {
+                    setBusyAction(true);
+                    try {
+                      await onRetryRun(run.record.id, msg, run.record.provider, run.record.attachments);
+                    } finally {
+                      setBusyAction(false);
+                    }
+                  }}
+                  title="撤回此回复并重新生成"
+                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  <span>重试</span>
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={busyAction}
+                onClick={async () => {
+                  setBusyAction(true);
+                  try {
+                    await onBranchFromRun(run.record.id, true);
+                  } finally {
+                    setBusyAction(false);
+                  }
+                }}
+                title="保留截至此条回复的全部对话，创建一个独立新分支对话"
+                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[#5CC6FC]"
+              >
+                <GitBranch className="h-3 w-3" />
+                <span>从此开启分支</span>
+              </button>
+              <button
+                type="button"
+                disabled={busyAction}
+                onClick={async () => {
+                  setBusyAction(true);
+                  try {
+                    await onDeleteSingleRun(run.record.id);
+                  } finally {
+                    setBusyAction(false);
+                  }
+                }}
+                title="仅删除此条记录（适合清理中断空气泡，不影响后续对话）"
+                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] transition hover:bg-rose-500/12 hover:text-rose-400"
+              >
+                <Trash2 className="h-3 w-3" />
+                <span>删除此条</span>
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+});
+
+export const TimelinePanel: React.FC<TimelinePanelProps> = ({
+  workspaceId,
+  taskTitle,
+  workspaceName,
+  userProfile,
+  researchNodePreview,
+  onEditResearchNode,
+  runs,
+  totalRunsCount,
+  hasMoreRuns,
+  loadingMoreRuns,
+  provider,
+  memberConfigs,
+  permission,
+  sessionStrategy,
+  requireHandoff,
+  contextPack,
+  providerHealth,
+  skills,
+  mcpServers,
+  theme,
+  showMascots,
+  showAura,
+  smoothCaret,
+  onChangeProvider,
+  onUpdateMemberConfig,
+  onChangePermission,
+  onChangeSessionStrategy,
+  onToggleRequireHandoff,
+  onToggleMcpServer,
+  onOpenMcpSettings,
+  onSend,
+  onAbort,
+  onEditAndRewind,
+  onRetractFromRun,
+  onDeleteSingleRun,
+  onBranchFromRun,
+  onRetryRun,
+  onLoadEarlierRuns,
+  onParallelReview,
+  onOpenRoundtable,
+  onResolveApproval,
+  onOpenArtifact,
+  onOpenContext,
+}) => {
+  const [input, setInput] = useState('');
+  const [cursorPos, setCursorPos] = useState(0);
+  const [triggerIndex, setTriggerIndex] = useState(0);
+  const [dismissedTriggerPos, setDismissedTriggerPos] = useState<number | null>(null);
+  const [sending, setSending] = useState(false);
+  const [attachments, setAttachments] = useState<Array<AttachmentItem & { thumbUrl?: string }>>([]);
+  const [uploadingFiles, setUploadingFiles] = useState(false);
+  const [dragActive, setDragActive] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [vialOpen, setVialOpen] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [mcpOpen, setMcpOpen] = useState(false);
+  const [daemonBase, setDaemonBase] = useState('http://127.0.0.1:47821');
+  const [lightboxImg, setLightboxImg] = useState<{ url: string; name: string } | null>(null);
+  const enabledMcpCount = mcpServers.filter((m) => m.enabled).length;
+
+  useEffect(() => {
+    void getDaemonUrl().then(setDaemonBase);
+  }, []);
+
+  const handlePreviewImage = useCallback((url: string, name: string) => {
+    setLightboxImg({ url, name });
+  }, []);
+
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const topSentinelRef = useRef<HTMLDivElement>(null);
+  const bottomRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const dragDepthRef = useRef(0);
+  const prevScrollHeightRef = useRef<number | null>(null);
+  const lastTailRunIdRef = useRef<string | null>(null);
+
+  const runningRuns = runs.filter((r) => r.record.status === 'running');
+  const isStreaming = runningRuns.length > 0;
+
+  // Compute each provider's TRUE independent single-step context window occupancy (never mixing providers
+  // and never miscounting multi-step cumulative tool-call billing totals as window occupancy).
+  const perProviderContextTokens = useMemo(() => {
+    const map: Partial<Record<ProviderId, number>> = {};
+    for (let i = runs.length - 1; i >= 0; i--) {
+      const r = runs[i];
+      const rec = r.record;
+      if (map[rec.provider] !== undefined) continue;
+      if (rec.contextTokens && rec.contextTokens > 0) {
+        map[rec.provider] = rec.contextTokens;
+        continue;
+      }
+      // Fallback for legacy pre-contextTokens rows: only use raw sum if it wasn't inflated by multi-step tool billing
+      const inTok = rec.inputTokens ?? 0;
+      const cachedTok = rec.cachedTokens ?? 0;
+      const rawTotal = rec.provider === 'claude-vps' ? inTok + cachedTok : Math.max(inTok, cachedTok);
+      if (rawTotal > 0 && rawTotal <= 220_000) {
+        map[rec.provider] = rawTotal;
+      }
+    }
+    return map;
+  }, [runs]);
+
+  const activeProviderContextTokens = perProviderContextTokens[provider] ?? 0;
+  const contextTokens = Math.max(contextPack?.totalEstimatedTokens ?? 0, activeProviderContextTokens);
+  const contextPct = Math.min(100, Math.round((contextTokens / 1_000_000) * 100));
+  const activeMember = GROUP_MEMBERS[provider];
+  const activeConfig = memberConfigs[provider];
+  const remainingEarlierCount = Math.max(0, totalRunsCount - runs.length);
+
+  // Merge consecutive multi-@ broadcast runs (same user message, distinct providers, within 8s)
+  // so the timeline renders ONE single right-side user bubble with all @mentions above the replies.
+  const runBubbleMeta = useMemo(() => {
+    const meta = runs.map((r) => ({
+      hideUserBubble: false,
+      mentionProvidersKey: r.record.provider as string,
+    }));
+    let i = 0;
+    while (i < runs.length) {
+      const head = runs[i].record;
+      const isSystem =
+        Boolean(parseDispatchMessage(head.userMessage)) ||
+        head.userMessage.startsWith('[多模型圆桌协商') ||
+        head.userMessage.startsWith('[跨模型实时协商');
+      if (isSystem) {
+        i += 1;
+        continue;
+      }
+      const headMs = Date.parse(head.startedAt);
+      const groupProviders: ProviderId[] = [head.provider];
+      const seenProviders = new Set<ProviderId>([head.provider]);
+      let j = i + 1;
+      while (j < runs.length) {
+        const next = runs[j].record;
+        const nextMs = Date.parse(next.startedAt);
+        const sameTimeWindow =
+          Number.isFinite(headMs) && Number.isFinite(nextMs) && Math.abs(nextMs - headMs) <= 8000;
+        if (
+          next.userMessage === head.userMessage &&
+          sameTimeWindow &&
+          !seenProviders.has(next.provider)
+        ) {
+          seenProviders.add(next.provider);
+          groupProviders.push(next.provider);
+          meta[j].hideUserBubble = true;
+          j += 1;
+        } else {
+          break;
+        }
+      }
+      meta[i].mentionProvidersKey = groupProviders.join(',');
+      i = j;
+    }
+    return meta;
+  }, [runs]);
+
+  const toComposerAttachments = useCallback(
+    (atts?: AttachmentItem[]) =>
+      (atts ?? []).map((att) => ({
+        ...att,
+        thumbUrl: att.isImage
+          ? att.previewUrl
+            ? att.previewUrl.startsWith('http')
+              ? att.previewUrl
+              : `${daemonBase}${att.previewUrl}`
+            : undefined
+          : undefined,
+      })),
+    [daemonBase],
+  );
+
+  const handleRetractToComposer = useCallback(
+    async (runId: string, originalText: string, originalAttachments?: AttachmentItem[]) => {
+      await onRetractFromRun(runId);
+      setInput(originalText);
+      setCursorPos(originalText.length);
+      if (originalAttachments && originalAttachments.length > 0) {
+        setAttachments(toComposerAttachments(originalAttachments));
+      }
+    },
+    [onRetractFromRun, toComposerAttachments],
+  );
+
+  const handleBranchAction = useCallback(
+    async (
+      runId: string,
+      includeTargetRun: boolean,
+      prefillText?: string,
+      prefillAttachments?: AttachmentItem[],
+    ) => {
+      await onBranchFromRun(runId, includeTargetRun);
+      if (prefillText) {
+        setInput(prefillText);
+        setCursorPos(prefillText.length);
+      }
+      if (prefillAttachments && prefillAttachments.length > 0) {
+        setAttachments(toComposerAttachments(prefillAttachments));
+      }
+    },
+    [onBranchFromRun, toComposerAttachments],
+  );
+
+  const triggerLoadEarlier = useCallback(async () => {
+    if (!hasMoreRuns || loadingMoreRuns) return;
+    if (scrollContainerRef.current) {
+      prevScrollHeightRef.current = scrollContainerRef.current.scrollHeight;
+    }
+    await onLoadEarlierRuns();
+  }, [hasMoreRuns, loadingMoreRuns, onLoadEarlierRuns]);
+
+  // Preserve exact scroll position when prepending earlier history turns (zero jump!)
+  useLayoutEffect(() => {
+    if (prevScrollHeightRef.current !== null && scrollContainerRef.current) {
+      const el = scrollContainerRef.current;
+      const delta = el.scrollHeight - prevScrollHeightRef.current;
+      if (delta > 0) {
+        el.scrollTop += delta;
+      }
+      prevScrollHeightRef.current = null;
+    }
+  }, [runs.length]);
+
+  // Auto-load older messages when user scrolls near the top sentinel
+  useEffect(() => {
+    const sentinel = topSentinelRef.current;
+    const root = scrollContainerRef.current;
+    if (!sentinel || !root || !hasMoreRuns) return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          void triggerLoadEarlier();
+        }
+      },
+      { root, rootMargin: '120px 0px 0px 0px', threshold: 0.05 },
+    );
+    io.observe(sentinel);
+    return () => io.disconnect();
+  }, [hasMoreRuns, triggerLoadEarlier]);
+
+  const readFileAsBase64 = (file: File): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error(`读取文件失败: ${file.name}`));
+      reader.readAsDataURL(file);
+    });
+
+  const attachBrowserFiles = useCallback(
+    async (fileList: File[] | FileList) => {
+      const files = Array.from(fileList);
+      if (files.length === 0 || !workspaceId) return;
+      setUploadingFiles(true);
+      setUploadError(null);
+      try {
+        const daemonBase = await getDaemonUrl();
+        const uploaded: Array<AttachmentItem & { thumbUrl?: string }> = [];
+        for (const f of files) {
+          const dataBase64 = await readFileAsBase64(f);
+          const { attachment } = await daemonApi.uploadAttachment(workspaceId, {
+            name: f.name || (f.type.startsWith('image/') ? `screenshot-${Date.now()}.png` : 'file'),
+            mimeType: f.type || undefined,
+            dataBase64,
+          });
+          uploaded.push({
+            ...attachment,
+            thumbUrl: attachment.previewUrl ? `${daemonBase}${attachment.previewUrl}` : undefined,
+          });
+        }
+        setAttachments((prev) => [...prev, ...uploaded]);
+      } catch (err) {
+        setUploadError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setUploadingFiles(false);
+      }
+    },
+    [workspaceId],
+  );
+
+  const attachLocalPaths = useCallback(
+    async (paths: string[]) => {
+      if (paths.length === 0 || !workspaceId) return;
+      setUploadingFiles(true);
+      setUploadError(null);
+      try {
+        const daemonBase = await getDaemonUrl();
+        const uploaded: Array<AttachmentItem & { thumbUrl?: string }> = [];
+        for (const p of paths) {
+          const { attachment } = await daemonApi.uploadAttachment(workspaceId, { sourcePath: p });
+          uploaded.push({
+            ...attachment,
+            thumbUrl: attachment.previewUrl ? `${daemonBase}${attachment.previewUrl}` : undefined,
+          });
+        }
+        setAttachments((prev) => [...prev, ...uploaded]);
+      } catch (err) {
+        setUploadError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setUploadingFiles(false);
+      }
+    },
+    [workspaceId],
+  );
+
+  // Tauri native OS file drag-and-drop listener (Windows Explorer -> WebView2)
+  useEffect(() => {
+    const win = window as unknown as { __TAURI_INTERNALS__?: unknown };
+    if (!win.__TAURI_INTERNALS__) return;
+    let unlisten: (() => void) | null = null;
+    let cancelled = false;
+
+    void import('@tauri-apps/api/webview').then(async ({ getCurrentWebview }) => {
+      if (cancelled) return;
+      try {
+        unlisten = await getCurrentWebview().onDragDropEvent((event) => {
+          if (event.payload.type === 'enter' || event.payload.type === 'over') {
+            setDragActive(true);
+          } else if (event.payload.type === 'leave') {
+            setDragActive(false);
+          } else if (event.payload.type === 'drop') {
+            setDragActive(false);
+            if (event.payload.paths?.length) {
+              void attachLocalPaths(event.payload.paths);
+            }
+          }
+        });
+      } catch {
+        // Fallback to HTML5 drag-and-drop
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [attachLocalPaths]);
+
+  const tailRun = runs[runs.length - 1];
+  const tailRunId = tailRun?.record.id ?? null;
+  const tailContentLen = (tailRun?.text.length ?? 0) + (tailRun?.thinking.length ?? 0) + (tailRun?.tools.length ?? 0);
+
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const isNewTail = tailRunId !== lastTailRunIdRef.current;
+    lastTailRunIdRef.current = tailRunId;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (isNewTail || distFromBottom < 200) {
+      bottomRef.current?.scrollIntoView({ behavior: isNewTail ? 'auto' : 'smooth', block: 'end' });
+    }
+  }, [tailRunId, tailContentLen]);
+
+  const activeTrigger = useMemo(() => {
+    const t = detectComposerTrigger(input, cursorPos);
+    if (!t) return null;
+    if (dismissedTriggerPos === t.start) return null;
+    return t;
+  }, [input, cursorPos, dismissedTriggerPos]);
+
+  const mentionCandidates = useMemo(() => {
+    if (activeTrigger?.kind !== 'mention') return [];
+    const q = activeTrigger.query.toLowerCase();
+    return MENTION_MENU_ITEMS.filter(
+      (item) =>
+        !q ||
+        item.key.includes(q) ||
+        item.label.toLowerCase().includes(q) ||
+        item.desc.toLowerCase().includes(q),
+    );
+  }, [activeTrigger]);
+
+  const skillCandidates = useMemo(() => {
+    if (activeTrigger?.kind !== 'skill') return [];
+    const q = activeTrigger.query.toLowerCase();
+    return skills
+      .filter((s) => s.enabled)
+      .filter(
+        (s) =>
+          !q ||
+          s.name.toLowerCase().includes(q) ||
+          s.description.toLowerCase().includes(q),
+      )
+      .slice(0, 12);
+  }, [activeTrigger, skills]);
+
+  const activeMenuCount =
+    activeTrigger?.kind === 'mention'
+      ? mentionCandidates.length
+      : activeTrigger?.kind === 'skill'
+        ? skillCandidates.length
+        : 0;
+
+  useEffect(() => {
+    setTriggerIndex(0);
+  }, [activeTrigger?.kind, activeTrigger?.query, activeTrigger?.start]);
+
+  const applyTriggerInsertion = useCallback(
+    (insertText: string) => {
+      if (!activeTrigger) return;
+      const before = input.slice(0, activeTrigger.start);
+      const after = input.slice(activeTrigger.end);
+      const next = `${before}${insertText}${after}`;
+      const nextPos = before.length + insertText.length;
+      setInput(next);
+      setCursorPos(nextPos);
+      setDismissedTriggerPos(null);
+    },
+    [activeTrigger, input],
+  );
+
+  const inlineMentionTargets = useMemo(() => parseAllMentions(input).targets, [input]);
+
+  const handleSubmit = async () => {
+    const raw = input.trim();
+    if ((!raw && attachments.length === 0) || sending) return;
+    const effectiveRaw = raw || '请分析我附上的文件/截图';
+    const { targets, cleaned } = parseAllMentions(effectiveRaw);
+    const chosenProviders = targets.length > 0 ? targets : [provider];
+    const skillNames = parseSkillTokens(effectiveRaw);
+    if (chosenProviders.length === 1 && chosenProviders[0] !== provider) {
+      onChangeProvider(chosenProviders[0]);
+    }
+    const pendingAtts = attachments.map(({ thumbUrl: _omit, ...rest }) => rest);
+    setSending(true);
+    setInput('');
+    setCursorPos(0);
+    setAttachments([]);
+    setUploadError(null);
+    try {
+      await onSend(
+        cleaned,
+        chosenProviders,
+        pendingAtts.length > 0 ? pendingAtts : undefined,
+        skillNames.length > 0 ? skillNames : undefined,
+      );
+    } finally {
+      setSending(false);
+    }
+  };
+
+  return (
+    <div
+      className="prism-ambient-stage relative flex h-full flex-col overflow-hidden"
+      onDragEnter={(e) => {
+        e.preventDefault();
+        dragDepthRef.current += 1;
+        setDragActive(true);
+      }}
+      onDragOver={(e) => {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'copy';
+      }}
+      onDragLeave={(e) => {
+        e.preventDefault();
+        dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+        if (dragDepthRef.current === 0) setDragActive(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        dragDepthRef.current = 0;
+        setDragActive(false);
+        if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+          void attachBrowserFiles(e.dataTransfer.files);
+        }
+      }}
+    >
+      {/* Drag & Drop Optical Overlay */}
+      {dragActive && (
+        <div className="pointer-events-none absolute inset-3 z-40 flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-[var(--accent)] bg-[var(--bg-popover)]/85 backdrop-blur-md animate-prism-pop">
+          <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--accent-soft)] text-[var(--accent)] shadow-[0_0_24px_rgba(92,198,252,0.35)]">
+            <Upload className="h-6 w-6" />
+          </div>
+          <div className="text-sm font-semibold text-[var(--text-primary)]">
+            松开鼠标，立即附加文件或截图到本轮对话
+          </div>
+          <div className="mt-1 text-xs text-[var(--text-secondary)]">
+            文件仅保存于本地，支持图片截图、代码、Markdown、PDF 等格式
+          </div>
+        </div>
+      )}
+
+      {/* Hidden File Picker for Bottom-Left + Button */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files && e.target.files.length > 0) {
+            void attachBrowserFiles(e.target.files);
+          }
+          e.target.value = '';
+        }}
+      />
+
+      {/* Live Low-Res Upscaled Fluid Aurora Canvas (pauses at 0fps when hidden) */}
+      <AmbientAuraCanvas theme={theme} isBusy={isStreaming} enabled={showAura} />
+
+      {/* WeChat-Style Multi-Model Group Chat Stream (Dynamically Paginated for Low Memory) */}
+      <div ref={scrollContainerRef} className="relative z-10 flex-1 overflow-y-auto overflow-x-hidden px-5 py-6 lg:px-8 xl:px-10">
+        <div className="mx-auto w-full max-w-[78rem] space-y-5">
+          {runs.length === 0 ? (
+            researchNodePreview ? (
+              <div className="prism-card mx-auto mt-6 max-w-4xl rounded-2xl p-5">
+                <div className="flex items-start justify-between gap-3 border-b border-[var(--border-subtle)] pb-3">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <GitBranch className="h-4 w-4 shrink-0 text-[var(--accent)]" />
+                      <h2 className="truncate text-base font-semibold text-[var(--text-primary)]">
+                        {researchNodePreview.title}
+                      </h2>
+                    </div>
+                    <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+                      节点卡片预览 · 浏览不会产生空对话，直接在下方发消息即可自动为此节点建立对话
+                    </p>
+                  </div>
+                  {onEditResearchNode && (
+                    <button
+                      type="button"
+                      onClick={onEditResearchNode}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)]/70 px-2.5 py-1 text-xs text-[var(--text-secondary)] transition hover:border-[var(--accent)] hover:text-[var(--text-primary)]"
+                    >
+                      <Pencil className="h-3 w-3" />
+                      <span>编辑卡片</span>
+                    </button>
+                  )}
+                </div>
+
+                {researchNodePreview.status === 'rejected' && researchNodePreview.rejectReason && (
+                  <div className="mt-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200/90">
+                    <div className="font-semibold text-amber-300">已淘汰墓碑</div>
+                    <div className="mt-1 leading-relaxed">{researchNodePreview.rejectReason}</div>
+                    {researchNodePreview.reconsiderWhen && (
+                      <div className="mt-1 text-[11px] text-amber-200/75">
+                        重审条件：{researchNodePreview.reconsiderWhen}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="mt-4">
+                  {researchNodePreview.cardMd?.trim() || researchNodePreview.publishedCardMd?.trim() ? (
+                    <RichMarkdown
+                      content={researchNodePreview.cardMd?.trim() || researchNodePreview.publishedCardMd}
+                    />
+                  ) : (
+                    <div className="rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 px-4 py-5 text-center text-xs text-[var(--text-muted)]">
+                      该节点暂未填写卡片内容，可点击右上角「编辑卡片」补充结论，或直接在下方开始对话。
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <StudioHomeCard
+                taskTitle={taskTitle}
+                workspaceName={workspaceName}
+                totalRunsCount={totalRunsCount}
+                contextTokens={contextTokens}
+                providerHealth={providerHealth}
+                onOpenRoundtable={() => onOpenRoundtable(input)}
+                onParallelReview={() => void onParallelReview()}
+                onOpenContext={onOpenContext}
+              />
+            )
+          ) : (
+            <>
+              {/* Lazy-Load Older Messages Top Sentinel */}
+              {hasMoreRuns && (
+                <div ref={topSentinelRef} className="flex justify-center pb-2">
+                  <button
+                    type="button"
+                    disabled={loadingMoreRuns}
+                    onClick={() => void triggerLoadEarlier()}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-card)]/90 px-3.5 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] shadow-sm transition hover:border-[var(--accent)] hover:text-[var(--text-primary)] disabled:opacity-60"
+                  >
+                    {loadingMoreRuns ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+                        <span>正在加载更早的对话...</span>
+                      </>
+                    ) : (
+                      <>
+                        <History className="h-3.5 w-3.5 text-[var(--accent)]" />
+                        <span>
+                          加载更早的对话{remainingEarlierCount > 0 ? `（还有 ${remainingEarlierCount} 轮未加载）` : ''}
+                        </span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              )}
+
+              {runs.map((run, idx) => (
+                <RunBubbleRow
+                  key={run.record.id}
+                  run={run}
+                  daemonBase={daemonBase}
+                  userProfile={userProfile}
+                  hideUserBubble={runBubbleMeta[idx]?.hideUserBubble ?? false}
+                  mentionProvidersKey={runBubbleMeta[idx]?.mentionProvidersKey ?? run.record.provider}
+                  onChangeProvider={onChangeProvider}
+                  onAbort={onAbort}
+                  onResolveApproval={onResolveApproval}
+                  onOpenArtifact={onOpenArtifact}
+                  onPreviewImage={handlePreviewImage}
+                  onEditAndRewind={onEditAndRewind}
+                  onRetractToComposer={handleRetractToComposer}
+                  onDeleteSingleRun={onDeleteSingleRun}
+                  onBranchFromRun={handleBranchAction}
+                  onRetryRun={onRetryRun}
+                />
+              ))}
+            </>
+          )}
+          <div ref={bottomRef} />
+        </div>
+      </div>
+
+      {/* Floating Group-Chat Prism Composer */}
+      <div className="relative z-20 px-5 pb-4 pt-2 lg:px-8 xl:px-10">
+        <div className="relative mx-auto w-full max-w-[78rem]">
+          {/* Dual Sitting Pixel Mascots */}
+          <PixelMascots
+            visible={showMascots}
+            isBusy={isStreaming}
+            onStartRoundtable={() => onOpenRoundtable(input)}
+          />
+
+          {/* Popovers */}
+          <ModelPickerPopover
+            open={pickerOpen}
+            onClose={() => setPickerOpen(false)}
+            provider={provider}
+            modelOverride={activeConfig.model}
+            effort={activeConfig.effort}
+            permission={permission}
+            providerHealth={providerHealth}
+            onSelectProvider={onChangeProvider}
+            onChangeModelOverride={(m) => onUpdateMemberConfig(provider, { model: m })}
+            onChangeEffort={(eff) => onUpdateMemberConfig(provider, { effort: eff })}
+            onChangePermission={onChangePermission}
+          />
+          <ContextVialPopover
+            open={vialOpen}
+            onClose={() => setVialOpen(false)}
+            contextPack={contextPack}
+            livePromptTokens={activeProviderContextTokens}
+            perProviderContextTokens={perProviderContextTokens}
+            activeProvider={provider}
+            providerHealth={providerHealth}
+            isBusy={isStreaming}
+            onOpenInspector={onOpenContext}
+          />
+
+          {/* Quick On-Demand MCP Toggle Popover */}
+          {mcpOpen && (
+            <>
+              <div className="fixed inset-0 z-30" onClick={() => setMcpOpen(false)} />
+              <div className="prism-popover animate-prism-pop absolute bottom-full left-40 z-40 mb-2 w-80 rounded-2xl p-3 text-xs">
+                <div className="mb-2 flex items-center justify-between">
+                  <div className="flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
+                    <Plug className="h-3.5 w-3.5 text-[#5CC6FC]" />
+                    <span>MCP 按需开关</span>
+                  </div>
+                  <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                    已启用 {enabledMcpCount}/{mcpServers.length}
+                  </span>
+                </div>
+                <p className="mb-2.5 text-[10px] leading-relaxed text-[var(--text-muted)]">
+                  本地重型 MCP（如 MATLAB / SolidWorks）默认不启动；需要用到时勾选即可，不改写原始 config.toml。
+                </p>
+                {mcpServers.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-[var(--border-subtle)] px-3 py-4 text-center text-[11px] text-[var(--text-muted)]">
+                    暂未发现外部 MCP，可前往设置导入或添加
+                  </div>
+                ) : (
+                  <div className="max-h-52 space-y-1.5 overflow-y-auto">
+                    {mcpServers.map((srv) => (
+                      <label
+                        key={srv.id}
+                        className={`flex cursor-pointer items-center justify-between gap-2 rounded-xl border px-2.5 py-2 transition ${
+                          srv.enabled
+                            ? 'border-emerald-500/40 bg-emerald-500/10'
+                            : 'border-[var(--border-subtle)] bg-[var(--bg-hover)] hover:border-[var(--border-strong)]'
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate font-mono font-semibold text-[var(--text-primary)]">
+                              {srv.name}
+                            </span>
+                            <span className="rounded bg-[var(--bg-card)] px-1 py-0.2 font-mono text-[9px] uppercase text-[var(--text-muted)]">
+                              {srv.transport}
+                            </span>
+                          </div>
+                          {srv.description && (
+                            <div className="truncate text-[10px] text-[var(--text-muted)]">
+                              {srv.description}
+                            </div>
+                          )}
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={srv.enabled}
+                          onChange={() => void onToggleMcpServer(srv)}
+                          className="h-3.5 w-3.5 shrink-0 accent-emerald-400"
+                        />
+                      </label>
+                    ))}
+                  </div>
+                )}
+                <div className="mt-2.5 flex justify-end border-t border-[var(--border-subtle)] pt-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMcpOpen(false);
+                      onOpenMcpSettings();
+                    }}
+                    className="text-[11px] font-medium text-[var(--accent)] hover:underline"
+                  >
+                    打开 MCP 管理与工具探测 →
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+
+          {/* @ Mention & / Skill Upward Autocomplete Popover */}
+          {activeTrigger && activeMenuCount > 0 && (
+            <div className="prism-popover animate-prism-pop absolute bottom-full left-0 z-40 mb-2 max-h-64 w-[380px] overflow-y-auto rounded-2xl p-2 text-xs">
+              <div className="mb-1 flex items-center justify-between px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                <span>
+                  {activeTrigger.kind === 'mention'
+                    ? '点名群成员（可连续 @ 多人）'
+                    : `调用 Skill 技能（共 ${skillCandidates.length} 个匹配）`}
+                </span>
+                <span className="font-mono">↑↓ / Enter</span>
+              </div>
+
+              {activeTrigger.kind === 'mention'
+                ? mentionCandidates.map((item, idx) => {
+                    const active = idx === triggerIndex;
+                    return (
+                      <button
+                        key={item.key}
+                        type="button"
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          applyTriggerInsertion(item.insert);
+                        }}
+                        onMouseEnter={() => setTriggerIndex(idx)}
+                        className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition ${
+                          active
+                            ? 'bg-[var(--accent-soft)] text-[var(--text-primary)] ring-1 ring-[var(--accent)]/40'
+                            : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                        }`}
+                      >
+                        {item.who === 'all' ? (
+                          <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-[#E07A57] via-[#9B72CB] to-[#38BDF8] text-[10px] font-bold text-white">
+                            All
+                          </div>
+                        ) : (
+                          <AgentAvatar who={item.who} size={24} />
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <div className="font-semibold text-[var(--text-primary)]">{item.label}</div>
+                          <div className="truncate text-[10px] text-[var(--text-muted)]">{item.desc}</div>
+                        </div>
+                      </button>
+                    );
+                  })
+                : skillCandidates.map((sk, idx) => {
+                    const active = idx === triggerIndex;
+                    return (
+                      <button
+                        key={sk.id}
+                        type="button"
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          applyTriggerInsertion(`/${sk.name} `);
+                        }}
+                        onMouseEnter={() => setTriggerIndex(idx)}
+                        className={`flex w-full items-start justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition ${
+                          active
+                            ? 'bg-[var(--accent-soft)] text-[var(--text-primary)] ring-1 ring-[var(--accent)]/40'
+                            : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-mono text-[11px] font-semibold text-[var(--accent)]">
+                              /{sk.name}
+                            </span>
+                            <span className="rounded bg-[var(--bg-hover)] px-1.5 py-0.2 font-mono text-[9px] uppercase text-[var(--text-muted)]">
+                              {sk.source}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 line-clamp-1 text-[10px] text-[var(--text-muted)]">
+                            {sk.description}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+            </div>
+          )}
+
+          <div
+            data-streaming={isStreaming ? 'true' : 'false'}
+            className="prism-composer rounded-2xl p-3"
+          >
+            {/* Quick @Member Group Bar */}
+            <div className="mb-2 flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[10px] text-[var(--text-muted)]">发给:</span>
+                {ALL_ORDERED_PROVIDERS.map((pid) => {
+                  const m = GROUP_MEMBERS[pid];
+                  const selected =
+                    inlineMentionTargets.length > 0
+                      ? inlineMentionTargets.includes(pid)
+                      : pid === provider;
+                  return (
+                    <button
+                      key={pid}
+                      type="button"
+                      onClick={(e) => {
+                        if (e.ctrlKey || e.metaKey || inlineMentionTargets.length > 0) {
+                          const tag = `@${m.shortName.toLowerCase()} `;
+                          if (!input.toLowerCase().includes(tag.trim())) {
+                            setInput((prev) => `${tag}${prev}`);
+                          }
+                        } else {
+                          onChangeProvider(pid);
+                        }
+                      }}
+                      title={`点击切换 @${m.shortName}；输入 @ 可一次点名多位成员`}
+                      className={`inline-flex items-center gap-1.5 rounded-full border py-0.5 pl-1 pr-2.5 text-[11px] font-medium transition ${
+                        selected
+                          ? 'border-[var(--border-strong)] bg-[var(--bg-active)] text-[var(--text-primary)]'
+                          : 'border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                      }`}
+                    >
+                      <AgentAvatar who={pid} size={18} />
+                      <span>@{m.shortName}</span>
+                    </button>
+                  );
+                })}
+                {inlineMentionTargets.length > 1 && (
+                  <span className="rounded-full bg-[#9B72CB]/18 px-2 py-0.5 font-mono text-[10px] font-semibold text-[#C4A6EC]">
+                    多人同时回复 ({inlineMentionTargets.length})
+                  </span>
+                )}
+              </div>
+              <span className="hidden font-mono text-[10px] text-[var(--text-muted)] md:inline">
+                输入 @ 多人点名 · 输入 / 调用 Skill
+              </span>
+            </div>
+
+            {/* Uploaded Attachment Preview Chips (Thumbnails & Files) */}
+            {(attachments.length > 0 || uploadingFiles || uploadError) && (
+              <div className="mb-2 flex flex-wrap items-center gap-2">
+                {attachments.map((att) => (
+                  <div
+                    key={att.id}
+                    className="group relative flex items-center gap-2 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-card)] p-1.5 pr-7 text-[11px]"
+                  >
+                    {att.isImage && att.thumbUrl ? (
+                      <img
+                        src={att.thumbUrl}
+                        alt={att.name}
+                        className="h-9 w-9 rounded-lg object-cover ring-1 ring-white/10"
+                      />
+                    ) : (
+                      <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]">
+                        <FileText className="h-4 w-4" />
+                      </div>
+                    )}
+                    <div className="max-w-[140px]">
+                      <div className="truncate font-medium text-[var(--text-primary)]">{att.name}</div>
+                      <div className="font-mono text-[9px] text-[var(--text-muted)]">
+                        {att.size >= 1024 ? `${Math.round(att.size / 1024)} KB` : `${att.size} B`}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setAttachments((prev) => prev.filter((x) => x.id !== att.id))}
+                      title="移除附件"
+                      className="absolute right-1 top-1 rounded-full p-0.5 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                ))}
+                {uploadingFiles && (
+                  <div className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-hover)] px-2.5 py-1.5 text-[11px] text-[var(--text-secondary)]">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+                    <span>正在保存附件到本地...</span>
+                  </div>
+                )}
+                {uploadError && (
+                  <span className="text-[11px] text-rose-400">{uploadError}</span>
+                )}
+              </div>
+            )}
+
+            <SmoothCaretTextarea
+              rows={2}
+              value={input}
+              onChange={(val, pos) => {
+                setInput(val);
+                setCursorPos(pos ?? val.length);
+                setDismissedTriggerPos(null);
+              }}
+              onCursorChange={setCursorPos}
+              smoothCaret={smoothCaret}
+              accentColor={activeMember.color}
+              onKeyDown={(e) => {
+                if (activeTrigger && activeMenuCount > 0) {
+                  if (e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    setTriggerIndex((i) => (i + 1) % activeMenuCount);
+                    return;
+                  }
+                  if (e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    setTriggerIndex((i) => (i - 1 + activeMenuCount) % activeMenuCount);
+                    return;
+                  }
+                  if (e.key === 'Enter' || e.key === 'Tab') {
+                    e.preventDefault();
+                    if (activeTrigger.kind === 'mention' && mentionCandidates[triggerIndex]) {
+                      applyTriggerInsertion(mentionCandidates[triggerIndex].insert);
+                    } else if (activeTrigger.kind === 'skill' && skillCandidates[triggerIndex]) {
+                      applyTriggerInsertion(`/${skillCandidates[triggerIndex].name} `);
+                    }
+                    return;
+                  }
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setDismissedTriggerPos(activeTrigger.start);
+                    return;
+                  }
+                }
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  void handleSubmit();
+                }
+              }}
+              onPaste={(e) => {
+                const items = Array.from(e.clipboardData?.items ?? []);
+                const files: File[] = [];
+                for (const item of items) {
+                  if (item.kind === 'file') {
+                    const f = item.getAsFile();
+                    if (f) files.push(f);
+                  }
+                }
+                if (files.length > 0) {
+                  e.preventDefault();
+                  void attachBrowserFiles(files);
+                }
+              }}
+              placeholder={`在群里给 @${activeMember.shortName} 发消息（输入 @ 可点名多人，输入 / 调用 Skill，支持拖拽与 Ctrl+V 截图）...`}
+              className="harness-chat-text max-h-44 w-full resize-none bg-transparent px-1 leading-relaxed text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+            />
+
+            {/* Bottom Controls */}
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 pt-1">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  title="上传本地文件或截图（也支持直接拖拽到对话区或 Ctrl+V 粘贴截图）"
+                  className="flex h-7 w-7 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--text-primary)]"
+                >
+                  {attachments.length > 0 ? (
+                    <ImagePlus className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  ) : (
+                    <Plus className="h-3.5 w-3.5" />
+                  )}
+                </button>
+
+                {/* Permission & Periodic Picker Pill */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setVialOpen(false);
+                    setPickerOpen((v) => !v);
+                  }}
+                  className="inline-flex h-7 items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-hover)] px-2.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-active)]"
+                >
+                  <span className="font-mono text-[10px] font-semibold text-[var(--accent)]">
+                    {PERMISSION_LABEL[permission]}
+                  </span>
+                  <span className="text-[var(--text-muted)]">·</span>
+                  <span className="font-mono text-[10px] uppercase text-[#C084FC]">
+                    {activeConfig.effort ?? 'FIXED'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => onChangeSessionStrategy(sessionStrategy === 'resume' ? 'fresh' : 'resume')}
+                  title={
+                    sessionStrategy === 'resume'
+                      ? '智能续聊（推荐）：同模型连续对话零冗余注入，最大化 Prompt 缓存命中率；跨模型切回自动同步增量'
+                      : 'Fresh 模式：每次开启新会话并注入冻结的静态缓存前缀'
+                  }
+                  className={`h-7 rounded-full border px-2.5 text-[11px] font-medium transition ${
+                    sessionStrategy === 'resume'
+                      ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-400'
+                      : 'border-[#5CC6FC]/40 bg-[#5CC6FC]/12 text-[#5CC6FC]'
+                  }`}
+                >
+                  {sessionStrategy === 'resume' ? '智能续聊' : 'Fresh'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => onOpenRoundtable(input)}
+                  className="inline-flex h-7 items-center gap-1 rounded-full border border-[#9B72CB]/40 bg-[#9B72CB]/12 px-2.5 text-[11px] font-medium text-[#C4A6EC] hover:bg-[#9B72CB]/20"
+                >
+                  <MessagesSquare className="h-3 w-3" />
+                  <span>全员圆桌</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPickerOpen(false);
+                    setVialOpen(false);
+                    setMcpOpen((v) => !v);
+                  }}
+                  title="按需启停外部 MCP 服务（默认关闭重型 MCP 加速启动）"
+                  className={`inline-flex h-7 items-center gap-1 rounded-full border px-2.5 font-mono text-[10px] font-medium transition ${
+                    enabledMcpCount > 0
+                      ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-400'
+                      : 'border-[var(--border-subtle)] text-[var(--text-muted)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <Plug className="h-3 w-3" />
+                  <span>{enabledMcpCount > 0 ? `MCP · ${enabledMcpCount}` : 'MCP'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onToggleRequireHandoff}
+                  className={`h-7 rounded-full border px-2 font-mono text-[10px] transition ${
+                    requireHandoff
+                      ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-400'
+                      : 'border-[var(--border-subtle)] text-[var(--text-muted)]'
+                  }`}
+                >
+                  Handoff
+                </button>
+              </div>
+
+              {/* Right: 512K Vial Ring + Send */}
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPickerOpen(false);
+                    setVialOpen((v) => !v);
+                  }}
+                  title="点击展开 1M 浅水上下文试管"
+                  className="inline-flex items-center gap-1.5 rounded-full px-2 py-1 font-mono text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <svg className="h-4 w-4 -rotate-90" viewBox="0 0 20 20">
+                    <circle
+                      cx="10"
+                      cy="10"
+                      r="7.5"
+                      fill="none"
+                      stroke="var(--border-strong)"
+                      strokeWidth="2"
+                    />
+                    <circle
+                      cx="10"
+                      cy="10"
+                      r="7.5"
+                      fill="none"
+                      stroke="var(--accent)"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeDasharray={47.1}
+                      strokeDashoffset={47.1 - (47.1 * Math.max(4, contextPct)) / 100}
+                    />
+                  </svg>
+                  <span>{contextPct}%</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={(!input.trim() && attachments.length === 0) || sending}
+                  onClick={() => void handleSubmit()}
+                  title="发送 (Enter)"
+                  className="flex h-8 w-8 items-center justify-center rounded-full transition-transform active:scale-95 disabled:opacity-35"
+                  style={{
+                    background: 'var(--send-bg)',
+                    color: 'var(--send-fg)',
+                    boxShadow: input.trim() || attachments.length > 0 ? 'var(--send-glow)' : 'none',
+                  }}
+                >
+                  {sending ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <ArrowUp className="h-4 w-4 stroke-[2.5]" />
+                  )}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      {/* Full-Screen Image Attachment Lightbox */}
+      {lightboxImg && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-6 backdrop-blur-sm"
+          onClick={() => setLightboxImg(null)}
+        >
+          <div
+            className="relative flex max-h-[90vh] max-w-[92vw] flex-col items-center gap-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex w-full items-center justify-between gap-4 text-xs text-white/80">
+              <span className="truncate font-mono">{lightboxImg.name}</span>
+              <button
+                type="button"
+                onClick={() => setLightboxImg(null)}
+                className="rounded-lg bg-white/10 p-1.5 text-white hover:bg-white/20"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <img
+              src={lightboxImg.url}
+              alt={lightboxImg.name}
+              className="max-h-[82vh] max-w-[90vw] rounded-2xl border border-white/15 object-contain shadow-2xl"
+            />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

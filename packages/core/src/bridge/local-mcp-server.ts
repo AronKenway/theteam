@@ -1,0 +1,809 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
+import type { ApprovalDecision, ApprovalRequest, NormalizedEvent, PermissionTier, ProviderId } from '@theteam/shared';
+import type { PeerConsultHandler, PeerDispatchHandler, PeerRunStatusHandler } from '../adapters/types.js';
+import { VirtualPathMapper } from './virtual-fs.js';
+
+const execFileAsync = promisify(execFile);
+
+const SAFE_READONLY_SHELL_RE =
+  /^(git\s+(status|diff|log|branch|show)\b|ls\b|dir\b|pwd\b|echo\b|node\s+-v\b|pnpm\s+-v\b|npm\s+-v\b|python\s+--version\b|Get-ChildItem\b|Get-Content\b|Get-Command\b|Select-String\b|Test-Path\b)/i;
+
+const WRITE_OR_EXEC_SHELL_RE =
+  /[<>]|\b(Remove-Item|Set-Content|Add-Content|Out-File|New-Item|Move-Item|Copy-Item|Rename-Item|Clear-Content|Start-Process|Invoke-Expression|Invoke-WebRequest|iex|iwr|rm|del|rmdir|mv|cp|mkdir|chmod|chown|kill|Stop-Process)\b/i;
+
+const HIGH_RISK_SHELL_RE =
+  /(?:^|[;&|]\s*)format(?:\.com)?\s+[a-z]:|\b(rm\s+-rf|del\s+\/s|rmdir\s+\/s|shutdown\b|reboot\b|reg\s+delete|powershell.*-enc|curl\s+.*\|\s*(sh|bash)|iwr\s+.*\|\s*iex)\b/i;
+
+export interface McpBridgeContext {
+  runId: string;
+  provider: ProviderId;
+  workspaceRoot: string;
+  attachmentsDir?: string;
+  permission: PermissionTier;
+  emit: (event: NormalizedEvent) => void;
+  requestApproval: (
+    req: Omit<ApprovalRequest, 'approvalId' | 'createdAt'>,
+  ) => Promise<ApprovalDecision>;
+  consultPeer?: PeerConsultHandler;
+  maxPeerConsults?: number;
+  dispatchPeer?: PeerDispatchHandler;
+  getPeerRunStatus?: PeerRunStatusHandler;
+  maxPeerDispatches?: number;
+  onFileTouched?: (hostPath: string) => void;
+}
+
+export interface JsonRpcRequest {
+  jsonrpc: '2.0';
+  id?: string | number | null;
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+export interface JsonRpcResponse {
+  jsonrpc: '2.0';
+  id: string | number | null;
+  result?: unknown;
+  error?: { code: number; message: string; data?: unknown };
+}
+
+export interface McpToolDef {
+  name: string;
+  description: string;
+  readOnly: boolean;
+  inputSchema: Record<string, unknown>;
+}
+
+const ALL_TOOLS: McpToolDef[] = [
+  {
+    name: 'workspace_tree',
+    description: 'List directory tree under /workspace (excluding .git and node_modules).',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Virtual path under /workspace, default /workspace' },
+        maxDepth: { type: 'integer', minimum: 1, maximum: 6, default: 3 },
+      },
+    },
+  },
+  {
+    name: 'workspace_read',
+    description: 'Read UTF-8 text content of a file under /workspace with optional line range.',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Virtual file path, e.g. /workspace/src/index.ts' },
+        startLine: { type: 'integer', minimum: 1 },
+        endLine: { type: 'integer', minimum: 1 },
+      },
+      required: ['path'],
+    },
+  },
+  {
+    name: 'workspace_search',
+    description: 'Search text across files under /workspace.',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Substring or regex to search for' },
+        path: { type: 'string', description: 'Optional sub-directory under /workspace' },
+        maxResults: { type: 'integer', minimum: 1, maximum: 200, default: 50 },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'workspace_git_status',
+    description: 'Return git status --short for /workspace.',
+    readOnly: true,
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'workspace_git_diff',
+    description: 'Return git diff for /workspace.',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        staged: { type: 'boolean', default: false },
+        path: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'workspace_write',
+    description: 'Create or overwrite a text file strictly inside /workspace.',
+    readOnly: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        content: { type: 'string' },
+      },
+      required: ['path', 'content'],
+    },
+  },
+  {
+    name: 'workspace_edit',
+    description: 'Replace an exact substring inside a file under /workspace.',
+    readOnly: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        oldText: { type: 'string' },
+        newText: { type: 'string' },
+      },
+      required: ['path', 'oldText', 'newText'],
+    },
+  },
+  {
+    name: 'workspace_shell',
+    description: 'Run a shell command inside /workspace with sanitized environment.',
+    readOnly: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        command: { type: 'string' },
+        cwd: { type: 'string', description: 'Virtual directory under /workspace' },
+        timeoutMs: { type: 'integer', minimum: 1000, maximum: 120000, default: 60000 },
+      },
+      required: ['command'],
+    },
+  },
+  {
+    name: 'peer_consult',
+    description:
+      'Directly consult or debate with another local AI model inside MyHarness (codex-local = OpenAI Codex CLI, gemini-local = Google Antigravity/Gemini CLI) in read-only mode. Use this to ask for a second opinion, critique a design, review a diff, or resolve tricky bugs together.',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        peer: {
+          type: 'string',
+          enum: ['codex-local', 'gemini-local'],
+          description: 'Which peer model to consult.',
+        },
+        question: {
+          type: 'string',
+          description: 'Your concrete question, proposal to critique, or review request.',
+        },
+        files: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional /workspace/... file paths to include in the peer context.',
+        },
+        includeGitDiff: {
+          type: 'boolean',
+          default: false,
+          description: 'Whether to attach the current working tree git diff.',
+        },
+      },
+      required: ['peer', 'question'],
+    },
+  },
+  {
+    name: 'peer_dispatch',
+    description:
+      'Hand real work to another local model (codex-local or gemini-local), exactly like the user @-mentioning it in the chat: it starts a visible run with the same permission you have, so the peer can edit files and run commands. Returns immediately with a runId; use peer_dispatch_status to follow up. The peer checks your instruction against the user\'s original request first and, if it deviates from the user\'s intent or is unnecessary, does nothing and asks the user to confirm. Write a self-contained instruction (goal, files/docs to follow, how to verify, what to report).',
+    readOnly: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        peer: { type: 'string', enum: ['codex-local', 'gemini-local'], description: 'Which model should do the work.' },
+        instruction: { type: 'string', description: 'The complete work order for the peer.' },
+        sessionStrategy: {
+          type: 'string',
+          enum: ['fresh', 'resume'],
+          default: 'fresh',
+          description: "'fresh' (default) starts a clean session; 'resume' continues the peer's existing session in this chat.",
+        },
+      },
+      required: ['peer', 'instruction'],
+    },
+  },
+  {
+    name: 'peer_dispatch_status',
+    description:
+      'Check a run you started with peer_dispatch: status (running / completed / error / aborted), whether the peer asked the user to confirm, and the tail of its reply.',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        runId: { type: 'string', description: 'runId returned by peer_dispatch.' },
+      },
+      required: ['runId'],
+    },
+  },
+  {
+    name: 'workspace_read_attachment',
+    description:
+      'Read a user-attached screenshot, image, or file from the current chat turn (returns visual image content for screenshots/images or UTF-8 text for text files).',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        filename: {
+          type: 'string',
+          description: 'Single-segment attachment filename (id) provided in <attached_files>.',
+        },
+      },
+      required: ['filename'],
+    },
+  },
+];
+
+/**
+ * Self-contained MCP JSON-RPC 2.0 handler bound to a single workspace and run.
+ * Enforces hard sandbox boundaries, output/env sanitization, and Guided-mode approval gates.
+ */
+export class LocalMcpBridgeHandler {
+  readonly mapper: VirtualPathMapper;
+  private shellApprovedForRun = false;
+  private peerConsultCount = 0;
+  private readonly dispatchedRunIds = new Set<string>();
+
+  constructor(private readonly ctx: McpBridgeContext) {
+    this.mapper = new VirtualPathMapper(ctx.workspaceRoot);
+  }
+
+  getVisibleTools(): McpToolDef[] {
+    let tools = this.ctx.permission === 'read-only' ? ALL_TOOLS.filter((t) => t.readOnly) : ALL_TOOLS;
+    if (!this.ctx.consultPeer) {
+      tools = tools.filter((t) => t.name !== 'peer_consult');
+    }
+    if (!this.ctx.dispatchPeer || !this.ctx.getPeerRunStatus) {
+      tools = tools.filter((t) => t.name !== 'peer_dispatch' && t.name !== 'peer_dispatch_status');
+    }
+    return tools;
+  }
+
+  async handleJsonRpc(msg: JsonRpcRequest): Promise<JsonRpcResponse | null> {
+    if (msg.method === 'notifications/initialized' || msg.id === undefined) {
+      return null;
+    }
+
+    const id = msg.id ?? null;
+
+    try {
+      if (msg.method === 'initialize') {
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            protocolVersion: '2024-11-05',
+            capabilities: { tools: {} },
+            serverInfo: { name: 'myharness-workspace', version: '0.1.0' },
+          },
+        };
+      }
+
+      if (msg.method === 'ping') {
+        return { jsonrpc: '2.0', id, result: {} };
+      }
+
+      if (msg.method === 'tools/list') {
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            tools: this.getVisibleTools().map(({ name, description, inputSchema }) => ({
+              name,
+              description,
+              inputSchema,
+            })),
+          },
+        };
+      }
+
+      if (msg.method === 'tools/call') {
+        const params = (msg.params ?? {}) as { name?: string; arguments?: Record<string, unknown> };
+        const toolName = String(params.name ?? '');
+        const args = params.arguments ?? {};
+        const contentBlocks = await this.executeToolBlocks(toolName, args);
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: contentBlocks,
+            isError: false,
+          },
+        };
+      }
+
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32601, message: `Method not found: ${msg.method}` },
+      };
+    } catch (err) {
+      const message = this.mapper.sanitizeOutput(err instanceof Error ? err.message : String(err));
+      if (msg.method === 'tools/call') {
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: [{ type: 'text', text: `Error: ${message}` }],
+            isError: true,
+          },
+        };
+      }
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32000, message },
+      };
+    }
+  }
+
+  async executeTool(toolName: string, args: Record<string, unknown>): Promise<string> {
+    const blocks = await this.executeToolBlocks(toolName, args);
+    return blocks
+      .map((b) => (b.type === 'text' ? String(b.text ?? '') : `[${String(b.type)}]`))
+      .join('\n');
+  }
+
+  async executeToolBlocks(
+    toolName: string,
+    args: Record<string, unknown>,
+  ): Promise<Array<Record<string, unknown>>> {
+    const def = ALL_TOOLS.find((t) => t.name === toolName);
+    if (!def) {
+      throw new Error(`Unknown tool: ${toolName}`);
+    }
+    if (!def.readOnly && this.ctx.permission === 'read-only') {
+      throw new Error(`Tool '${toolName}' is disabled in read-only mode.`);
+    }
+
+    const callId = `mcp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const started = Date.now();
+    this.ctx.emit({
+      type: 'tool.started',
+      runId: this.ctx.runId,
+      callId,
+      toolName,
+      inputSummary: this.mapper.sanitizeOutput(JSON.stringify(args).slice(0, 240)),
+      ts: started,
+    });
+
+    try {
+      if (toolName === 'workspace_read_attachment') {
+        const blocks = await this.toolReadAttachment(args);
+        this.ctx.emit({
+          type: 'tool.finished',
+          runId: this.ctx.runId,
+          callId,
+          ok: true,
+          outputSummary: `Loaded attachment ${String(args.filename ?? '')}`,
+          durationMs: Date.now() - started,
+          ts: Date.now(),
+        });
+        return blocks;
+      }
+
+      let result: string;
+      switch (toolName) {
+        case 'workspace_tree':
+          result = await this.toolTree(args);
+          break;
+        case 'workspace_read':
+          result = await this.toolRead(args);
+          break;
+        case 'workspace_search':
+          result = await this.toolSearch(args);
+          break;
+        case 'workspace_git_status':
+          result = await this.toolGit(['status', '--short']);
+          break;
+        case 'workspace_git_diff': {
+          const gitArgs = ['diff'];
+          if (args.staged) gitArgs.push('--staged');
+          if (typeof args.path === 'string' && args.path) {
+            const host = this.mapper.toHostPath(args.path);
+            gitArgs.push('--', path.relative(this.mapper.hostRoot, host));
+          }
+          result = await this.toolGit(gitArgs);
+          break;
+        }
+        case 'workspace_write':
+          result = await this.toolWrite(args);
+          break;
+        case 'workspace_edit':
+          result = await this.toolEdit(args);
+          break;
+        case 'workspace_shell':
+          result = await this.toolShell(args);
+          break;
+        case 'peer_consult':
+          result = await this.toolPeerConsult(args);
+          break;
+        case 'peer_dispatch':
+          result = await this.toolPeerDispatch(args);
+          break;
+        case 'peer_dispatch_status':
+          result = this.toolPeerDispatchStatus(args);
+          break;
+        default:
+          throw new Error(`Unsupported tool: ${toolName}`);
+      }
+
+      const clean = this.mapper.sanitizeOutput(result);
+      this.ctx.emit({
+        type: 'tool.finished',
+        runId: this.ctx.runId,
+        callId,
+        ok: true,
+        outputSummary: clean.slice(0, 400),
+        durationMs: Date.now() - started,
+        ts: Date.now(),
+      });
+      return [{ type: 'text', text: clean }];
+    } catch (err) {
+      const msg = this.mapper.sanitizeOutput(err instanceof Error ? err.message : String(err));
+      this.ctx.emit({
+        type: 'tool.finished',
+        runId: this.ctx.runId,
+        callId,
+        ok: false,
+        outputSummary: msg.slice(0, 400),
+        durationMs: Date.now() - started,
+        ts: Date.now(),
+      });
+      throw err;
+    }
+  }
+
+  private async toolTree(args: Record<string, unknown>): Promise<string> {
+    const startDir = this.mapper.toHostPath(String(args.path ?? '/workspace'));
+    const maxDepth = Math.min(6, Math.max(1, Number(args.maxDepth ?? 3)));
+    const lines: string[] = [];
+
+    const walk = async (dir: string, depth: number) => {
+      if (depth > maxDepth || lines.length >= 400) return;
+      const entries = await fs.readdir(dir, { withFileTypes: true });
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === 'target') {
+          continue;
+        }
+        const full = path.join(dir, entry.name);
+        const virt = this.mapper.toVirtualPath(full);
+        lines.push(`${'  '.repeat(depth - 1)}${entry.isDirectory() ? `${virt}/` : virt}`);
+        if (entry.isDirectory()) {
+          await walk(full, depth + 1);
+        }
+        if (lines.length >= 400) break;
+      }
+    };
+
+    await walk(startDir, 1);
+    return lines.length > 0 ? lines.join('\n') : '(empty directory)';
+  }
+
+  private async toolRead(args: Record<string, unknown>): Promise<string> {
+    const hostPath = this.mapper.toHostPath(String(args.path ?? ''));
+    const content = await fs.readFile(hostPath, 'utf8');
+    const lines = content.split(/\r?\n/);
+    const start = Math.max(1, Number(args.startLine ?? 1));
+    const end = Math.min(lines.length, Number(args.endLine ?? Math.min(lines.length, start + 399)));
+    const slice = lines.slice(start - 1, end);
+    return slice.map((l, idx) => `${start + idx}: ${l}`).join('\n');
+  }
+
+  private async toolSearch(args: Record<string, unknown>): Promise<string> {
+    const query = String(args.query ?? '').trim();
+    if (!query) throw new Error('query is required');
+    const startDir = this.mapper.toHostPath(String(args.path ?? '/workspace'));
+    const maxResults = Math.min(200, Math.max(1, Number(args.maxResults ?? 50)));
+    const matches: string[] = [];
+    const lowerQuery = query.toLowerCase();
+
+    const walk = async (dir: string) => {
+      if (matches.length >= maxResults) return;
+      const entries = await fs.readdir(dir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (matches.length >= maxResults) break;
+        if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === 'dist' || entry.name === 'target') {
+          continue;
+        }
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          await walk(full);
+        } else {
+          try {
+            const stat = await fs.stat(full);
+            if (stat.size > 512 * 1024) continue;
+            const text = await fs.readFile(full, 'utf8');
+            if (text.includes('\0')) continue;
+            const lines = text.split(/\r?\n/);
+            for (let i = 0; i < lines.length; i++) {
+              if (lines[i].toLowerCase().includes(lowerQuery)) {
+                matches.push(`${this.mapper.toVirtualPath(full)}:${i + 1}: ${lines[i].trim().slice(0, 200)}`);
+                if (matches.length >= maxResults) break;
+              }
+            }
+          } catch {
+            // skip unreadable files
+          }
+        }
+      }
+    };
+
+    await walk(startDir);
+    return matches.length > 0 ? matches.join('\n') : 'No matches found.';
+  }
+
+  private async toolWrite(args: Record<string, unknown>): Promise<string> {
+    const hostPath = this.mapper.toHostPath(String(args.path ?? ''));
+    const content = String(args.content ?? '');
+    await fs.mkdir(path.dirname(hostPath), { recursive: true });
+    await fs.writeFile(hostPath, content, 'utf8');
+    this.ctx.onFileTouched?.(hostPath);
+    return `Wrote ${Buffer.byteLength(content, 'utf8')} bytes to ${this.mapper.toVirtualPath(hostPath)}`;
+  }
+
+  private async toolEdit(args: Record<string, unknown>): Promise<string> {
+    const hostPath = this.mapper.toHostPath(String(args.path ?? ''));
+    const oldText = String(args.oldText ?? '');
+    const newText = String(args.newText ?? '');
+    if (!oldText) throw new Error('oldText must be non-empty');
+    const current = await fs.readFile(hostPath, 'utf8');
+    if (!current.includes(oldText)) {
+      throw new Error(`oldText not found in ${this.mapper.toVirtualPath(hostPath)}`);
+    }
+    const updated = current.replace(oldText, newText);
+    await fs.writeFile(hostPath, updated, 'utf8');
+    this.ctx.onFileTouched?.(hostPath);
+    return `Updated ${this.mapper.toVirtualPath(hostPath)}`;
+  }
+
+  private async toolGit(gitArgs: string[]): Promise<string> {
+    const { stdout, stderr } = await execFileAsync('git', gitArgs, {
+      cwd: this.mapper.hostRoot,
+      env: this.mapper.buildSanitizedEnv(),
+      timeout: 15000,
+      maxBuffer: 2 * 1024 * 1024,
+      windowsHide: true,
+    });
+    const combined = (stdout || stderr).trim();
+    return combined || '(clean)';
+  }
+
+  private async toolPeerConsult(args: Record<string, unknown>): Promise<string> {
+    if (!this.ctx.consultPeer) {
+      throw new Error('peer_consult is not enabled for this run.');
+    }
+    const maxCalls = this.ctx.maxPeerConsults ?? 4;
+    if (this.peerConsultCount >= maxCalls) {
+      throw new Error(`Peer consultation limit reached (${maxCalls} calls per run) to prevent infinite loops.`);
+    }
+
+    const peer = String(args.peer ?? '');
+    if (peer !== 'codex-local' && peer !== 'gemini-local') {
+      throw new Error(`Invalid peer '${peer}'. Must be 'codex-local' or 'gemini-local'.`);
+    }
+    const question = String(args.question ?? '').trim();
+    if (!question) {
+      throw new Error('question is required for peer_consult.');
+    }
+
+    const files = Array.isArray(args.files)
+      ? args.files
+          .filter((f): f is string => typeof f === 'string' && f.trim().length > 0)
+          .map((f) => this.mapper.toVirtualPath(this.mapper.toHostPath(f)))
+      : undefined;
+
+    this.peerConsultCount += 1;
+    const res = await this.ctx.consultPeer({
+      peer,
+      question,
+      files,
+      includeGitDiff: Boolean(args.includeGitDiff),
+    });
+
+    const body = res.response.trim() || '(no response)';
+    const header = `[Peer response from ${res.peer} · status=${res.ok ? 'ok' : 'error'}]`;
+    return `${header}\n\n${body.slice(0, 16000)}`;
+  }
+
+  private async toolPeerDispatch(args: Record<string, unknown>): Promise<string> {
+    if (!this.ctx.dispatchPeer || this.ctx.permission === 'read-only') {
+      throw new Error('peer_dispatch is not enabled for this run.');
+    }
+    const maxCalls = this.ctx.maxPeerDispatches ?? 4;
+    if (this.dispatchedRunIds.size >= maxCalls) {
+      throw new Error(`Peer dispatch limit reached (${maxCalls} per run). Ask the user before dispatching more work.`);
+    }
+    const peer = String(args.peer ?? '');
+    if (peer !== 'codex-local' && peer !== 'gemini-local') {
+      throw new Error(`Invalid peer '${peer}'. Must be 'codex-local' or 'gemini-local'.`);
+    }
+    if (peer === this.ctx.provider) {
+      throw new Error('A model cannot dispatch work to itself.');
+    }
+    const instruction = String(args.instruction ?? '').trim();
+    if (!instruction) throw new Error('instruction is required for peer_dispatch.');
+    const sessionStrategy = args.sessionStrategy === 'resume' ? 'resume' : 'fresh';
+
+    const res = await this.ctx.dispatchPeer({ peer, instruction, sessionStrategy });
+    this.dispatchedRunIds.add(res.runId);
+    return [
+      `[Dispatched to ${res.peer} · runId=${res.runId}]`,
+      'The run is now visible in the chat and executes in the background on its own lane.',
+      'Call peer_dispatch_status with this runId to check progress or read the result.',
+    ].join('\n');
+  }
+
+  private toolPeerDispatchStatus(args: Record<string, unknown>): string {
+    if (!this.ctx.getPeerRunStatus) throw new Error('peer_dispatch_status is not enabled for this run.');
+    const runId = String(args.runId ?? '').trim();
+    if (!runId) throw new Error('runId is required for peer_dispatch_status.');
+    // Scope (same chat only) is enforced by the orchestrator-side handler.
+    const s = this.ctx.getPeerRunStatus(runId);
+    if (!s) throw new Error(`Run not found in this chat: ${runId}`);
+    const lines = [
+      `[Dispatch status · ${s.provider} · runId=${s.runId}]`,
+      `status: ${s.status}`,
+      `needsUserConfirmation: ${s.needsConfirmation}`,
+    ];
+    if (s.errorMessage) lines.push(`error: ${s.errorMessage}`);
+    const text = s.finalText.trim();
+    if (text) {
+      lines.push('', text.length > 12000 ? `…(truncated)…\n${text.slice(-12000)}` : text);
+    } else if (s.status === 'running') {
+      lines.push('', '(still running, no final reply yet)');
+    }
+    return lines.join('\n');
+  }
+
+  private async toolShell(args: Record<string, unknown>): Promise<string> {
+    const command = String(args.command ?? '').trim();
+    if (!command) throw new Error('command is required');
+    const cwd = this.mapper.toHostPath(String(args.cwd ?? '/workspace'));
+    const timeoutMs = Math.min(120000, Math.max(1000, Number(args.timeoutMs ?? 60000)));
+
+    if (this.ctx.permission === 'guided') {
+      const isHighRisk = HIGH_RISK_SHELL_RE.test(command);
+      const isReadOnlySafe =
+        SAFE_READONLY_SHELL_RE.test(command) && !WRITE_OR_EXEC_SHELL_RE.test(command) && !isHighRisk;
+      if (!isReadOnlySafe && (!this.shellApprovedForRun || isHighRisk)) {
+        const decision = await this.ctx.requestApproval({
+          runId: this.ctx.runId,
+          provider: this.ctx.provider,
+          toolName: 'workspace_shell',
+          riskLevel: isHighRisk ? 'high' : 'medium',
+          summary: `执行工作区命令: ${command}`,
+          payload: {
+            command,
+            cwd: this.mapper.toVirtualPath(cwd),
+          },
+        });
+        if (decision === 'deny') {
+          throw new Error('User denied workspace_shell execution.');
+        }
+        if (decision === 'allow-run' && !isHighRisk) {
+          this.shellApprovedForRun = true;
+        }
+      }
+    }
+
+    const shellCmd = process.platform === 'win32' ? 'powershell.exe' : '/bin/sh';
+    const shellArgs =
+      process.platform === 'win32'
+        ? ['-NoProfile', '-NonInteractive', '-Command', command]
+        : ['-c', command];
+
+    return await new Promise<string>((resolve) => {
+      const child = spawn(shellCmd, shellArgs, {
+        cwd,
+        env: this.mapper.buildSanitizedEnv(),
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+
+      let stdout = '';
+      let stderr = '';
+      let timedOut = false;
+
+      const timer = setTimeout(() => {
+        timedOut = true;
+        child.kill('SIGTERM');
+      }, timeoutMs);
+
+      child.stdout?.on('data', (d: Buffer) => {
+        if (stdout.length < 64000) stdout += d.toString('utf8');
+      });
+      child.stderr?.on('data', (d: Buffer) => {
+        if (stderr.length < 32000) stderr += d.toString('utf8');
+      });
+
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        const exitCode = timedOut ? 124 : (code ?? 1);
+        resolve(
+          JSON.stringify({
+            exitCode,
+            timedOut,
+            stdout: this.mapper.sanitizeOutput(stdout.slice(0, 64000)),
+            stderr: this.mapper.sanitizeOutput(stderr.slice(0, 32000)),
+          }),
+        );
+      });
+    });
+  }
+
+  private async toolReadAttachment(args: Record<string, unknown>): Promise<Array<Record<string, unknown>>> {
+    if (!this.ctx.attachmentsDir) {
+      throw new Error('Attachments directory is not configured for this run.');
+    }
+    const rawName = String(args.filename ?? '').trim();
+    if (!rawName || rawName.includes('/') || rawName.includes('\\') || rawName.includes('..')) {
+      throw new Error('Invalid attachment filename: must be a single-segment filename.');
+    }
+    let targetName = rawName;
+    let resolved = path.resolve(path.join(this.ctx.attachmentsDir, targetName));
+    if (!resolved.startsWith(path.resolve(this.ctx.attachmentsDir))) {
+      throw new Error('Attachment path escapes sandbox.');
+    }
+    let buf: Buffer;
+    try {
+      buf = await fs.readFile(resolved);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+      // Fallback: if model passed the display name (e.g. "image.png") instead of "<uuid8>-image.png",
+      // look up stored files in attachmentsDir so it never needs to shell out to discover filenames.
+      let entries: string[] = [];
+      try {
+        entries = await fs.readdir(this.ctx.attachmentsDir);
+      } catch {
+        entries = [];
+      }
+      const suffix = `-${rawName}`.toLowerCase();
+      const matches = entries.filter((f) => f.toLowerCase().endsWith(suffix));
+      if (matches.length === 1) {
+        targetName = matches[0];
+        resolved = path.resolve(path.join(this.ctx.attachmentsDir, targetName));
+        buf = await fs.readFile(resolved);
+      } else {
+        const withMtime = await Promise.all(
+          (matches.length > 0 ? matches : entries).map(async (name) => {
+            try {
+              const st = await fs.stat(path.join(this.ctx.attachmentsDir!, name));
+              return { name, mtimeMs: st.mtimeMs };
+            } catch {
+              return { name, mtimeMs: 0 };
+            }
+          }),
+        );
+        withMtime.sort((a, b) => b.mtimeMs - a.mtimeMs);
+        const recent = withMtime.slice(0, 10).map((x) => x.name);
+        throw new Error(
+          recent.length > 0
+            ? `Attachment "${rawName}" not found directly. Available stored attachment filenames (newest first): ${recent.join(', ')}. Call workspace_read_attachment with one of these exact filenames.`
+            : `Attachment "${rawName}" not found (attachments directory is empty).`,
+        );
+      }
+    }
+    const ext = path.extname(targetName).toLowerCase();
+    const imgMime: Record<string, string> = {
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.webp': 'image/webp',
+      '.gif': 'image/gif',
+    };
+    if (imgMime[ext]) {
+      return [
+        { type: 'image', data: buf.toString('base64'), mimeType: imgMime[ext] },
+        { type: 'text', text: `Loaded image attachment ${targetName} (${buf.length} bytes).` },
+      ];
+    }
+    const text = buf.toString('utf8').slice(0, 64000);
+    return [{ type: 'text', text: this.mapper.sanitizeOutput(text) }];
+  }
+}
