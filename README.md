@@ -15,6 +15,19 @@
 
 ---
 
+## 下载安装 · Download (Windows x64)
+
+普通用户无需克隆代码或安装 Node / Rust：
+
+1. 前往本仓库右侧 **[Releases](https://github.com/AronKenway/theteam/releases)** 下载最新版 **`The Team_*_x64-setup.exe`**（Windows 64 位独立安装包，已内置 Node 24 运行时与 Core Daemon）。
+2. 双击安装（无需管理员权限，自动在桌面与开始菜单生成「奇迹小组」披风小猫图标）。
+3. 打开后自动识别你电脑上已登录的本地模型：
+   - **Codex**：自动识别本机 `codex` CLI 登录态、实时 5h/7d 配额与额度重置卡。
+   - **Gemini**：自动识别本机 `agy`（Antigravity CLI）或 `gemini` CLI 登录态。
+   - **Claude (VPS)**：如需使用远程 VPS 上的 Claude，在左下角 **设置 → VPS** 添加 SSH 配置即可。
+
+---
+
 ## 核心特性 · Features
 
 - **多模型群聊与协作编排（Group Chat & Multi-Agent Orchestration）**

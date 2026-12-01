@@ -19,6 +19,19 @@ fn is_port_open(port: u16) -> bool {
 }
 
 fn find_node_binary() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let bundled = [
+                dir.join("runtime/node.exe"),
+                dir.join("bundled/runtime/node.exe"),
+            ];
+            for c in bundled {
+                if c.exists() {
+                    return strip_verbatim_prefix(c.canonicalize().unwrap_or(c));
+                }
+            }
+        }
+    }
     let candidates = [
         PathBuf::from(r"C:\Program Files\nodejs\node.exe"),
         PathBuf::from(r"C:\Program Files (x86)\nodejs\node.exe"),
@@ -49,7 +62,11 @@ fn find_core_daemon_entry() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
+            // Standalone installed / bundled release layout
+            candidates.push(dir.join("core/cli.mjs"));
             candidates.push(dir.join("core/cli.js"));
+            candidates.push(dir.join("bundled/core/cli.mjs"));
+            // Monorepo dev / local target/release layout
             candidates.push(dir.join("../../../../../packages/core/dist/cli.js"));
             candidates.push(dir.join("../../../packages/core/dist/cli.js"));
         }
@@ -101,15 +118,25 @@ fn spawn_daemon_if_needed(port: u16) -> Option<Child> {
         .unwrap_or_else(Stdio::null);
     cmd.stderr(stderr_stdio);
 
-    // Set working directory to repository root (entry = <root>/packages/core/dist/cli.js)
-    if let Some(repo_root) = entry
-        .parent()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.parent())
-        .and_then(|p| p.parent())
-    {
-        if repo_root.exists() {
-            cmd.current_dir(repo_root);
+    // Set working directory safely: repo root when running from monorepo dist, otherwise app dir
+    let is_dev_dist = entry
+        .to_string_lossy()
+        .replace('\\', "/")
+        .ends_with("/packages/core/dist/cli.js");
+    if is_dev_dist {
+        if let Some(repo_root) = entry
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+        {
+            if repo_root.exists() {
+                cmd.current_dir(repo_root);
+            }
+        }
+    } else if let Some(app_dir) = entry.parent().and_then(|p| p.parent()) {
+        if app_dir.exists() {
+            cmd.current_dir(app_dir);
         }
     }
 

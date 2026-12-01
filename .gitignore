@@ -13,3 +13,4 @@ target/
 .DS_Store
 Thumbs.db
 apps/desktop/src-tauri/gen/schemas/
+apps/desktop/src-tauri/bundled/

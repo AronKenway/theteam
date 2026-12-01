@@ -1,0 +1,69 @@
+name: Release Windows x64
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        default: 'v0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './apps/desktop/src-tauri -> target'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build & test workspace packages
+        run: |
+          pnpm build
+          pnpm typecheck
+          pnpm test
+
+      - name: Build Windows x64 NSIS Installer
+        run: pnpm --filter @theteam/desktop tauri build
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          name: "奇迹小组 · The Team ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          generate_release_notes: true
+          body: |
+            ## 奇迹小组 · The Team（Windows 64 位独立安装包）
+
+            - **开箱即用**：内置 Node 24 运行时与 Core Daemon，双击 `The Team_*_x64-setup.exe` 安装即可使用，无需手动配置开发环境或敲命令行。
+            - **自动识别本地模型**：自动检测本机已安装并登录的 **Codex CLI (`codex`)** 与 **Antigravity / Gemini CLI (`agy` / `gemini`)**，无需单独填写 API Key。
+            - **VPS Claude 零入侵接入**：点击左下角「设置 → VPS」绑定你的远程 VPS SSH 即可接入 `Claude CLI`。
+          files: |
+            apps/desktop/src-tauri/target/release/bundle/nsis/*_x64-setup.exe
