@@ -138,10 +138,18 @@ export const daemonApi = {
   // VPS Profiles
   listVpsProfiles: () => apiFetch<{ profiles: VpsProfile[] }>('/api/vps-profiles'),
   saveVpsProfile: (input: SaveVpsProfileInput) =>
-    apiFetch<{ profile: VpsProfile }>('/api/vps-profiles', {
+    apiFetch<{ profile: VpsProfile; keyProvisioned?: boolean; keyNotice?: string }>('/api/vps-profiles', {
       method: 'POST',
       body: JSON.stringify(input),
     }),
+  rotateVpsKey: (id: string, password?: string) =>
+    apiFetch<{ profile: VpsProfile; keyProvisioned?: boolean; keyNotice?: string }>(
+      `/api/vps-profiles/${encodeURIComponent(id)}/rotate-key`,
+      {
+        method: 'POST',
+        body: JSON.stringify(password ? { password } : {}),
+      },
+    ),
   deleteVpsProfile: (id: string) =>
     apiFetch<{ ok: boolean }>(`/api/vps-profiles/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 

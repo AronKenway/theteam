@@ -34,6 +34,7 @@ import {
 } from '../runtime/mcp-registry.js';
 import { normalizeStoredQuota, readAgyLocalQuota, readCodexLocalQuota } from '../runtime/quota-reader.js';
 import { sharedCodexAppServer } from '../adapters/codex-app-server.js';
+import { provisionManagedSshKey } from '../bridge/ssh-key-manager.js';
 
 export interface DaemonServerOptions {
   host?: string;
@@ -207,8 +208,70 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
       }
       if (method === 'POST' && pathname === '/api/vps-profiles') {
         const body = await readJsonBody<SaveVpsProfileInput>(req);
-        const profile = orchestrator.store.saveVpsProfile(body);
-        return sendJson(res, 200, { profile });
+        let profile = orchestrator.store.saveVpsProfile(body);
+        let keyProvisioned: boolean | undefined;
+        let keyNotice: string | undefined;
+
+        // Whenever the user provides a password (new VPS or password changed), automatically
+        // generate/rotate a managed local Ed25519 key, install it into VPS authorized_keys,
+        // and verify passwordless login. Falls back gracefully to password auth if unsupported.
+        if (body.password && body.password.trim().length > 0 && body.authMethod !== 'agent') {
+          const prov = await provisionManagedSshKey({
+            dataDir: orchestrator.store.dataDir,
+            profile,
+            password: body.password,
+          });
+          if (prov.ok && prov.privateKeyPath) {
+            profile = orchestrator.store.saveVpsProfile({
+              ...profile,
+              authMethod: 'key',
+              privateKeyPath: prov.privateKeyPath,
+            });
+            keyProvisioned = true;
+            keyNotice = '已自动生成并验证 Ed25519 密钥，后续将使用免密密钥极速连接（修改密码时自动轮换）。';
+          } else {
+            profile = orchestrator.store.saveVpsProfile({
+              ...profile,
+              authMethod: 'password',
+              privateKeyPath: undefined,
+            });
+            keyProvisioned = false;
+            keyNotice = prov.reason;
+          }
+        }
+        return sendJson(res, 200, { profile, keyProvisioned, keyNotice });
+      }
+      const vpsRotateKeyMatch = pathname.match(/^\/api\/vps-profiles\/([^/]+)\/rotate-key$/);
+      if (method === 'POST' && vpsRotateKeyMatch) {
+        const id = decodeURIComponent(vpsRotateKeyMatch[1]);
+        const existing = orchestrator.store.getVpsProfile(id);
+        if (!existing) return sendJson(res, 404, { error: 'VPS profile not found' });
+        const body = await readJsonBody<{ password?: string }>(req);
+        const password = body.password?.trim() || orchestrator.store.getVpsProfilePassword(id) || '';
+        if (!password) {
+          return sendJson(res, 400, { error: '未找到已保存的 SSH 密码，请点击编辑重新输入密码后再升级/轮换密钥' });
+        }
+        const prov = await provisionManagedSshKey({
+          dataDir: orchestrator.store.dataDir,
+          profile: existing,
+          password,
+        });
+        if (!prov.ok || !prov.privateKeyPath) {
+          return sendJson(res, 200, { profile: existing, keyProvisioned: false, keyNotice: prov.reason });
+        }
+        const upgraded = orchestrator.store.saveVpsProfile({
+          ...existing,
+          authMethod: 'key',
+          privateKeyPath: prov.privateKeyPath,
+        });
+        return sendJson(res, 200, {
+          profile: upgraded,
+          keyProvisioned: true,
+          keyNotice:
+            existing.authMethod === 'key'
+              ? '已重新生成并轮换本机 Ed25519 密钥（旧公钥已从 VPS 自动替换）。'
+              : '已成功升级为 Ed25519 免密密钥登录！',
+        });
       }
       const vpsDeleteMatch = pathname.match(/^\/api\/vps-profiles\/([^/]+)$/);
       if (method === 'DELETE' && vpsDeleteMatch) {

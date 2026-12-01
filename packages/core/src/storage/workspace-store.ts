@@ -24,6 +24,7 @@ import type {
   WorkspaceConfig,
 } from '@theteam/shared';
 import { DEFAULT_RESEARCH_STAGES, wouldCreateCycle } from '../research/research-graph.js';
+import { removeManagedSshKey } from '../bridge/ssh-key-manager.js';
 import { SecretBox } from './secret-box.js';
 
 export function getDefaultAppDataDir(): string {
@@ -257,8 +258,10 @@ export class HarnessStore {
   saveVpsProfile(input: SaveVpsProfileInput): VpsProfile {
     const id = input.id || randomUUID();
     const existingRow = input.id
-      ? (this.db.prepare('SELECT encrypted_password FROM vps_profiles WHERE id = ?').get(id) as
-          | { encrypted_password: string | null }
+      ? (this.db
+          .prepare('SELECT encrypted_password, auth_method, private_key_path FROM vps_profiles WHERE id = ?')
+          .get(id) as
+          | { encrypted_password: string | null; auth_method: string | null; private_key_path: string | null }
           | undefined)
       : undefined;
 
@@ -266,6 +269,14 @@ export class HarnessStore {
       input.password && input.password.length > 0
         ? this.secrets.encrypt(input.password)
         : (existingRow?.encrypted_password ?? null);
+
+    const authMethod = input.authMethod ?? (existingRow?.auth_method as VpsProfile['authMethod'] | null) ?? 'password';
+    const privateKeyPath =
+      input.privateKeyPath !== undefined
+        ? input.privateKeyPath
+        : authMethod === 'key'
+          ? (existingRow?.private_key_path ?? null)
+          : null;
 
     this.db
       .prepare(
@@ -288,9 +299,9 @@ export class HarnessStore {
         input.host,
         input.port || 22,
         input.username,
-        input.authMethod || 'password',
+        authMethod,
         encryptedPassword,
-        input.privateKeyPath ?? null,
+        privateKeyPath,
         input.runAsUser ?? null,
         input.claudeBinPath ?? null,
       );
@@ -308,6 +319,7 @@ export class HarnessStore {
   deleteVpsProfile(id: string): void {
     this.db.prepare('DELETE FROM vps_profiles WHERE id = ?').run(id);
     this.db.prepare('UPDATE workspaces SET vps_profile_id = NULL WHERE vps_profile_id = ?').run(id);
+    removeManagedSshKey(this.dataDir, id);
   }
 
   // ---- Workspaces ----

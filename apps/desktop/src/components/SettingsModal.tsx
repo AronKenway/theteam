@@ -218,6 +218,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [runAsUser, setRunAsUser] = useState('claudeweb');
   const [claudeBinPath, setClaudeBinPath] = useState('claude');
   const [saving, setSaving] = useState(false);
+  const [rotatingKeyId, setRotatingKeyId] = useState<string | null>(null);
+  const [vpsNotice, setVpsNotice] = useState<{ tone: 'success' | 'warn'; text: string } | null>(null);
   const [probing, setProbing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -310,29 +312,50 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     e.preventDefault();
     if (!host.trim() || !username.trim()) return;
     if (!editingHasPassword && !password) {
-      setError('请输入 SSH 登录密码（保存后本机加密持久化，后续默认自动使用）');
+      setError('请输入 SSH 登录密码（保存后将自动升级为本机 Ed25519 免密密钥）');
       return;
     }
     setSaving(true);
     setError(null);
+    setVpsNotice(null);
     try {
-      await daemonApi.saveVpsProfile({
+      const res = await daemonApi.saveVpsProfile({
         id: editingId ?? undefined,
         name: name.trim() || host.trim(),
         host: host.trim(),
         port: Number(port) || 22,
         username: username.trim(),
-        authMethod: 'password',
-        password: password || undefined,
+        // Omit authMethod when editing without a new password so an already-upgraded key profile stays on key auth
+        ...(password ? { authMethod: 'password' as const, password } : {}),
         runAsUser: runAsUser.trim() || undefined,
         claudeBinPath: claudeBinPath.trim() || 'claude',
       });
+      if (res.keyNotice) {
+        setVpsNotice({ tone: res.keyProvisioned ? 'success' : 'warn', text: res.keyNotice });
+      }
       resetVpsForm();
       await onRefresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleRotateVpsKey = async (profileId: string) => {
+    setRotatingKeyId(profileId);
+    setError(null);
+    setVpsNotice(null);
+    try {
+      const res = await daemonApi.rotateVpsKey(profileId);
+      if (res.keyNotice) {
+        setVpsNotice({ tone: res.keyProvisioned ? 'success' : 'warn', text: res.keyNotice });
+      }
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRotatingKeyId(null);
     }
   };
 
@@ -989,14 +1012,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center gap-2">
                               <span className="font-semibold">{p.name}</span>
-                              {p.hasPassword ? (
+                              {p.authMethod === 'key' && p.privateKeyPath ? (
                                 <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-400">
                                   <KeyRound className="h-2.5 w-2.5" />
-                                  已加密保存密码
+                                  Ed25519 密钥免密
+                                </span>
+                              ) : p.hasPassword ? (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-400">
+                                  <KeyRound className="h-2.5 w-2.5" />
+                                  密码认证（可一键升级密钥）
                                 </span>
                               ) : (
                                 <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] text-amber-400">
-                                  未设置密码
+                                  未设置凭据
                                 </span>
                               )}
                             </div>
@@ -1006,6 +1034,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             </div>
                           </div>
                           <div className="ml-2 flex shrink-0 items-center gap-1">
+                            {p.hasPassword && (
+                              <button
+                                type="button"
+                                disabled={rotatingKeyId === p.id}
+                                onClick={() => void handleRotateVpsKey(p.id)}
+                                title={
+                                  p.authMethod === 'key'
+                                    ? '重新生成本机 Ed25519 密钥并替换 VPS 上的旧公钥'
+                                    : '自动生成本机 Ed25519 密钥并写入 VPS authorized_keys，升级为极速免密登录'
+                                }
+                                className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-300 transition hover:bg-emerald-500/20 disabled:opacity-50"
+                              >
+                                <KeyRound className="h-3 w-3" />
+                                {rotatingKeyId === p.id
+                                  ? '升级中...'
+                                  : p.authMethod === 'key'
+                                    ? '轮换密钥'
+                                    : '升级密钥'}
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => startEditVps(p)}
@@ -1083,7 +1131,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </label>
                       <label className="col-span-2 block">
                         <span className="mb-1 block text-[var(--text-secondary)]">
-                          SSH 密码 <span className="text-[var(--text-muted)]">（本机 AES-256-GCM 加密）</span>
+                          SSH 密码{' '}
+                          <span className="text-[var(--text-muted)]">
+                            （保存时自动生成并验证本机 Ed25519 密钥免密登录，修改密码时自动轮换密钥）
+                          </span>
                         </span>
                         <div className="relative flex items-center">
                           <input
@@ -1092,7 +1143,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             onChange={(e) => setPassword(e.target.value)}
                             required={!editingHasPassword}
                             autoComplete="new-password"
-                            placeholder={editingHasPassword ? '已保存（留空沿用，输入新密码可修改）' : '输入 SSH 登录密码'}
+                            placeholder={editingHasPassword ? '已保存（留空沿用当前密钥/密码，输入新密码将自动轮换密钥）' : '输入 SSH 登录密码'}
                             className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] py-1.5 pl-2.5 pr-9 font-mono outline-none focus:border-[var(--accent)]"
                           />
                           <button
@@ -1122,6 +1173,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         />
                       </label>
                     </div>
+                    {vpsNotice && (
+                      <div
+                        className={`rounded-lg px-3 py-2 text-[11px] ${
+                          vpsNotice.tone === 'success'
+                            ? 'border border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                            : 'border border-amber-500/30 bg-amber-500/10 text-amber-300'
+                        }`}
+                      >
+                        {vpsNotice.text}
+                      </div>
+                    )}
                     {error && <p className="text-rose-400">{error}</p>}
                     <div className="flex justify-end">
                       <button
@@ -1129,7 +1191,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         disabled={saving}
                         className="rounded-xl bg-[var(--accent-solid)] px-4 py-1.5 font-medium text-white hover:opacity-90 disabled:opacity-50"
                       >
-                        {saving ? '保存并探测中...' : editingId ? '更新 VPS 配置' : '保存 VPS 配置'}
+                        {saving ? '保存并升级免密密钥中...' : editingId ? '更新 VPS 配置' : '保存并自动升级密钥'}
                       </button>
                     </div>
                   </form>
