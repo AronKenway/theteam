@@ -500,7 +500,7 @@ export const HeaderQuotaAvatarBar: React.FC<HeaderQuotaAvatarBarProps> = ({
                               type="button"
                               onClick={() => void handleManualRefresh()}
                               disabled={refreshingQuota}
-                              title="刷新实时额度与重置卡"
+                              title="重测连接状态并刷新实时额度与重置卡"
                               className="rounded-md p-0.5 text-[var(--text-muted)] transition hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)] disabled:opacity-50"
                             >
                               <RefreshCw className={`h-3 w-3 ${refreshingQuota ? 'animate-spin' : ''}`} />

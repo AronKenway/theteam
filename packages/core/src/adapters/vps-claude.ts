@@ -454,17 +454,13 @@ export class VpsClaudeAdapter implements WorkerAdapter {
       };
     }
 
-    try {
-      const sshArgs = buildSshBaseArgs(vpsProfile);
-      const sshEnv = buildSshEnv(vpsProfile, vpsPassword);
-      const claudeBin = vpsProfile.claudeBinPath?.trim() || 'claude';
-      const probeCmd = wrapRemoteRunAs(vpsProfile.runAsUser, `${shellQuote(claudeBin)} --version`);
+    const sshArgs = buildSshBaseArgs(vpsProfile);
+    const sshEnv = buildSshEnv(vpsProfile, vpsPassword);
+    const claudeBin = vpsProfile.claudeBinPath?.trim() || 'claude';
+    const probeCmd = wrapRemoteRunAs(vpsProfile.runAsUser, `${shellQuote(claudeBin)} --version`);
 
-      const { stdout, stderr, exitCode } = await new Promise<{
-        stdout: string;
-        stderr: string;
-        exitCode: number;
-      }>((resolve, reject) => {
+    const probeOnce = () =>
+      new Promise<{ stdout: string; stderr: string; exitCode: number }>((resolve, reject) => {
         const child = spawn('ssh', [...sshArgs, probeCmd], {
           env: sshEnv,
           stdio: ['ignore', 'pipe', 'pipe'],
@@ -474,8 +470,8 @@ export class VpsClaudeAdapter implements WorkerAdapter {
         let err = '';
         const timer = setTimeout(() => {
           killProcessTree(child);
-          reject(new Error('SSH 连接超时 (12s)'));
-        }, 12000);
+          reject(new Error('SSH 连接超时 (18s)'));
+        }, 18000);
 
         child.stdout?.on('data', (d: Buffer) => {
           out += d.toString('utf8');
@@ -493,32 +489,52 @@ export class VpsClaudeAdapter implements WorkerAdapter {
         });
       });
 
-      const ver = stdout.trim().split(/\r?\n/)[0];
-      if (exitCode !== 0 || !ver) {
-        const errLine = stderr.trim().split(/\r?\n/).filter(Boolean).slice(-1)[0] || `exit ${exitCode}`;
-        const friendly = /permission denied/i.test(errLine)
-          ? 'SSH 密码认证失败（请检查用户名或密码）'
-          : errLine;
+    let lastErr: unknown = null;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const { stdout, stderr, exitCode } = await probeOnce();
+        const ver = stdout.trim().split(/\r?\n/)[0];
+        if (exitCode === 0 && ver) {
+          return {
+            provider: this.id,
+            available: true,
+            version: ver,
+            detail: `SSH 连通 · ${ver} (${vpsProfile.host}${vpsProfile.runAsUser ? ` / ${vpsProfile.runAsUser}` : ''})`,
+          };
+        }
+
+        const errLines = stderr.trim().split(/\r?\n/).filter(Boolean);
+        const errLine = errLines.slice(-1)[0] || `exit ${exitCode}`;
+        if (/permission denied/i.test(errLine)) {
+          return {
+            provider: this.id,
+            available: false,
+            detail: 'SSH 密码认证失败（请检查用户名或密码）',
+          };
+        }
+        if (attempt < 2 && isTransientSshDrop(exitCode, errLines)) {
+          await new Promise((r) => setTimeout(r, 1500));
+          continue;
+        }
         return {
           provider: this.id,
           available: false,
-          detail: friendly,
+          detail: errLine,
         };
+      } catch (err) {
+        lastErr = err;
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 1500));
+          continue;
+        }
       }
-
-      return {
-        provider: this.id,
-        available: true,
-        version: ver,
-        detail: `SSH 连通 · ${ver} (${vpsProfile.host}${vpsProfile.runAsUser ? ` / ${vpsProfile.runAsUser}` : ''})`,
-      };
-    } catch (err) {
-      return {
-        provider: this.id,
-        available: false,
-        detail: `SSH 探测失败: ${err instanceof Error ? err.message : String(err)}`,
-      };
     }
+
+    return {
+      provider: this.id,
+      available: false,
+      detail: `SSH 探测失败: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`,
+    };
   }
 
   async run(request: RunRequest, ctx: RunExecutionContext): Promise<WorkerRunResult> {

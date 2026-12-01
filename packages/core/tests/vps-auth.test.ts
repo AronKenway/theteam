@@ -78,6 +78,7 @@ describe('VPS SSH Password Storage & Askpass', () => {
     const args = buildSshBaseArgs(profile);
     expect(args).not.toContain('BatchMode=yes');
     expect(args).toContain('PubkeyAuthentication=no');
+    expect(args).toContain('IPQoS=none');
     expect(args).toContain('PreferredAuthentications=password,keyboard-interactive');
 
     const env = buildSshEnv(profile, 'abc&123');

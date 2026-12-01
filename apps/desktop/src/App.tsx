@@ -446,7 +446,15 @@ export function App() {
 
   const handleRefreshQuotas = useCallback(async (force = false) => {
     try {
-      const quotaRes = await daemonApi.providersQuotas(force);
+      const [quotaRes, healthRes] = await Promise.all([
+        daemonApi.providersQuotas(force),
+        force
+          ? daemonApi.providersHealth(activeWorkspaceIdRef.current ?? undefined).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      if (healthRes) {
+        setProviderHealth(healthRes.providers);
+      }
       setProviderQuotas((prev) => {
         const next = { ...prev };
         for (const q of quotaRes.quotas) {
