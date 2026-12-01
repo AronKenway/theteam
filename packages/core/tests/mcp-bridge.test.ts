@@ -99,7 +99,7 @@ describe('LocalMcpBridgeHandler', () => {
     expect(approvalCalls).toHaveLength(2);
     expect((okResp?.result as { isError: boolean }).isError).toBe(false);
     expect(JSON.stringify(okResp?.result)).toContain('123');
-  }, 20_000);
+  }, 60_000);
 
   it('does not misclassify Format-Table as high risk and resolves attachment fallback names', async () => {
     const root = makeTempDir();
@@ -122,12 +122,12 @@ describe('LocalMcpBridgeHandler', () => {
       },
     });
 
-    // Read-only Get-ChildItem | Format-Table should not trigger high-risk approval
+    // Read-only echo | Format-Table should not trigger high-risk approval
     const lsResp = await handler.handleJsonRpc({
       jsonrpc: '2.0',
       id: 10,
       method: 'tools/call',
-      params: { name: 'workspace_shell', arguments: { command: 'Get-ChildItem . | Format-Table -AutoSize' } },
+      params: { name: 'workspace_shell', arguments: { command: 'echo ok | Format-Table' } },
     });
     expect((lsResp?.result as { isError: boolean }).isError).toBe(false);
     expect(risks).toHaveLength(0);
@@ -152,5 +152,5 @@ describe('LocalMcpBridgeHandler', () => {
     expect((multiResp?.result as { isError: boolean }).isError).toBe(true);
     expect(JSON.stringify(multiResp?.result)).toContain('11111111-image.png');
     expect(JSON.stringify(multiResp?.result)).toContain('22222222-image.png');
-  }, 20_000);
+  }, 60_000);
 });

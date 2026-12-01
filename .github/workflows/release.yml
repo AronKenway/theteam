@@ -48,7 +48,8 @@ jobs:
         run: |
           pnpm build
           pnpm typecheck
-          pnpm test
+          pnpm --filter @theteam/core exec vitest run --no-file-parallelism
+          pnpm --filter @theteam/desktop test
 
       - name: Build Windows x64 NSIS Installer
         run: pnpm --filter @theteam/desktop tauri build
