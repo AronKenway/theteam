@@ -6,6 +6,7 @@ import rehypeKatex from 'rehype-katex';
 import mermaid from 'mermaid';
 import { Check, Copy } from 'lucide-react';
 import { HANDOFF_END_MARKER, HANDOFF_START_MARKER } from '@theteam/shared';
+import { openExternalPath } from '../lib/api';
 
 function MermaidBlock({ chart }: { chart: string }) {
   const id = useId().replace(/:/g, '');
@@ -118,6 +119,25 @@ export const RichMarkdown: React.FC<{ content: string; className?: string }> = (
               <code className={codeClass} {...props}>
                 {children}
               </code>
+            );
+          },
+          a({ href, children, ...props }) {
+            const isExternal = Boolean(href && /^(?:https?:|mailto:|file:)/i.test(href));
+            return (
+              <a
+                href={href}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={(e) => {
+                  if (isExternal && href) {
+                    e.preventDefault();
+                    void openExternalPath(href);
+                  }
+                }}
+                {...props}
+              >
+                {children}
+              </a>
             );
           },
           table({ children, ...props }) {

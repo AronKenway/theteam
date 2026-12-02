@@ -205,7 +205,7 @@ export class SkillRegistry {
 
   deleteCustomSkill(skillId: string): void {
     const found = this.listSkills(undefined, false).find((s) => s.id === skillId && s.editable);
-    if (!found) throw new Error('只能删除 MyHarness 自建的 Skill');
+    if (!found) throw new Error('只能删除 The Team 自建的 Skill');
     const dir = path.dirname(found.filePath);
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -148,7 +148,7 @@ describe('peer_dispatch end to end', () => {
     // Child inherited the parent's permission, saw the user's own words, and cannot dispatch further.
     expect(geminiCalls).toHaveLength(1);
     expect(geminiCalls[0].permission).toBe('full-auto');
-    expect(geminiCalls[0].canDispatch).toBe(false);
+    expect(geminiCalls[0].canDispatch).toBe(true);
     expect(geminiCalls[0].prompt).toContain('<dispatch_check>');
     expect(geminiCalls[0].prompt).toContain('帮我把首页按钮样式改成圆角');
     expect(childStatus).toMatchObject({ status: 'completed', needsConfirmation: true });
@@ -207,5 +207,98 @@ describe('peer_dispatch end to end', () => {
     });
     await waitUntil(() => events.some((e) => e.type === 'run.completed' && e.runId === run.id));
     expect(sawDispatch).toBe(false);
+  });
+
+  it('supports bounded multi-hop relay (Claude -> Gemini -> Codex -> Claude) and removes dispatchPeer at maxDepth', async () => {
+    const dataDir = makeTempDir('myharness-dispatch-chain-data-');
+    const repoDir = makeTempDir('myharness-dispatch-chain-repo-');
+    const store = new HarnessStore(dataDir);
+    stores.push(store);
+    const events: NormalizedEvent[] = [];
+
+    const trace: Array<{ provider: string; depth?: number; canDispatch: boolean; hasRootIntent: boolean }> = [];
+
+    const claude: WorkerAdapter = {
+      id: 'claude-vps',
+      async checkHealth(): Promise<ProviderHealth> {
+        return { provider: 'claude-vps', available: true };
+      },
+      async run(request: RunRequest, ctx: RunExecutionContext): Promise<WorkerRunResult> {
+        trace.push({
+          provider: 'claude',
+          depth: request.dispatch?.depth ?? 0,
+          canDispatch: Boolean(ctx.dispatchPeer),
+          hasRootIntent: ctx.renderedPrompt.includes('原始用户意图：完成过夜实验复核'),
+        });
+        // Hop 0: Claude dispatches Gemini; Hop 3: Claude is terminal and has no dispatchPeer
+        if (!request.dispatch && ctx.dispatchPeer) {
+          await ctx.dispatchPeer({ peer: 'gemini-local', instruction: '先分析结果并交给 Codex 补测' });
+        }
+        return { finalText: request.dispatch ? '终局复核完成' : '已派给 Gemini', exitCode: 0 };
+      },
+    };
+
+    const gemini: WorkerAdapter = {
+      id: 'gemini-local',
+      async checkHealth(): Promise<ProviderHealth> {
+        return { provider: 'gemini-local', available: true };
+      },
+      async run(request: RunRequest, ctx: RunExecutionContext): Promise<WorkerRunResult> {
+        trace.push({
+          provider: 'gemini',
+          depth: request.dispatch?.depth,
+          canDispatch: Boolean(ctx.dispatchPeer),
+          hasRootIntent: ctx.renderedPrompt.includes('原始用户意图：完成过夜实验复核'),
+        });
+        if (ctx.dispatchPeer) {
+          await ctx.dispatchPeer({ peer: 'codex-local', instruction: '补测并回报给 Claude 复核' });
+        }
+        return { finalText: '已分析并派给 Codex', exitCode: 0 };
+      },
+    };
+
+    const codex: WorkerAdapter = {
+      id: 'codex-local',
+      async checkHealth(): Promise<ProviderHealth> {
+        return { provider: 'codex-local', available: true };
+      },
+      async run(request: RunRequest, ctx: RunExecutionContext): Promise<WorkerRunResult> {
+        trace.push({
+          provider: 'codex',
+          depth: request.dispatch?.depth,
+          canDispatch: Boolean(ctx.dispatchPeer),
+          hasRootIntent: ctx.renderedPrompt.includes('原始用户意图：完成过夜实验复核'),
+        });
+        if (ctx.dispatchPeer) {
+          await ctx.dispatchPeer({ peer: 'claude-vps', instruction: '请 Claude 复核最终结果并汇总给用户' });
+        }
+        return { finalText: '补测完成并交回 Claude', exitCode: 0 };
+      },
+    };
+
+    const orchestrator = new HarnessOrchestrator(store, [claude, gemini, codex]);
+    orchestrator.on('event', (ev: NormalizedEvent) => events.push(ev));
+    const ws = store.createWorkspace({ name: 'ChainRepo', rootPath: repoDir });
+    const task = store.createTask(ws.id, 'Chain');
+
+    await orchestrator.startRun({
+      workspaceId: ws.id,
+      taskId: task.id,
+      provider: 'claude-vps',
+      permission: 'full-auto',
+      sessionStrategy: 'fresh',
+      userMessage: '原始用户意图：完成过夜实验复核',
+      requireStructuredHandoff: false,
+    });
+
+    await waitUntil(() => trace.length === 4, 5000);
+    await waitUntil(() => events.filter((e) => e.type === 'run.completed').length === 4, 5000);
+
+    expect(trace).toEqual([
+      { provider: 'claude', depth: 0, canDispatch: true, hasRootIntent: true },
+      { provider: 'gemini', depth: 1, canDispatch: true, hasRootIntent: true },
+      { provider: 'codex', depth: 2, canDispatch: true, hasRootIntent: true },
+      { provider: 'claude', depth: 3, canDispatch: false, hasRootIntent: true },
+    ]);
   });
 });

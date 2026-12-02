@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   ExternalLink,
+  FileSpreadsheet,
   FileText,
   Film,
   Globe,
@@ -91,6 +92,10 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
         return <ImageIcon className="h-3.5 w-3.5 text-emerald-400" />;
       case 'pptx':
         return <Presentation className="h-3.5 w-3.5 text-amber-400" />;
+      case 'docx':
+        return <FileText className="h-3.5 w-3.5 text-[#3B82F6]" />;
+      case 'xlsx':
+        return <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-400" />;
       default:
         return <FileText className="h-3.5 w-3.5 text-[#E07A57]" />;
     }
@@ -124,13 +129,23 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
           >
             <RefreshCw className="h-3.5 w-3.5" />
           </button>
+          {activeBrowserUrl && (
+            <button
+              type="button"
+              onClick={() => void openExternalPath(activeBrowserUrl)}
+              title="在系统默认浏览器中打开"
+              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] p-1.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+            </button>
+          )}
         </form>
 
         <form onSubmit={handleRegisterFile} className="flex items-center gap-1.5">
           <input
             value={manualPath}
             onChange={(e) => setManualPath(e.target.value)}
-            placeholder="挂载本地产物（slides.html / demo.mp4 / report.pdf / deck.pptx）"
+            placeholder="挂载本地产物（report.docx / report.pdf / deck.pptx / slides.html）"
             className="flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1 font-mono text-xs text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)] focus:border-[var(--accent)]"
           />
           <button
@@ -152,6 +167,7 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
                   key={art.id}
                   type="button"
                   onClick={() => onSelectArtifact(art)}
+                  title={art.localPath}
                   className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition ${
                     active
                       ? 'border-[var(--accent)] bg-[var(--accent-soft)] font-medium text-[var(--text-primary)]'
@@ -260,6 +276,52 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
                     >
                       <ExternalLink className="h-3.5 w-3.5" />
                       用本机 PowerPoint 打开
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {selectedArtifact.kind === 'docx' && (
+                <div className="flex h-full flex-col items-center justify-center p-8 text-center">
+                  <div className="prism-card max-w-sm rounded-2xl p-6">
+                    <FileText className="mx-auto mb-3 h-10 w-10 text-[#3B82F6]" />
+                    <h4 className="text-sm font-semibold">{selectedArtifact.title}</h4>
+                    <p className="mt-1 break-all font-mono text-[11px] text-[var(--text-muted)]">
+                      {selectedArtifact.localPath}
+                    </p>
+                    <p className="mt-3 text-xs leading-relaxed text-[var(--text-secondary)]">
+                      可直接唤起本机 Word / WPS 文字打开编辑，或让 Agent 同步导出 PDF 在此面板直接预览。
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => void openExternalPath(selectedArtifact.localPath)}
+                      className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent-solid)] px-4 py-2 text-xs font-medium text-white hover:opacity-90"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      用本机 Word / WPS 打开
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {selectedArtifact.kind === 'xlsx' && (
+                <div className="flex h-full flex-col items-center justify-center p-8 text-center">
+                  <div className="prism-card max-w-sm rounded-2xl p-6">
+                    <FileSpreadsheet className="mx-auto mb-3 h-10 w-10 text-emerald-400" />
+                    <h4 className="text-sm font-semibold">{selectedArtifact.title}</h4>
+                    <p className="mt-1 break-all font-mono text-[11px] text-[var(--text-muted)]">
+                      {selectedArtifact.localPath}
+                    </p>
+                    <p className="mt-3 text-xs leading-relaxed text-[var(--text-secondary)]">
+                      可直接唤起本机 Excel / WPS 表格查看数据与公式。
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => void openExternalPath(selectedArtifact.localPath)}
+                      className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent-solid)] px-4 py-2 text-xs font-medium text-white hover:opacity-90"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      用本机 Excel / WPS 打开
                     </button>
                   </div>
                 </div>

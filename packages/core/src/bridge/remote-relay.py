@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Minimal zero-dependency MCP stdio-to-TCP relay injected onto VPS per SSH session.
-Bridges Claude CLI's stdio MCP transport to the reverse-forwarded local MyHarness MCP server.
+Bridges Claude CLI's stdio MCP transport to the reverse-forwarded local The Team MCP server.
 """
 import json
 import os

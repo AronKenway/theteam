@@ -8,7 +8,12 @@ import {
 } from '../src/adapters/codex-app-server.js';
 import { buildCodexArgs, createCodexStreamState, normalizeCodexEvent } from '../src/adapters/local-codex.js';
 import { createGeminiStreamState, normalizeGeminiEvent } from '../src/adapters/local-gemini.js';
-import { buildRemoteClaudeLaunch, createClaudeStreamState, normalizeClaudeEvent } from '../src/adapters/vps-claude.js';
+import {
+  buildRemoteClaudeLaunch,
+  createClaudeStreamState,
+  diagnoseVpsBridgeFailure,
+  normalizeClaudeEvent,
+} from '../src/adapters/vps-claude.js';
 import { computeCodexDisabledMcpNames } from '../src/runtime/mcp-registry.js';
 
 describe('Adapter Event Normalizers', () => {
@@ -391,5 +396,51 @@ describe('Adapter Event Normalizers', () => {
     expect(accountQuota?.resetCredits).toHaveLength(1);
     expect(accountQuota?.resetCredits?.[0]?.id).toBe('RateLimitResetCredit_test_1');
     expect(accountQuota?.resetCredits?.[0]?.title).toBe('Full reset (Weekly + 5 hr)');
+  });
+
+  it('captures MCP bridge status on Claude init and diagnoses common handshake failures', () => {
+    const events: NormalizedEvent[] = [];
+    const state = createClaudeStreamState();
+    normalizeClaudeEvent(
+      {
+        type: 'system',
+        subtype: 'init',
+        session_id: 'cld_mcp_fail',
+        mcp_servers: [{ name: 'myharness', status: 'failed' }],
+      },
+      'r-mcp',
+      state,
+      (e) => events.push(e),
+    );
+    expect(state.mcpBridgeStatus).toBe('failed');
+    expect(events.some((e) => e.type === 'thinking.delta' && e.delta.includes('The Team 本地工作区 MCP 桥接握手未成功'))).toBe(true);
+
+    expect(
+      diagnoseVpsBridgeFailure({
+        stderrLines: ['Warning: remote port forwarding failed for listen port 45123'],
+      }),
+    ).toContain('AllowTcpForwarding');
+
+    expect(
+      diagnoseVpsBridgeFailure({
+        stderrLines: ['sh: 1: python3: not found'],
+      }),
+    ).toContain('python3');
+
+    expect(
+      diagnoseVpsBridgeFailure({
+        stderrLines: [],
+        mcpBridgeStatus: 'failed',
+        bridgeStats: { connections: 0, authenticated: 0, authRejected: 0 },
+      }),
+    ).toContain('本机未收到来自 VPS 的有效桥接握手连接');
+
+    expect(
+      diagnoseVpsBridgeFailure({
+        stderrLines: [],
+        mcpBridgeStatus: 'connected',
+        bridgeStats: { connections: 1, authenticated: 1, authRejected: 0 },
+      }),
+    ).toBeNull();
   });
 });

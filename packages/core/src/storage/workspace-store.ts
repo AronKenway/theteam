@@ -25,6 +25,7 @@ import type {
 } from '@theteam/shared';
 import { DEFAULT_RESEARCH_STAGES, wouldCreateCycle } from '../research/research-graph.js';
 import { removeManagedSshKey } from '../bridge/ssh-key-manager.js';
+import { normalizeArtifactPathKey } from '../runtime/artifact-detector.js';
 import { SecretBox } from './secret-box.js';
 
 export function getDefaultAppDataDir(): string {
@@ -1286,29 +1287,76 @@ export class HarnessStore {
 
   // ---- Artifacts ----
 
-  saveArtifact(item: ArtifactItem): void {
+  saveArtifact(item: ArtifactItem): ArtifactItem {
+    const targetKey = normalizeArtifactPathKey(item.localPath);
+    const existingRows = this.db
+      .prepare('SELECT id, local_path FROM artifacts WHERE workspace_id = ? ORDER BY created_at DESC')
+      .all(item.workspaceId) as Array<{ id: string; local_path: string }>;
+
+    const matchingIds = existingRows
+      .filter((r) => normalizeArtifactPathKey(r.local_path) === targetKey)
+      .map((r) => r.id);
+
+    const canonicalId = matchingIds[0] ?? item.id;
+    const staleIds = matchingIds.slice(1);
+    for (const staleId of staleIds) {
+      this.db.prepare('DELETE FROM artifacts WHERE id = ?').run(staleId);
+    }
+
+    const saved: ArtifactItem = {
+      ...item,
+      id: canonicalId,
+      localPath: path.resolve(item.localPath),
+    };
+
     this.db
       .prepare(
         `INSERT OR REPLACE INTO artifacts (id, run_id, workspace_id, kind, title, local_path, mime_type, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
-        item.id,
-        item.runId,
-        item.workspaceId,
-        item.kind,
-        item.title,
-        item.localPath,
-        item.mimeType,
-        item.createdAt,
+        saved.id,
+        saved.runId,
+        saved.workspaceId,
+        saved.kind,
+        saved.title,
+        saved.localPath,
+        saved.mimeType,
+        saved.createdAt,
       );
+
+    return saved;
   }
 
   listArtifacts(workspaceId: string): ArtifactItem[] {
     const rows = this.db
       .prepare('SELECT * FROM artifacts WHERE workspace_id = ? ORDER BY created_at DESC')
       .all(workspaceId) as Record<string, unknown>[];
-    return rows.map(rowToArtifact);
+
+    const seen = new Set<string>();
+    const deduped: ArtifactItem[] = [];
+    const staleIds: string[] = [];
+
+    for (const row of rows) {
+      const art = rowToArtifact(row);
+      const key = normalizeArtifactPathKey(art.localPath);
+      if (seen.has(key)) {
+        staleIds.push(art.id);
+        continue;
+      }
+      seen.add(key);
+      deduped.push(art);
+    }
+
+    // Lazily prune legacy duplicate rows so historical duplicates disappear automatically
+    if (staleIds.length > 0) {
+      const del = this.db.prepare('DELETE FROM artifacts WHERE id = ?');
+      for (const staleId of staleIds) {
+        del.run(staleId);
+      }
+    }
+
+    return deduped;
   }
 
   // ---- Provider Quotas ----

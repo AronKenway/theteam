@@ -36,7 +36,7 @@ import type {
   VpsProfile,
   WorkspaceConfig,
 } from '@theteam/shared';
-import { daemonApi } from '../lib/api';
+import { daemonApi, exitDesktopApp, openExternalPath, type AppUpdateInfo, type AppUpdateProgress } from '../lib/api';
 import {
   clampEffortForModel,
   EFFORT_META,
@@ -246,6 +246,64 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [newSkillDesc, setNewSkillDesc] = useState('');
   const [newSkillBody, setNewSkillBody] = useState('');
   const [savingSkill, setSavingSkill] = useState(false);
+
+  // App Version & One-Click Updater state
+  const [appVersion, setAppVersion] = useState<string>('');
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<AppUpdateProgress | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    daemonApi
+      .getAppVersion()
+      .then((res) => setAppVersion(res.version))
+      .catch(() => {});
+  }, [open]);
+
+  useEffect(() => {
+    if (!updateProgress || (updateProgress.state !== 'downloading' && updateProgress.state !== 'launching')) {
+      return;
+    }
+    const timer = setInterval(() => {
+      daemonApi
+        .getAppUpdateStatus()
+        .then((st) => {
+          setUpdateProgress(st);
+          if (st.state === 'launched') {
+            setTimeout(() => void exitDesktopApp(), 1200);
+          }
+        })
+        .catch(() => {});
+    }, 350);
+    return () => clearInterval(timer);
+  }, [updateProgress?.state]);
+
+  const handleCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    setUpdateError(null);
+    try {
+      const info = await daemonApi.checkAppUpdate();
+      setUpdateInfo(info);
+      setAppVersion(info.currentVersion);
+    } catch (err) {
+      setUpdateError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleStartInstallUpdate = async () => {
+    if (!updateInfo?.downloadUrl || !updateInfo?.assetName) return;
+    setUpdateError(null);
+    try {
+      const progress = await daemonApi.installAppUpdate(updateInfo.downloadUrl, updateInfo.assetName);
+      setUpdateProgress(progress);
+    } catch (err) {
+      setUpdateError(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   const loadMcps = useCallback(async () => {
     setMcpLoading(true);
@@ -642,6 +700,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             {/* ==================== TAB 1.5: PERSONAL PROFILE ==================== */}
             {activeTab === 'profile' && (
+              <>
               <form onSubmit={handleProfileSubmit} className="space-y-5">
                 <section>
                   <h3 className="mb-3 text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
@@ -829,6 +888,133 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 </section>
               </form>
+              <section className="mt-5">
+                <div className="mb-3 flex items-center justify-between">
+                  <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                    <Download className="h-3.5 w-3.5 text-[var(--accent)]" />
+                    软件版本与一键更新
+                  </h3>
+                  <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
+                    当前版本 v{appVersion || '...'}
+                  </span>
+                </div>
+                <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="space-y-0.5">
+                      <div className="font-medium text-[var(--text-primary)]">
+                        奇迹小组 · The Team（Windows x64）
+                      </div>
+                      <div className="text-[11px] text-[var(--text-muted)]">
+                        自动对接官方 GitHub Releases，支持一键下载并覆盖安装，本地对话与配置 100% 保留。
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={checkingUpdate || updateProgress?.state === 'downloading'}
+                      onClick={() => void handleCheckUpdate()}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-hover)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition hover:border-[var(--border-strong)] disabled:opacity-50"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${checkingUpdate ? 'animate-spin' : ''}`} />
+                      {checkingUpdate ? '检查中...' : '检查更新'}
+                    </button>
+                  </div>
+
+                  {updateError && (
+                    <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-300">
+                      {updateError}
+                    </div>
+                  )}
+
+                  {updateInfo && !updateInfo.hasUpdate && (
+                    <div className="flex items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-300">
+                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                      <span>当前已是最新版本（v{updateInfo.currentVersion}）</span>
+                    </div>
+                  )}
+
+                  {updateInfo && updateInfo.hasUpdate && (
+                    <div className="space-y-2.5 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent-soft)] p-3.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-solid)] px-2 py-0.5 font-mono text-[10px] font-semibold text-white">
+                            NEW v{updateInfo.latestVersion}
+                          </span>
+                          <span className="font-semibold text-[var(--text-primary)]">
+                            {updateInfo.releaseName}
+                          </span>
+                          {updateInfo.assetSize ? (
+                            <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                              {(updateInfo.assetSize / (1024 * 1024)).toFixed(1)} MB
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => void openExternalPath(updateInfo.releaseUrl)}
+                            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                          >
+                            查看 Release
+                          </button>
+                          {updateInfo.downloadUrl && (
+                            <button
+                              type="button"
+                              disabled={
+                                updateProgress?.state === 'downloading' ||
+                                updateProgress?.state === 'launching' ||
+                                updateProgress?.state === 'launched'
+                              }
+                              onClick={() => void handleStartInstallUpdate()}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-solid)] px-3 py-1 text-[11px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
+                            >
+                              {updateProgress?.state === 'downloading' || updateProgress?.state === 'launching' ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Download className="h-3.5 w-3.5" />
+                              )}
+                              {updateProgress?.state === 'downloading'
+                                ? `下载中 ${updateProgress.percent}%`
+                                : updateProgress?.state === 'launching'
+                                  ? '正在启动安装程序...'
+                                  : updateProgress?.state === 'launched'
+                                    ? '安装程序已启动'
+                                    : '一键下载并安装'}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {updateProgress && (updateProgress.state === 'downloading' || updateProgress.state === 'launching' || updateProgress.state === 'launched') && (
+                        <div className="space-y-1">
+                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-canvas)]">
+                            <div
+                              className="h-full rounded-full bg-[var(--accent-solid)] transition-all duration-300"
+                              style={{ width: `${Math.max(4, updateProgress.percent)}%` }}
+                            />
+                          </div>
+                          <div className="flex items-center justify-between font-mono text-[10px] text-[var(--text-secondary)]">
+                            <span>
+                              {updateProgress.state === 'launched'
+                                ? '安装向导已启动，正在退出当前窗口以便完成覆盖更新...'
+                                : updateProgress.state === 'launching'
+                                  ? '下载完成，正在唤起安装程序...'
+                                  : `已下载 ${(updateProgress.bytesDownloaded / (1024 * 1024)).toFixed(1)} MB${updateProgress.totalBytes > 0 ? ` / ${(updateProgress.totalBytes / (1024 * 1024)).toFixed(1)} MB` : ''}`}
+                            </span>
+                            <span>{updateProgress.percent}%</span>
+                          </div>
+                        </div>
+                      )}
+
+                      {updateProgress?.state === 'error' && updateProgress.error && (
+                        <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300">
+                          下载或启动失败：{updateProgress.error}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </section>
+              </>
             )}
 
             {/* ==================== TAB 2: MODELS & CONNECTIONS ==================== */}

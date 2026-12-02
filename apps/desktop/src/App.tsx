@@ -63,6 +63,10 @@ import { ResearchNodeEditor, type ResearchNodeEditorMode } from './components/Re
 
 type RightTab = 'context' | 'artifacts';
 
+function isSameArtifact(a: ArtifactItem, b: ArtifactItem): boolean {
+  return a.id === b.id || a.localPath.toLowerCase() === b.localPath.toLowerCase();
+}
+
 /**
  * Replays persisted `run_events` back into a `LiveRunView` so switching conversations or refreshing
  * never loses in-flight thinking streams, intermediate text, tool call timelines, or pending approvals.
@@ -119,7 +123,7 @@ function hydrateRunFromEvents(record: RunRecord, events: NormalizedEvent[]): Liv
         );
         break;
       case 'artifact.detected':
-        if (!view.artifacts.some((a) => a.id === ev.artifact.id)) {
+        if (!view.artifacts.some((a) => isSameArtifact(a, ev.artifact))) {
           view.artifacts.push(ev.artifact);
         }
         break;
@@ -841,10 +845,13 @@ export function App() {
                   ),
                 };
               case 'artifact.detected':
-                setArtifacts((arts) => [ev.artifact, ...arts.filter((a) => a.id !== ev.artifact.id)]);
+                setArtifacts((arts) => [ev.artifact, ...arts.filter((a) => !isSameArtifact(a, ev.artifact))]);
                 return {
                   ...item,
-                  artifacts: [...item.artifacts, ev.artifact],
+                  artifacts: [
+                    ...item.artifacts.filter((a) => !isSameArtifact(a, ev.artifact)),
+                    ev.artifact,
+                  ],
                 };
               case 'handoff.extracted':
                 void refreshContextPack();

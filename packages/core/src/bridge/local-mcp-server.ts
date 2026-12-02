@@ -159,7 +159,7 @@ const ALL_TOOLS: McpToolDef[] = [
   {
     name: 'peer_consult',
     description:
-      'Directly consult or debate with another local AI model inside MyHarness (codex-local = OpenAI Codex CLI, gemini-local = Google Antigravity/Gemini CLI) in read-only mode. Use this to ask for a second opinion, critique a design, review a diff, or resolve tricky bugs together.',
+      'Directly consult or debate with another local AI model inside The Team (codex-local = OpenAI Codex CLI, gemini-local = Google Antigravity/Gemini CLI) in read-only mode. Use this to ask for a second opinion, critique a design, review a diff, or resolve tricky bugs together.',
     readOnly: true,
     inputSchema: {
       type: 'object',
@@ -247,6 +247,8 @@ export class LocalMcpBridgeHandler {
   private shellApprovedForRun = false;
   private peerConsultCount = 0;
   private readonly dispatchedRunIds = new Set<string>();
+  private readonly rpcInFlight = new Map<string, Promise<JsonRpcResponse | null>>();
+  private readonly rpcCompleted = new Map<string, JsonRpcResponse | null>();
 
   constructor(private readonly ctx: McpBridgeContext) {
     this.mapper = new VirtualPathMapper(ctx.workspaceRoot);
@@ -269,7 +271,40 @@ export class LocalMcpBridgeHandler {
     }
 
     const id = msg.id ?? null;
+    const cacheKey = id !== null ? JSON.stringify([id, msg.method, msg.params ?? null]) : null;
+    if (cacheKey) {
+      if (this.rpcCompleted.has(cacheKey)) {
+        return this.rpcCompleted.get(cacheKey) ?? null;
+      }
+      const existing = this.rpcInFlight.get(cacheKey);
+      if (existing) {
+        return existing;
+      }
+    }
 
+    const work = this.executeJsonRpc(msg, id);
+    if (!cacheKey) {
+      return work;
+    }
+
+    this.rpcInFlight.set(cacheKey, work);
+    try {
+      const resp = await work;
+      this.rpcCompleted.set(cacheKey, resp);
+      if (this.rpcCompleted.size > 128) {
+        const oldestKey = this.rpcCompleted.keys().next().value;
+        if (oldestKey !== undefined) this.rpcCompleted.delete(oldestKey);
+      }
+      return resp;
+    } finally {
+      this.rpcInFlight.delete(cacheKey);
+    }
+  }
+
+  private async executeJsonRpc(
+    msg: JsonRpcRequest,
+    id: string | number | null,
+  ): Promise<JsonRpcResponse | null> {
     try {
       if (msg.method === 'initialize') {
         return {

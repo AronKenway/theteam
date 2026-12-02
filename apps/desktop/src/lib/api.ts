@@ -115,6 +115,43 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
+export interface AppUpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseName: string;
+  releaseNotes: string;
+  releaseUrl: string;
+  publishedAt?: string;
+  downloadUrl?: string;
+  assetName?: string;
+  assetSize?: number;
+  checkedAt: string;
+}
+
+export interface AppUpdateProgress {
+  state: 'idle' | 'downloading' | 'launching' | 'launched' | 'error';
+  percent: number;
+  bytesDownloaded: number;
+  totalBytes: number;
+  assetName?: string;
+  installerPath?: string;
+  error?: string;
+}
+
+export async function exitDesktopApp(): Promise<void> {
+  const tauri = (
+    window as unknown as { __TAURI__?: { core?: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } } }
+  ).__TAURI__;
+  if (typeof window !== 'undefined' && tauri?.core?.invoke) {
+    try {
+      await tauri.core.invoke('exit_app');
+    } catch {
+      // ignore if outside Tauri
+    }
+  }
+}
+
 export const daemonApi = {
   health: () => apiFetch<{ ok: boolean; pid: number; dataDir: string }>('/api/health'),
 
@@ -375,6 +412,16 @@ export const daemonApi = {
       method: 'POST',
       body: JSON.stringify({}),
     }),
+  syncTaskDoc: (taskId: string, target: 'spec' | 'memory', provider?: ProviderId) =>
+    apiFetch<{
+      target: 'spec' | 'memory';
+      provider: ProviderId;
+      content: string;
+      docs: { spec: string; memory: string; handoff: string };
+    }>(`/api/tasks/${encodeURIComponent(taskId)}/sync-doc`, {
+      method: 'POST',
+      body: JSON.stringify({ target, ...(provider ? { provider } : {}) }),
+    }),
 
   // Runs (supports paginated lazy loading for long conversations)
   listRuns: (taskId: string, options?: { limit?: number; beforeSeq?: number }) => {
@@ -418,6 +465,16 @@ export const daemonApi = {
     apiFetch<{ ok: boolean }>(`/api/approvals/${encodeURIComponent(approvalId)}/resolve`, {
       method: 'POST',
       body: JSON.stringify({ decision }),
+    }),
+
+  // App Version & Updater
+  getAppVersion: () => apiFetch<{ version: string }>('/api/app/version'),
+  checkAppUpdate: () => apiFetch<AppUpdateInfo>('/api/app/update-check'),
+  getAppUpdateStatus: () => apiFetch<AppUpdateProgress>('/api/app/update-status'),
+  installAppUpdate: (downloadUrl: string, assetName: string) =>
+    apiFetch<AppUpdateProgress>('/api/app/update-install', {
+      method: 'POST',
+      body: JSON.stringify({ downloadUrl, assetName }),
     }),
 
   // Artifacts

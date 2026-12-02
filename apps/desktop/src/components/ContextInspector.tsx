@@ -56,6 +56,8 @@ export const ContextInspector: React.FC<ContextInspectorProps> = ({
   const [showFilePicker, setShowFilePicker] = useState(false);
   const [showRenderedPreview, setShowRenderedPreview] = useState(false);
   const [redistilling, setRedistilling] = useState(false);
+  const [syncingDoc, setSyncingDoc] = useState<'spec' | 'memory' | null>(null);
+  const [syncNotice, setSyncNotice] = useState<{ tone: 'success' | 'error'; text: string } | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -72,6 +74,24 @@ export const ContextInspector: React.FC<ContextInspectorProps> = ({
       active = false;
     };
   }, [task.id, task.updatedAt]);
+
+  // Keep spec/memory/handoff editor fresh when switching doc tabs or after live handoff.extracted refreshes contextPack
+  useEffect(() => {
+    if (dirty) return;
+    if (tab !== 'spec' && tab !== 'memory' && tab !== 'handoff') return;
+    let active = true;
+    daemonApi
+      .readTaskDocs(task.id)
+      .then((res) => {
+        if (active) {
+          setDocs(res.docs);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [task.id, tab, contextPack, dirty]);
 
   useEffect(() => {
     if (tab === 'diff') {
@@ -109,6 +129,28 @@ export const ContextInspector: React.FC<ContextInspectorProps> = ({
       await onRedistillHandoff();
     } finally {
       setRedistilling(false);
+    }
+  };
+
+  const handleSyncDoc = async (target: 'spec' | 'memory') => {
+    setSyncingDoc(target);
+    setSyncNotice(null);
+    try {
+      const res = await daemonApi.syncTaskDoc(task.id, target);
+      setDocs(res.docs);
+      setDirty(false);
+      await onRefreshPack();
+      setSyncNotice({
+        tone: 'success',
+        text: `已根据最新 Handoff 与对话进度同步更新 ${target}.md（静默只读，未影响活跃会话缓存），可继续手动微调。`,
+      });
+    } catch (err) {
+      setSyncNotice({
+        tone: 'error',
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setSyncingDoc(null);
     }
   };
 
@@ -320,6 +362,18 @@ export const ContextInspector: React.FC<ContextInspectorProps> = ({
                     : 'handoff.md · 自动归档交接摘要'}
               </span>
               <div className="flex items-center gap-1.5">
+                {(tab === 'spec' || tab === 'memory') && (
+                  <button
+                    type="button"
+                    disabled={syncingDoc !== null || saving}
+                    onClick={() => void handleSyncDoc(tab)}
+                    title="按最新 Handoff 与近期对话静默提炼更新（不写聊天记录、不破坏活跃缓存）"
+                    className="inline-flex items-center gap-1 rounded-lg border border-[#9B72CB]/40 bg-[#9B72CB]/15 px-2.5 py-1 text-[11px] font-medium text-[#C4A6EC] hover:bg-[#9B72CB]/25 disabled:opacity-50"
+                  >
+                    <Sparkles className="h-3 w-3" />
+                    {syncingDoc === tab ? 'AI 同步中...' : 'AI 同步更新'}
+                  </button>
+                )}
                 {tab === 'handoff' && (
                   <button
                     type="button"
@@ -342,6 +396,17 @@ export const ContextInspector: React.FC<ContextInspectorProps> = ({
                 </button>
               </div>
             </div>
+            {syncNotice && (tab === 'spec' || tab === 'memory') && (
+              <div
+                className={`rounded-lg px-2.5 py-1.5 text-[11px] ${
+                  syncNotice.tone === 'success'
+                    ? 'border border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                    : 'border border-rose-500/30 bg-rose-500/10 text-rose-300'
+                }`}
+              >
+                {syncNotice.text}
+              </div>
+            )}
             <textarea
               value={docs[tab]}
               onChange={(e) => {

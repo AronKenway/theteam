@@ -35,6 +35,12 @@ import {
 import { normalizeStoredQuota, readAgyLocalQuota, readCodexLocalQuota } from '../runtime/quota-reader.js';
 import { sharedCodexAppServer } from '../adapters/codex-app-server.js';
 import { provisionManagedSshKey } from '../bridge/ssh-key-manager.js';
+import {
+  checkForAppUpdate,
+  getAppUpdateProgress,
+  getCurrentAppVersion,
+  startDownloadAndInstallUpdate,
+} from '../runtime/updater.js';
 
 export interface DaemonServerOptions {
   host?: string;
@@ -91,6 +97,26 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
       // Health
       if (method === 'GET' && pathname === '/api/health') {
         return sendJson(res, 200, { ok: true, pid: process.pid, dataDir: orchestrator.store.dataDir });
+      }
+
+      // App version & one-click GitHub Releases updater
+      if (method === 'GET' && pathname === '/api/app/version') {
+        return sendJson(res, 200, { version: getCurrentAppVersion() });
+      }
+      if (method === 'GET' && pathname === '/api/app/update-check') {
+        const info = await checkForAppUpdate();
+        return sendJson(res, 200, info);
+      }
+      if (method === 'GET' && pathname === '/api/app/update-status') {
+        return sendJson(res, 200, getAppUpdateProgress());
+      }
+      if (method === 'POST' && pathname === '/api/app/update-install') {
+        const body = await readJsonBody<{ downloadUrl?: string; assetName?: string }>(req);
+        if (!body.downloadUrl || !body.assetName) {
+          return sendJson(res, 400, { error: 'Missing downloadUrl or assetName' });
+        }
+        const progress = startDownloadAndInstallUpdate(body.downloadUrl, body.assetName);
+        return sendJson(res, 202, progress);
       }
 
       // Native OS folder picker fallback (works in browser preview as well as Tauri)
@@ -416,8 +442,8 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
           : path.resolve(ws.rootPath, body.localPath.replace(/^\/workspace\/?/, ''));
         const item = detectArtifactFromPath(resolved, 'manual', wsId);
         if (!item) return sendJson(res, 400, { error: 'Unsupported or missing artifact file' });
-        orchestrator.store.saveArtifact(item);
-        return sendJson(res, 201, { artifact: item });
+        const saved = orchestrator.store.saveArtifact(item);
+        return sendJson(res, 201, { artifact: saved });
       }
 
       // Tasks
@@ -718,6 +744,17 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         if (!task) return sendJson(res, 404, { error: 'Task not found' });
         const run = await orchestrator.redistillHandoff(task.workspaceId, taskId);
         return sendJson(res, 202, { run });
+      }
+
+      const taskSyncDocMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/sync-doc$/);
+      if (method === 'POST' && taskSyncDocMatch) {
+        const taskId = decodeURIComponent(taskSyncDocMatch[1]);
+        const task = orchestrator.store.getTask(taskId);
+        if (!task) return sendJson(res, 404, { error: 'Task not found' });
+        const body = await readJsonBody<{ target?: 'spec' | 'memory'; provider?: ProviderId }>(req);
+        const target = body.target === 'memory' ? 'memory' : 'spec';
+        const result = await orchestrator.syncTaskDoc(task.workspaceId, taskId, target, body.provider);
+        return sendJson(res, 200, result);
       }
 
       // Conversation Rewind (Edit & Re-send), Branch From Here, and Single-Run Retract

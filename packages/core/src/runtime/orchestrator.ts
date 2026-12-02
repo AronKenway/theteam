@@ -91,6 +91,38 @@ const PROVIDER_DISPLAY: Record<ProviderId, string> = {
   'gemini-local': 'Antigravity/Gemini (本地)',
 };
 
+const DOC_SYNC_START = '<!-- THETEAM_DOC_START -->';
+const DOC_SYNC_END = '<!-- THETEAM_DOC_END -->';
+const DEFAULT_MAX_DISPATCH_DEPTH = 3;
+const DEFAULT_MAX_CHAIN_DISPATCHES = 4;
+
+interface DispatchChainState {
+  chainId: string;
+  rootUserIntent: string;
+  maxDepth: number;
+  maxDispatches: number;
+  totalDispatches: number;
+  aborted: boolean;
+}
+
+function extractSyncedDocMarkdown(raw: string): string | null {
+  const start = raw.indexOf(DOC_SYNC_START);
+  const end = start >= 0 ? raw.indexOf(DOC_SYNC_END, start + DOC_SYNC_START.length) : -1;
+  if (start >= 0 && end > start) {
+    const inner = raw.slice(start + DOC_SYNC_START.length, end).trim();
+    return inner || null;
+  }
+  const stripped = raw
+    .trim()
+    .replace(/^```(?:markdown|md)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  if (stripped.startsWith('#') && stripped.length >= 20) {
+    return stripped;
+  }
+  return null;
+}
+
 export class HarnessOrchestrator extends EventEmitter {
   readonly store: HarnessStore;
   readonly context: ContextEngine;
@@ -99,6 +131,7 @@ export class HarnessOrchestrator extends EventEmitter {
   readonly approvals = new ApprovalGate();
   private readonly adapters: Map<ProviderId, WorkerAdapter>;
   private readonly activeControllers = new Map<string, AbortController>();
+  private readonly runDispatchChains = new Map<string, DispatchChainState>();
 
   constructor(store?: HarnessStore, adapters?: WorkerAdapter[]) {
     super();
@@ -216,6 +249,183 @@ export class HarnessOrchestrator extends EventEmitter {
   }
 
   /**
+   * Manually triggered, silent read-only AI sync for `spec.md` or `memory.md`.
+   * Runs completely off-thread (never writes a chat bubble or mutates any provider session)
+   * so active Prompt Caching stays 100% intact until the user intentionally refreshes the static prefix.
+   */
+  async syncTaskDoc(
+    workspaceId: string,
+    taskId: string,
+    target: 'spec' | 'memory',
+    preferredProvider?: ProviderId,
+  ): Promise<{ target: 'spec' | 'memory'; provider: ProviderId; content: string; docs: { spec: string; memory: string; handoff: string } }> {
+    const ws = this.store.getWorkspace(workspaceId);
+    const task = this.store.getTask(taskId);
+    if (!ws || !task) throw new Error('工作区或对话不存在');
+
+    const vpsProfile = ws.vpsProfileId ? this.store.getVpsProfile(ws.vpsProfileId) ?? undefined : undefined;
+    const vpsPassword = vpsProfile ? this.store.getVpsProfilePassword(vpsProfile.id) : null;
+
+    const candidates: ProviderId[] = [];
+    if (preferredProvider) candidates.push(preferredProvider);
+    for (const p of ['gemini-local', 'codex-local', 'claude-vps'] as ProviderId[]) {
+      if (!candidates.includes(p)) candidates.push(p);
+    }
+
+    let chosenProvider: ProviderId | null = null;
+    let chosenAdapter: WorkerAdapter | null = null;
+    for (const p of candidates) {
+      const adapter = this.adapters.get(p);
+      if (!adapter) continue;
+      if (p === 'claude-vps' && !vpsProfile) continue;
+      try {
+        const health = await adapter.checkHealth(vpsProfile, vpsPassword);
+        if (health.available) {
+          chosenProvider = p;
+          chosenAdapter = adapter;
+          break;
+        }
+      } catch {
+        // try next candidate
+      }
+    }
+    if (!chosenProvider || !chosenAdapter) {
+      throw new Error('当前没有可用的模型来执行 AI 同步更新，请先确认本地 Gemini/Codex 或 VPS Claude 已连通。');
+    }
+
+    const docs = this.store.readTaskDocs(taskId);
+    let handoffLogTail = '';
+    try {
+      const logPath = path.join(path.dirname(task.handoffPath), 'handoff-log.md');
+      if (fs.existsSync(logPath)) {
+        const fullLog = fs.readFileSync(logPath, 'utf8');
+        handoffLogTail = fullLog.slice(-6000);
+      }
+    } catch {
+      // ignore missing log
+    }
+
+    const recentRuns = this.store
+      .listRuns(taskId)
+      .filter((r) => r.status === 'completed')
+      .slice(-6);
+    const runDigest = recentRuns
+      .map(
+        (r) =>
+          `### [${PROVIDER_DISPLAY[r.provider]}]\nUser: ${r.userMessage.slice(0, 300)}\nAssistant:\n${r.finalText.slice(0, 1200)}`,
+      )
+      .join('\n\n')
+      .slice(0, 12000);
+
+    const prompt =
+      target === 'spec'
+        ? [
+            '你正在为「奇迹小组 · The Team」同步更新当前对话的静态任务规格书 `spec.md`。',
+            '注意：`spec.md` 作为低频静态缓存前缀注入给所有模型，因此必须精炼、准确、聚焦当前最新阶段（建议 250~450 字）。',
+            '要求：',
+            '1. 保留核心总目标与不可违背的边界条件；',
+            '2. 把已经完成的旧阶段精简为 1~2 行「已完成里程碑」，把当前正在推进的最新阶段、核心问题与验收标准写清楚；',
+            '3. 只基于下方真实记录，不要编造任何未出现的文件名、参数或数值；',
+            '4. 严格把更新后的完整 Markdown 放在如下标记之间，不要输出任何额外解释：',
+            DOC_SYNC_START,
+            '# Task Spec: ...',
+            DOC_SYNC_END,
+            '',
+            '--- 当前旧版 spec.md ---',
+            docs.spec || '（空）',
+            '',
+            '--- 当前最新 handoff.md ---',
+            docs.handoff || '（空）',
+            '',
+            handoffLogTail ? `--- 近期 handoff-log.md 尾部 ---\n${handoffLogTail}\n` : '',
+            runDigest ? `--- 最近几轮对话摘要 ---\n${runDigest}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n')
+        : [
+            '你正在为「奇迹小组 · The Team」同步更新整个项目共享的长期记忆 `memory.md`。',
+            '注意：`memory.md` 会跨对话作为低频静态缓存前缀注入给所有模型，只保留长期有效的技术栈、目录结构、工具/环境约定、已拍板的长期规则与避坑记录（建议 400~800 字），不要写一次性过程日志。',
+            '要求：',
+            '1. 完整保留旧版 `memory.md` 中仍然有效的约定，不要无故丢失；',
+            '2. 合并近期新确立的长期决策、关键路径约定与已确认的避坑结论；',
+            '3. 只基于下方真实记录，不要编造任何内容；',
+            '4. 严格把更新后的完整 Markdown 放在如下标记之间，不要输出任何额外解释：',
+            DOC_SYNC_START,
+            `# Project Memory — ${ws.name}`,
+            DOC_SYNC_END,
+            '',
+            '--- 当前旧版 memory.md ---',
+            docs.memory || '（空）',
+            '',
+            '--- 当前最新 handoff.md ---',
+            docs.handoff || '（空）',
+            '',
+            handoffLogTail ? `--- 近期 handoff-log.md 尾部 ---\n${handoffLogTail}\n` : '',
+            runDigest ? `--- 最近几轮对话摘要 ---\n${runDigest}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n');
+
+    const abortController = new AbortController();
+    const timeout = setTimeout(() => abortController.abort(), 90000);
+    const dummyRunId = `doc-sync-${randomUUID()}`;
+
+    try {
+      const result = await chosenAdapter.run(
+        {
+          runId: dummyRunId,
+          workspaceId,
+          taskId,
+          provider: chosenProvider,
+          permission: 'read-only',
+          sessionStrategy: 'fresh',
+          userMessage: prompt,
+          contextPack: {
+            taskId,
+            items: [],
+            totalEstimatedTokens: 0,
+            renderedPromptPrefix: '',
+          },
+          requireStructuredHandoff: false,
+        },
+        {
+          workspace: ws,
+          vpsProfile,
+          vpsPassword,
+          renderedPrompt: prompt,
+          abortSignal: abortController.signal,
+          emit: () => {},
+          requestApproval: async () => 'deny',
+        },
+      );
+
+      if (result.exitCode !== 0 || !result.finalText.trim()) {
+        throw new Error(`AI 同步执行未完成（${PROVIDER_DISPLAY[chosenProvider]} exit=${result.exitCode}）`);
+      }
+
+      const extracted = extractSyncedDocMarkdown(result.finalText);
+      if (!extracted) {
+        throw new Error('模型未返回规范的 Markdown 文档内容，请重试。');
+      }
+
+      this.store.writeTaskDocs(
+        taskId,
+        target === 'spec' ? { spec: `${extracted}\n` } : { memory: `${extracted}\n` },
+      );
+      const updatedDocs = this.store.readTaskDocs(taskId);
+
+      return {
+        target,
+        provider: chosenProvider,
+        content: target === 'spec' ? updatedDocs.spec : updatedDocs.memory,
+        docs: updatedDocs,
+      };
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  /**
    * Research DAG: let a model read the node's conversation and draft either its conclusion card
    * or its tombstone (reason / evidence / reconsider-when). Runs read-only and fresh inside the
    * node's first bound conversation so the draft is visible in the timeline. The draft is written
@@ -301,6 +511,10 @@ export class HarnessOrchestrator extends EventEmitter {
   }
 
   abortRun(runId: string): boolean {
+    const chain = this.runDispatchChains.get(runId);
+    if (chain) {
+      chain.aborted = true;
+    }
     const ctrl = this.activeControllers.get(runId);
     if (ctrl) {
       ctrl.abort();
@@ -641,10 +855,32 @@ export class HarnessOrchestrator extends EventEmitter {
   /**
    * peer_dispatch: start a real run for another model in the same chat, with the parent's permission.
    * Fire-and-forget so the parent turn never blocks on long work; the run takes its own provider lane.
+   * Bounded by chain maxDepth (default 3) and maxDispatches (default 4) to prevent infinite loops.
    */
-  private async dispatchPeerInternal(parentRequest: RunRequest, req: PeerDispatchRequest): Promise<PeerDispatchResult> {
+  private async dispatchPeerInternal(
+    parentRequest: RunRequest,
+    req: PeerDispatchRequest,
+    chain: DispatchChainState,
+    parentDepth: number,
+  ): Promise<PeerDispatchResult> {
     if (req.peer === parentRequest.provider) throw new Error('A model cannot dispatch work to itself.');
     if (parentRequest.permission === 'read-only') throw new Error('Read-only runs cannot dispatch work.');
+    if (chain.aborted) {
+      throw new Error('当前多模型协作链已被用户停止，不再继续派发。');
+    }
+    const nextDepth = parentDepth + 1;
+    if (nextDepth > chain.maxDepth) {
+      throw new Error(
+        `已达到多模型协作链最大跳数上限 (${chain.maxDepth} 跳)，请直接向用户汇总结论，不再继续派发。`,
+      );
+    }
+    if (chain.totalDispatches >= chain.maxDispatches) {
+      throw new Error(
+        `已达到本次多模型协作链总派发上限 (${chain.maxDispatches} 次)，请直接向用户汇总结论，不再继续派发。`,
+      );
+    }
+    chain.totalDispatches += 1;
+
     const fromDisplay = PROVIDER_DISPLAY[parentRequest.provider];
     const { record, request, adapter, abortController } = await this.prepareRun(
       {
@@ -659,12 +895,19 @@ export class HarnessOrchestrator extends EventEmitter {
       {
         dispatch: {
           fromDisplay,
-          userIntent: parentRequest.userMessage.slice(0, 4000),
+          userIntent: chain.rootUserIntent,
           confirmed: false,
+          depth: nextDepth,
+          maxDepth: chain.maxDepth,
         },
       },
     );
-    void this.executeRun(request, adapter, abortController, { acquireLock: true, enablePeerConsult: false });
+    void this.executeRun(request, adapter, abortController, {
+      acquireLock: true,
+      enablePeerConsult: false,
+      dispatchChain: chain,
+      dispatchDepth: nextDepth,
+    });
     return { peer: req.peer, runId: record.id };
   }
 
@@ -699,6 +942,14 @@ export class HarnessOrchestrator extends EventEmitter {
     if (alreadyConfirmed) throw new Error('这条派发已经确认过了。');
 
     const concern = rec.finalText.replace(DISPATCH_NEEDS_CONFIRMATION_MARKER, '').trim();
+    const confirmedChain: DispatchChainState = {
+      chainId: randomUUID(),
+      rootUserIntent: parsed.instruction.slice(0, 4000),
+      maxDepth: DEFAULT_MAX_DISPATCH_DEPTH,
+      maxDispatches: DEFAULT_MAX_CHAIN_DISPATCHES,
+      totalDispatches: 1,
+      aborted: false,
+    };
     const { record, request, adapter, abortController } = await this.prepareRun(
       {
         workspaceId: rec.workspaceId,
@@ -711,9 +962,23 @@ export class HarnessOrchestrator extends EventEmitter {
         userMessage: confirmedMessage,
         requireStructuredHandoff: true,
       },
-      { dispatch: { fromDisplay: parsed.fromDisplay, userIntent: '', confirmed: true, priorConcern: concern } },
+      {
+        dispatch: {
+          fromDisplay: parsed.fromDisplay,
+          userIntent: '',
+          confirmed: true,
+          priorConcern: concern,
+          depth: 1,
+          maxDepth: confirmedChain.maxDepth,
+        },
+      },
     );
-    void this.executeRun(request, adapter, abortController, { acquireLock: true, enablePeerConsult: false });
+    void this.executeRun(request, adapter, abortController, {
+      acquireLock: true,
+      enablePeerConsult: false,
+      dispatchChain: confirmedChain,
+      dispatchDepth: 1,
+    });
     return record;
   }
 
@@ -844,13 +1109,36 @@ export class HarnessOrchestrator extends EventEmitter {
     request: RunRequest,
     adapter: WorkerAdapter,
     abortController: AbortController,
-    opts: { acquireLock: boolean; enablePeerConsult: boolean; persistSession?: boolean },
+    opts: {
+      acquireLock: boolean;
+      enablePeerConsult: boolean;
+      persistSession?: boolean;
+      dispatchChain?: DispatchChainState;
+      dispatchDepth?: number;
+    },
   ): Promise<{ ok: boolean; finalText: string; errorMessage?: string }> {
     // Per-(workspace, provider) lane so Claude, Gemini, and Codex run 100% in parallel
     // and never block each other; only back-to-back writes on the SAME provider serialize.
     const lockLane = `${request.workspaceId}::${request.provider}`;
     const lockMode = request.permission === 'read-only' ? 'read' : 'write';
     let release = () => {};
+
+    const dispatchDepth = opts.dispatchDepth ?? 0;
+    const dispatchChain: DispatchChainState | undefined =
+      opts.dispatchChain ??
+      (opts.enablePeerConsult && request.permission !== 'read-only'
+        ? {
+            chainId: randomUUID(),
+            rootUserIntent: request.userMessage.slice(0, 4000),
+            maxDepth: DEFAULT_MAX_DISPATCH_DEPTH,
+            maxDispatches: DEFAULT_MAX_CHAIN_DISPATCHES,
+            totalDispatches: 0,
+            aborted: false,
+          }
+        : undefined);
+    if (dispatchChain) {
+      this.runDispatchChains.set(request.runId, dispatchChain);
+    }
 
     try {
       if (opts.acquireLock) {
@@ -869,6 +1157,7 @@ export class HarnessOrchestrator extends EventEmitter {
 
       const ws = this.store.getWorkspace(request.workspaceId)!;
       const task = this.store.getTask(request.taskId)!;
+      const runStartedAtMs = Date.now();
       const vpsProfile = ws.vpsProfileId ? this.store.getVpsProfile(ws.vpsProfileId) ?? undefined : undefined;
       const vpsPassword = vpsProfile ? this.store.getVpsProfilePassword(vpsProfile.id) : null;
       const previousSessionId = task.providerSessions[request.provider];
@@ -934,6 +1223,12 @@ export class HarnessOrchestrator extends EventEmitter {
         .filter((m) => m.transport === 'http' && m.url)
         .map((m) => ({ name: m.name, url: m.url! }));
 
+      const canDispatchNext =
+        Boolean(dispatchChain) &&
+        !dispatchChain!.aborted &&
+        request.permission !== 'read-only' &&
+        dispatchDepth < dispatchChain!.maxDepth;
+
       const result = await adapter.run(request, {
         workspace: ws,
         attachmentsDir: this.store.getWorkspaceAttachmentsDir(ws.id),
@@ -949,14 +1244,15 @@ export class HarnessOrchestrator extends EventEmitter {
         consultPeer: opts.enablePeerConsult
           ? (peerReq) => this.consultPeerInternal(request, peerReq, abortController.signal)
           : undefined,
-        // Only top-level user runs may dispatch; dispatched/peer runs get neither tool, so depth is capped at 1.
-        dispatchPeer:
-          opts.enablePeerConsult && request.permission !== 'read-only'
-            ? (req) => this.dispatchPeerInternal(request, req)
-            : undefined,
-        getPeerRunStatus: opts.enablePeerConsult
-          ? (runId) => this.getPeerRunStatusInternal(request, runId)
+        // Bounded multi-hop relay: top-level and intermediate dispatched runs can hand off up to maxDepth (3)
+        // and maxDispatches (4) per chain, preventing infinite loops while letting models relay & review.
+        dispatchPeer: canDispatchNext
+          ? (req) => this.dispatchPeerInternal(request, req, dispatchChain!, dispatchDepth)
           : undefined,
+        getPeerRunStatus:
+          opts.enablePeerConsult || Boolean(dispatchChain)
+            ? (runId) => this.getPeerRunStatusInternal(request, runId)
+            : undefined,
       });
 
       const finalStatus = abortController.signal.aborted
@@ -988,17 +1284,21 @@ export class HarnessOrchestrator extends EventEmitter {
             ts: Date.now(),
           });
         }
+      }
 
-        const artifacts = scanTextForArtifacts(
-          result.finalText,
-          ws.rootPath,
-          request.runId,
-          request.workspaceId,
-        );
-        for (const artifact of artifacts) {
-          this.store.saveArtifact(artifact);
-          emit({ type: 'artifact.detected', runId: request.runId, artifact, ts: Date.now() });
-        }
+      const artifacts = scanTextForArtifacts(
+        result.finalText || '',
+        ws.rootPath,
+        request.runId,
+        request.workspaceId,
+        {
+          runStartedAtMs,
+          includeModifiedWorkspaceFiles: request.permission !== 'read-only',
+        },
+      );
+      for (const artifact of artifacts) {
+        const saved = this.store.saveArtifact(artifact);
+        emit({ type: 'artifact.detected', runId: request.runId, artifact: saved, ts: Date.now() });
       }
 
       this.store.finishRunRecord(request.runId, {
@@ -1047,6 +1347,7 @@ export class HarnessOrchestrator extends EventEmitter {
       return { ok: false, finalText: '', errorMessage: wasAborted ? undefined : message };
     } finally {
       this.activeControllers.delete(request.runId);
+      this.runDispatchChains.delete(request.runId);
       release();
     }
   }

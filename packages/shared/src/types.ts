@@ -191,7 +191,14 @@ export interface RunRequest {
    * Set when another model dispatched this run via peer_dispatch. Unless `confirmed`, the executor
    * must first check the order against `userIntent` and ask the user instead of acting if it deviates.
    */
-  dispatch?: { fromDisplay: string; userIntent: string; confirmed: boolean; priorConcern?: string };
+  dispatch?: {
+    fromDisplay: string;
+    userIntent: string;
+    confirmed: boolean;
+    priorConcern?: string;
+    depth?: number;
+    maxDepth?: number;
+  };
 }
 
 export interface ApprovalRequest {
@@ -211,6 +218,8 @@ export type ArtifactKind =
   | 'html'
   | 'pdf'
   | 'pptx'
+  | 'docx'
+  | 'xlsx'
   | 'video'
   | 'image'
   | 'markdown'

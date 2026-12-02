@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import type { NormalizedEvent, ProviderHealth, RunRequest, VpsProfile } from '@theteam/shared';
 import { JsonLineParser } from './jsonl-parser.js';
@@ -8,6 +8,8 @@ import {
   buildSshBaseArgs,
   buildSshEnv,
   loadRemoteRelaySource,
+  loadRemoteSessionHostSource,
+  pickRemoteForwardPort,
   shellQuote,
   startLocalMcpTcpBridge,
 } from '../bridge/ssh-relay.js';
@@ -23,6 +25,7 @@ export interface ClaudeStreamState {
   sawStreamEvents: boolean;
   hadStructuredError: boolean;
   awaitingReconnectNotice?: boolean;
+  mcpBridgeStatus?: string;
   pendingBuiltinTools: Map<string, number>;
   inputTokens?: number;
   outputTokens?: number;
@@ -73,6 +76,22 @@ export function normalizeClaudeEvent(
   if (type === 'system' && raw.subtype === 'init') {
     const sid = typeof raw.session_id === 'string' ? raw.session_id : state.sessionId;
     if (sid) state.sessionId = sid;
+    if (Array.isArray(raw.mcp_servers)) {
+      const bridgeEntry = raw.mcp_servers.find(
+        (s) => s && typeof s === 'object' && (s as Record<string, unknown>).name === 'myharness',
+      ) as Record<string, unknown> | undefined;
+      if (bridgeEntry && typeof bridgeEntry.status === 'string') {
+        state.mcpBridgeStatus = bridgeEntry.status;
+        if (bridgeEntry.status !== 'connected') {
+          emit({
+            type: 'thinking.delta',
+            runId,
+            delta: `[警告] The Team 本地工作区 MCP 桥接握手未成功（状态: ${bridgeEntry.status}），本轮可能无法读写本地文件。\n`,
+            ts: now,
+          });
+        }
+      }
+    }
     if (state.awaitingReconnectNotice) {
       state.awaitingReconnectNotice = false;
       emit({
@@ -298,53 +317,51 @@ function wrapRemoteRunAs(runAsUser: string | undefined, innerScript: string): st
 }
 
 /**
- * Tiny zero-dependency Python 3 bootstrapper run on the VPS.
- * Reads one JSON payload from SSH stdin (so prompts of ANY size never hit Windows ENAMETOOLONG),
- * writes ephemeral relay.py / mcp.json / prompt.txt inside /tmp, runs claude with cwd=$HOME
- * and stdin=prompt.txt (avoiding variadic --mcp-config collisions & 3s stdin warning),
- * and cleans up temp files on exit.
+ * Minimal bootstrapper that executes the pure-memory VPS session host received
+ * over SSH stdin. Keeps Claude CLI and its MCP proxy alive across SSH drops
+ * without writing any persistent files to the VPS disk.
  */
-const REMOTE_BOOTSTRAP_PY = [
-  'import json, os, select, shutil, signal, subprocess, sys, tempfile, threading',
-  'payload = json.loads(sys.stdin.read())',
-  'tmp = tempfile.mkdtemp(prefix="myharness.")',
+const REMOTE_SESSION_LAUNCH_PY = [
+  'import json, sys',
+  'raw = sys.stdin.read()',
+  'p = json.loads(raw)',
+  'ns = {"__name__": "__main__", "__theteam_raw_payload__": raw}',
+  'exec(compile(p["hostScript"], "remote-session-host.py", "exec"), ns)',
+].join('\n');
+
+const REMOTE_SESSION_ATTACH_PY = [
+  'import json, socket, sys',
+  'p = json.loads(sys.stdin.read())',
+  's = socket.create_connection(("127.0.0.1", int(p["ctrlPort"])), timeout=10.0)',
+  'try: s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)',
+  'except Exception: pass',
+  's.settimeout(None)',
+  'req = {"cmd": "attach", "token": p["hostToken"], "fromSeq": int(p["fromSeq"]), "mcpPort": int(p["mcpPort"])}',
+  's.sendall((json.dumps(req) + "\\n").encode("utf-8"))',
+  'rf = s.makefile("rb", buffering=0)',
   'try:',
-  '    relay_path = os.path.join(tmp, "relay.py")',
-  '    mcp_path = os.path.join(tmp, "mcp.json")',
-  '    prompt_path = os.path.join(tmp, "prompt.txt")',
-  '    with open(relay_path, "w", encoding="utf-8") as f: f.write(payload["relay"])',
-  '    os.chmod(relay_path, 0o700)',
-  '    mcp_cfg = {"mcpServers": {"myharness": {"command": "python3", "args": ["-I", "-B", "-u", relay_path], "env": {"MYHARNESS_MCP_PORT": str(payload["remotePort"]), "MYHARNESS_MCP_TOKEN": payload["token"]}}}}',
-  '    for em in payload.get("extraHttpMcps") or []:',
-  '        ename = str(em.get("name") or "").strip()',
-  '        eurl = str(em.get("url") or "").strip()',
-  '        if ename and eurl and ename not in ("myharness", "workspace"):',
-  '            mcp_cfg["mcpServers"][ename] = {"type": "http", "url": eurl}',
-  '    with open(mcp_path, "w", encoding="utf-8") as f: json.dump(mcp_cfg, f)',
-  '    with open(prompt_path, "w", encoding="utf-8") as f: f.write(payload["prompt"])',
-  '    cmd = [payload["claudeBin"]] + payload["args"] + ["--strict-mcp-config", "--mcp-config", mcp_path, "--append-system-prompt", payload["systemAppend"]]',
-  '    home = os.environ.get("HOME", tmp)',
-  '    with open(prompt_path, "rb") as pin:',
-  '        p = subprocess.Popen(cmd, stdin=pin, cwd=home, start_new_session=True)',
-  '        def _kill_pg():',
-  '            try: os.killpg(p.pid, signal.SIGTERM)',
-  '            except Exception: pass',
-  '        def _watch_ssh():',
-  '            try:',
-  '                poller = select.poll()',
-  '                poller.register(sys.stdout.fileno(), select.POLLERR | select.POLLHUP | select.POLLNVAL)',
-  '                while p.poll() is None:',
-  '                    evs = poller.poll(1000)',
-  '                    if evs:',
-  '                        _kill_pg()',
-  '                        break',
-  '            except Exception:',
-  '                pass',
-  '        threading.Thread(target=_watch_ssh, daemon=True).start()',
-  '        rc = p.wait()',
-  '    raise SystemExit(rc)',
+  '    while True:',
+  '        line = rf.readline()',
+  '        if not line: break',
+  '        sys.stdout.buffer.write(line)',
+  '        sys.stdout.buffer.flush()',
+  'except BrokenPipeError:',
+  '    pass',
   'finally:',
-  '    shutil.rmtree(tmp, ignore_errors=True)',
+  '    s.close()',
+].join('\n');
+
+const REMOTE_SESSION_ABORT_PY = [
+  'import json, socket, sys',
+  'p = json.loads(sys.stdin.read())',
+  'try:',
+  '    s = socket.create_connection(("127.0.0.1", int(p["ctrlPort"])), timeout=5.0)',
+  '    s.sendall((json.dumps({"cmd": "abort", "token": p["hostToken"]}) + "\\n").encode("utf-8"))',
+  '    s.settimeout(3.0)',
+  '    s.recv(256)',
+  '    s.close()',
+  'except Exception:',
+  '    pass',
 ].join('\n');
 
 const TRANSIENT_SSH_DROP_RE =
@@ -354,6 +371,40 @@ export function isTransientSshDrop(exitCode: number, stderrLines: string[]): boo
   if (stderrLines.some((l) => TRANSIENT_SSH_DROP_RE.test(l))) return true;
   // OpenSSH exits 255 (or unsigned 32-bit -1 = 4294967295 on Windows) on transport disconnect
   return exitCode === 255 || exitCode === 4294967295 || exitCode === -1;
+}
+
+export function diagnoseVpsBridgeFailure(input: {
+  stderrLines: string[];
+  mcpBridgeStatus?: string;
+  bridgeStats?: { connections: number; authenticated: number; authRejected: number };
+}): string | null {
+  const joined = input.stderrLines.join('\n');
+
+  if (
+    /remote port forwarding failed|administratively prohibited|ExitOnForwardFailure|cannot listen to port/i.test(
+      joined,
+    )
+  ) {
+    return '本地工作区 MCP 桥接建立失败：VPS 拒绝了 SSH 反向端口转发。请检查 VPS 的 /etc/ssh/sshd_config 中 AllowTcpForwarding 是否为 yes 并重启 sshd 后重试。';
+  }
+
+  if (/python3:\s*(?:not found|command not found)|env:\s*['"]?python3['"]?:\s*No such file/i.test(joined)) {
+    return '本地工作区 MCP 桥接建立失败：VPS 缺少 python3 运行环境（工作区桥接中继依赖 python3）。请在 VPS 安装 python3 后重试。';
+  }
+
+  if (input.bridgeStats && input.bridgeStats.authRejected > 0 && input.bridgeStats.authenticated === 0) {
+    return '本地工作区 MCP 桥接握手失败：临时认证令牌校验未通过，请重新发起请求以重建隧道。';
+  }
+
+  if (input.mcpBridgeStatus && input.mcpBridgeStatus !== 'connected') {
+    const connNote =
+      input.bridgeStats && input.bridgeStats.authenticated === 0
+        ? '（本机未收到来自 VPS 的有效桥接握手连接）'
+        : '';
+    return `本地工作区 MCP 桥接握手失败（Claude 报告状态: ${input.mcpBridgeStatus}）${connNote}。常见原因：1) 代理节点切换或网络抖动导致反向隧道超时；2) VPS 未安装 python3 或拦截了 127.0.0.1 回环端口；3) VPS 的 sshd 关闭了 AllowTcpForwarding。请先点击「重试」重建隧道；若持续失败请检查上述 VPS 配置。`;
+  }
+
+  return null;
 }
 
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
@@ -377,12 +428,26 @@ export function buildRemoteClaudeLaunch(params: {
   previousSessionId?: string;
   remotePort: number;
   token: string;
+  hostToken?: string;
   relaySource: string;
+  hostSource?: string;
   prompt: string;
   systemAppend: string;
   extraHttpMcps?: Array<{ name: string; url: string }>;
 }): { remoteCommand: string; stdinJson: string } {
-  const { profile, request, previousSessionId, remotePort, token, relaySource, prompt, systemAppend, extraHttpMcps } = params;
+  const {
+    profile,
+    request,
+    previousSessionId,
+    remotePort,
+    token,
+    hostToken,
+    relaySource,
+    hostSource,
+    prompt,
+    systemAppend,
+    extraHttpMcps,
+  } = params;
   const claudeBin = profile.claudeBinPath?.trim() || 'claude';
 
   const args: string[] = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'];
@@ -417,7 +482,7 @@ export function buildRemoteClaudeLaunch(params: {
 
   const remoteCommand = wrapRemoteRunAs(
     profile.runAsUser,
-    `exec python3 -I -B -u -c ${shellQuote(REMOTE_BOOTSTRAP_PY)}`,
+    `exec python3 -I -B -u -c ${shellQuote(REMOTE_SESSION_LAUNCH_PY)}`,
   );
 
   const stdinJson = JSON.stringify({
@@ -425,12 +490,51 @@ export function buildRemoteClaudeLaunch(params: {
     args,
     remotePort,
     token,
+    mcpToken: token,
+    hostToken: hostToken ?? randomBytes(24).toString('hex'),
     relay: relaySource,
+    hostScript: hostSource ?? loadRemoteSessionHostSource(),
     prompt,
     systemAppend,
     extraHttpMcps: extraHttpMcps ?? [],
   });
 
+  return { remoteCommand, stdinJson };
+}
+
+export function buildRemoteClaudeAttach(params: {
+  profile: VpsProfile;
+  ctrlPort: number;
+  hostToken: string;
+  fromSeq: number;
+  mcpPort: number;
+}): { remoteCommand: string; stdinJson: string } {
+  const remoteCommand = wrapRemoteRunAs(
+    params.profile.runAsUser,
+    `exec python3 -I -B -u -c ${shellQuote(REMOTE_SESSION_ATTACH_PY)}`,
+  );
+  const stdinJson = JSON.stringify({
+    ctrlPort: params.ctrlPort,
+    hostToken: params.hostToken,
+    fromSeq: params.fromSeq,
+    mcpPort: params.mcpPort,
+  });
+  return { remoteCommand, stdinJson };
+}
+
+export function buildRemoteClaudeAbort(params: {
+  profile: VpsProfile;
+  ctrlPort: number;
+  hostToken: string;
+}): { remoteCommand: string; stdinJson: string } {
+  const remoteCommand = wrapRemoteRunAs(
+    params.profile.runAsUser,
+    `exec python3 -I -B -u -c ${shellQuote(REMOTE_SESSION_ABORT_PY)}`,
+  );
+  const stdinJson = JSON.stringify({
+    ctrlPort: params.ctrlPort,
+    hostToken: params.hostToken,
+  });
   return { remoteCommand, stdinJson };
 }
 
@@ -561,11 +665,12 @@ export class VpsClaudeAdapter implements WorkerAdapter {
     const state = createClaudeStreamState(ctx.previousSessionId);
 
     const systemAppend = [
-      'You are operating on a bridged project workspace mounted at /workspace via the `myharness` MCP server.',
+      'You are operating inside The Team (奇迹小组) on a bridged project workspace mounted at /workspace via the local workspace MCP server (`myharness`).',
       'Always use mcp__myharness__workspace_* tools (workspace_tree, workspace_read, workspace_search, workspace_write, workspace_edit, workspace_git_status, workspace_git_diff, workspace_shell) to inspect and edit files under /workspace/.',
       'All file paths must start with /workspace/. Never assume project files exist on the remote Linux host outside /workspace.',
+      'If workspace tools are unavailable or fail, refer to this workspace as "The Team 本地工作区" (never call it "MyHarness").',
       ctx.consultPeer
-        ? 'You ALSO have `mcp__myharness__peer_consult` to directly consult or debate with the two other live local models in MyHarness (`codex-local` = OpenAI Codex CLI, `gemini-local` = Google Antigravity/Gemini CLI) in read-only mode whenever you want a second opinion, design critique, or code review.'
+        ? 'You ALSO have `mcp__myharness__peer_consult` to directly consult or debate with the two other live local models in The Team (`codex-local` = OpenAI Codex CLI, `gemini-local` = Google Antigravity/Gemini CLI) in read-only mode whenever you want a second opinion, design critique, or code review.'
         : '',
       ctx.dispatchPeer && request.permission !== 'read-only'
         ? 'When the user wants another model to actually do work (write code, run tests, package), call `mcp__myharness__peer_dispatch` instead of asking the user to @-mention it; it starts a real run for that model with your permission level and returns a runId (check it with `mcp__myharness__peer_dispatch_status`). Writing "@gemini" or "@codex" in your reply does NOT dispatch anything.'
@@ -578,55 +683,166 @@ export class VpsClaudeAdapter implements WorkerAdapter {
       .join(' ');
 
     const relaySource = loadRemoteRelaySource();
+    const hostSource = loadRemoteSessionHostSource();
     const sshEnv = buildSshEnv(ctx.vpsProfile, ctx.vpsPassword);
-    const maxAttempts = 5;
+    const bridge = await startLocalMcpTcpBridge(mcpHandler);
+
+    const maxAttempts = 12;
+    let hostCtrlPort: number | null = null;
+    let hostToken = randomBytes(24).toString('hex');
+    let nextSeq = 0;
+    let remoteEofReceived = false;
     let lastExitCode = 1;
     let lastStderrLines: string[] = [];
 
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      if (ctx.abortSignal.aborted) {
-        lastExitCode = 130;
-        break;
-      }
-
-      const isReconnectResume = attempt > 1 && Boolean(state.sessionId);
-      const attemptRequest: RunRequest = isReconnectResume
-        ? { ...request, sessionStrategy: 'resume' }
-        : request;
-      const attemptPrompt = isReconnectResume
-        ? '刚才 VPS SSH 连接短暂中断，请直接基于你刚才已完成的工具调用、分析与上下文继续完成剩余工作与回答（无需重复执行已经成功完成的命令）。'
-        : ctx.renderedPrompt;
-      const attemptPrevSession = isReconnectResume ? state.sessionId : ctx.previousSessionId;
-
-      const bridge = await startLocalMcpTcpBridge(mcpHandler);
-      const attemptStderr: string[] = [];
-
+    const sendBestEffortRemoteAbort = (ctrlPort: number, tokenToAbort: string) => {
       try {
-        const { remoteCommand, stdinJson } = buildRemoteClaudeLaunch({
-          profile: ctx.vpsProfile,
-          request: attemptRequest,
-          previousSessionId: attemptPrevSession,
-          remotePort: bridge.remotePort,
-          token: bridge.token,
-          relaySource,
-          prompt: attemptPrompt,
-          systemAppend,
-          extraHttpMcps: ctx.extraHttpMcps,
+        const { remoteCommand, stdinJson } = buildRemoteClaudeAbort({
+          profile: ctx.vpsProfile!,
+          ctrlPort,
+          hostToken: tokenToAbort,
         });
+        const abortSshArgs = buildSshBaseArgs(ctx.vpsProfile!);
+        const killer = spawn('ssh', [...abortSshArgs, remoteCommand], {
+          env: sshEnv,
+          stdio: ['pipe', 'ignore', 'ignore'],
+          windowsHide: true,
+        });
+        const t = setTimeout(() => killProcessTree(killer), 6000);
+        killer.on('close', () => clearTimeout(t));
+        killer.on('error', () => clearTimeout(t));
+        if (killer.stdin) {
+          killer.stdin.write(stdinJson, 'utf8');
+          killer.stdin.end();
+        }
+      } catch {
+        // best-effort remote cleanup
+      }
+    };
+
+    try {
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        if (ctx.abortSignal.aborted) {
+          lastExitCode = 130;
+          break;
+        }
+
+        const isReattach = hostCtrlPort !== null;
+        const isFallbackResume = !isReattach && attempt > 1 && Boolean(state.sessionId);
+        const attemptRemotePort = attempt === 1 ? bridge.remotePort : pickRemoteForwardPort();
+        const attemptStderr: string[] = [];
+
+        let remoteCommand: string;
+        let stdinJson: string;
+
+        if (isReattach) {
+          ({ remoteCommand, stdinJson } = buildRemoteClaudeAttach({
+            profile: ctx.vpsProfile,
+            ctrlPort: hostCtrlPort!,
+            hostToken,
+            fromSeq: nextSeq,
+            mcpPort: attemptRemotePort,
+          }));
+        } else {
+          hostToken = randomBytes(24).toString('hex');
+          nextSeq = 0;
+          const attemptRequest: RunRequest = isFallbackResume
+            ? { ...request, sessionStrategy: 'resume' }
+            : request;
+          const attemptPrompt = isFallbackResume
+            ? '刚才 VPS 会话中断，请直接基于你刚才已完成的工具调用、分析与上下文继续完成剩余工作与回答（无需重复执行已经成功完成的命令）。'
+            : ctx.renderedPrompt;
+          const attemptPrevSession = isFallbackResume ? state.sessionId : ctx.previousSessionId;
+
+          ({ remoteCommand, stdinJson } = buildRemoteClaudeLaunch({
+            profile: ctx.vpsProfile,
+            request: attemptRequest,
+            previousSessionId: attemptPrevSession,
+            remotePort: attemptRemotePort,
+            token: bridge.token,
+            hostToken,
+            relaySource,
+            hostSource,
+            prompt: attemptPrompt,
+            systemAppend,
+            extraHttpMcps: ctx.extraHttpMcps,
+          }));
+        }
 
         const sshArgs = buildSshBaseArgs(ctx.vpsProfile, {
-          remotePort: bridge.remotePort,
+          remotePort: attemptRemotePort,
           localPort: bridge.localPort,
         });
 
-        lastExitCode = await new Promise<number>((resolve, reject) => {
+        const handleHostFrame = (obj: Record<string, unknown>) => {
+          if (obj.__theteam_host__ === true) {
+            const port = Number(obj.ctrlPort);
+            if (Number.isFinite(port) && port > 0) {
+              hostCtrlPort = port;
+            }
+            return;
+          }
+
+          if (obj.__theteam_hb__ === true) {
+            if (state.awaitingReconnectNotice && isReattach) {
+              state.awaitingReconnectNotice = false;
+              ctx.emit({
+                type: 'thinking.delta',
+                runId: request.runId,
+                delta: '[VPS SSH 已无损续连，远端 Claude 继续执行中...]\n',
+                ts: Date.now(),
+              });
+            }
+            return;
+          }
+
+          if (typeof obj.__theteam_seq__ === 'number') {
+            if (state.awaitingReconnectNotice && isReattach) {
+              state.awaitingReconnectNotice = false;
+              ctx.emit({
+                type: 'thinking.delta',
+                runId: request.runId,
+                delta: '[VPS SSH 已无损续连，已同步断网期间输出...]\n',
+                ts: Date.now(),
+              });
+            }
+            const seq = obj.__theteam_seq__;
+            if (seq < nextSeq) return;
+            nextSeq = seq + 1;
+            const rawLine = typeof obj.line === 'string' ? obj.line.trim() : '';
+            if (!rawLine) return;
+            try {
+              const inner = JSON.parse(rawLine) as Record<string, unknown>;
+              normalizeClaudeEvent(inner, request.runId, state, ctx.emit);
+            } catch {
+              attemptStderr.push(rawLine);
+            }
+            return;
+          }
+
+          if (obj.__theteam_eof__ === true) {
+            remoteEofReceived = true;
+            lastExitCode = typeof obj.exitCode === 'number' ? obj.exitCode : 0;
+            if (Array.isArray(obj.stderr)) {
+              for (const s of obj.stderr) {
+                if (typeof s === 'string' && s.trim()) attemptStderr.push(s.trim());
+              }
+            }
+            return;
+          }
+
+          // Fallback: direct Claude event (non-framed)
+          normalizeClaudeEvent(obj, request.runId, state, ctx.emit);
+        };
+
+        const sshExitCode = await new Promise<number>((resolve, reject) => {
           const child = spawn('ssh', [...sshArgs, remoteCommand], {
             env: sshEnv,
             stdio: ['pipe', 'pipe', 'pipe'],
             windowsHide: true,
           });
 
-          // Feed the entire JSON launch payload over SSH stdin (no Windows command-line length limit!)
+          // Feed the entire JSON launch/attach payload over SSH stdin (no Windows command-line length limit!)
           if (child.stdin) {
             child.stdin.write(stdinJson, 'utf8');
             child.stdin.end();
@@ -635,12 +851,9 @@ export class VpsClaudeAdapter implements WorkerAdapter {
           const onAbort = () => killProcessTree(child);
           ctx.abortSignal.addEventListener('abort', onAbort, { once: true });
 
-          const parser = new JsonLineParser(
-            (obj) => normalizeClaudeEvent(obj, request.runId, state, ctx.emit),
-            (line) => {
-              if (line.trim()) attemptStderr.push(line);
-            },
-          );
+          const parser = new JsonLineParser(handleHostFrame, (line) => {
+            if (line.trim()) attemptStderr.push(line);
+          });
 
           child.stdout?.on('data', (chunk: Buffer) => parser.feed(chunk));
           child.stderr?.on('data', (chunk: Buffer) => {
@@ -661,31 +874,85 @@ export class VpsClaudeAdapter implements WorkerAdapter {
         });
 
         lastStderrLines = attemptStderr;
-      } finally {
-        await bridge.close();
-      }
 
-      if (lastExitCode === 0 || ctx.abortSignal.aborted || state.hadStructuredError) {
+        if (ctx.abortSignal.aborted) {
+          lastExitCode = 130;
+          if (hostCtrlPort !== null) {
+            sendBestEffortRemoteAbort(hostCtrlPort, hostToken);
+          }
+          break;
+        }
+
+        if (remoteEofReceived || state.hadStructuredError) {
+          break;
+        }
+
+        // If the decoupled host is already running on VPS, re-attach without killing Claude!
+        if (hostCtrlPort !== null && attempt < maxAttempts) {
+          const hostGone = attemptStderr.some((l) => /ConnectionRefusedError|Connection refused/i.test(l));
+          if (hostGone) {
+            hostCtrlPort = null;
+            if (!state.sessionId) {
+              lastExitCode = sshExitCode || 1;
+              break;
+            }
+          }
+
+          state.awaitingReconnectNotice = true;
+          const waitMs = Math.min(5000, 1000 + (attempt - 1) * 750);
+          ctx.emit({
+            type: 'thinking.delta',
+            runId: request.runId,
+            delta: hostCtrlPort !== null
+              ? `\n[VPS SSH 网络波动断开，远端 Claude 仍在后台继续运行，正在自动无损续连 (${attempt}/${maxAttempts - 1})...]\n`
+              : `\n[VPS 后台会话已重置，正在自动断点续传恢复会话 (${attempt}/${maxAttempts - 1})...]\n`,
+            ts: Date.now(),
+          });
+          await sleepAbortable(waitMs, ctx.abortSignal);
+          continue;
+        }
+
+        // Initial launch failed before host announced ctrlPort — retry on transient SSH drops
+        if (hostCtrlPort === null && attempt < 5 && isTransientSshDrop(sshExitCode, attemptStderr)) {
+          state.awaitingReconnectNotice = true;
+          ctx.emit({
+            type: 'thinking.delta',
+            runId: request.runId,
+            delta: `\n[VPS SSH 建连阶段短暂中断，正在自动重新发起连接 (${attempt}/4)...]\n`,
+            ts: Date.now(),
+          });
+          await sleepAbortable(1500 * attempt, ctx.abortSignal);
+          continue;
+        }
+
+        lastExitCode = sshExitCode;
         break;
       }
-
-      if (attempt < maxAttempts && isTransientSshDrop(lastExitCode, attemptStderr)) {
-        const modeLabel = state.sessionId ? '断点续传恢复会话' : '重新发起连接';
-        state.awaitingReconnectNotice = true;
-        ctx.emit({
-          type: 'thinking.delta',
-          runId: request.runId,
-          delta: `\n[VPS SSH 连接短暂中断，正在自动${modeLabel} (${attempt}/${maxAttempts - 1})...]\n`,
-          ts: Date.now(),
-        });
-        await sleepAbortable(2000 * attempt, ctx.abortSignal);
-        continue;
-      }
-
-      break;
+    } finally {
+      await bridge.close();
     }
 
-    if (lastExitCode !== 0 && !ctx.abortSignal.aborted && !state.hadStructuredError && lastStderrLines.length > 0) {
+    const lastBridgeStats = { ...bridge.stats };
+
+    const bridgeDiagnosis = !ctx.abortSignal.aborted
+      ? diagnoseVpsBridgeFailure({
+          stderrLines: lastStderrLines,
+          mcpBridgeStatus: state.mcpBridgeStatus,
+          bridgeStats: lastBridgeStats,
+        })
+      : null;
+
+    if (bridgeDiagnosis && !state.hadStructuredError) {
+      const detailTail = lastStderrLines.length > 0 ? `\n\n原始输出：\n${lastStderrLines.slice(-6).join('\n')}` : '';
+      ctx.emit({
+        type: 'run.error',
+        runId: request.runId,
+        code: 'MCP_BRIDGE_HANDSHAKE_FAILED',
+        message: `${bridgeDiagnosis}${detailTail}`,
+        recoverable: true,
+        ts: Date.now(),
+      });
+    } else if (lastExitCode !== 0 && !ctx.abortSignal.aborted && !state.hadStructuredError && lastStderrLines.length > 0) {
       ctx.emit({
         type: 'run.error',
         runId: request.runId,

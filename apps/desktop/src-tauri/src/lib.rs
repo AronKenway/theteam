@@ -91,6 +91,7 @@ fn spawn_daemon_if_needed(port: u16) -> Option<Child> {
     cmd.arg(&entry)
         .env("THETEAM_PORT", port.to_string())
         .env("MYHARNESS_PORT", port.to_string())
+        .env("THETEAM_APP_VERSION", env!("CARGO_PKG_VERSION"))
         .stdout(Stdio::null());
 
     // Capture daemon stderr to %APPDATA%/theteam/daemon.log (or legacy %APPDATA%/myharness if present)
@@ -268,6 +269,42 @@ if ($res -eq [System.Windows.Forms.DialogResult]::OK -and $dlg.SelectedPath) {
     }
 }
 
+#[tauri::command]
+fn exit_app(app: tauri::AppHandle) {
+    app.exit(0);
+}
+
+fn is_app_origin(url: &tauri::Url) -> bool {
+    match url.scheme() {
+        "tauri" | "about" | "data" | "blob" => true,
+        "http" | "https" => matches!(
+            url.host_str(),
+            Some("tauri.localhost") | Some("localhost") | Some("127.0.0.1")
+        ),
+        _ => false,
+    }
+}
+
+fn open_url_in_default_browser(url: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let _ = Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open").arg(url).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
 pub fn run() {
     let port: u16 = std::env::var("MYHARNESS_PORT")
         .ok()
@@ -276,7 +313,21 @@ pub fn run() {
 
     let child = spawn_daemon_if_needed(port);
 
+    let external_link_guard = tauri::plugin::Builder::<tauri::Wry>::new("external-link-guard")
+        .on_navigation(|_webview, url| {
+            if is_app_origin(url) {
+                return true;
+            }
+            if matches!(url.scheme(), "http" | "https" | "mailto") {
+                open_url_in_default_browser(url.as_str());
+                return false;
+            }
+            true
+        })
+        .build();
+
     let app = tauri::Builder::default()
+        .plugin(external_link_guard)
         .manage(DaemonState {
             child: Mutex::new(child),
             port,
@@ -285,7 +336,8 @@ pub fn run() {
             get_daemon_url,
             open_in_ide,
             open_external_path,
-            pick_folder
+            pick_folder,
+            exit_app
         ])
         .build(tauri::generate_context!())
         .expect("error while building MyHarness desktop app");

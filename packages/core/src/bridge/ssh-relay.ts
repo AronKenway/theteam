@@ -7,10 +7,18 @@ import { fileURLToPath } from 'node:url';
 import type { VpsProfile } from '@theteam/shared';
 import { LocalMcpBridgeHandler, type JsonRpcRequest } from './local-mcp-server.js';
 
+export interface McpTcpBridgeStats {
+  connections: number;
+  authenticated: number;
+  authRejected: number;
+  requests: number;
+}
+
 export interface ActiveMcpTcpBridge {
   localPort: number;
   remotePort: number;
   token: string;
+  stats: McpTcpBridgeStats;
   close: () => Promise<void>;
 }
 
@@ -24,8 +32,15 @@ export async function startLocalMcpTcpBridge(
   const token = randomBytes(24).toString('hex');
   const remotePort = 43000 + Math.floor(Math.random() * 14000);
   const sockets = new Set<net.Socket>();
+  const stats: McpTcpBridgeStats = {
+    connections: 0,
+    authenticated: 0,
+    authRejected: 0,
+    requests: 0,
+  };
 
   const server = net.createServer((socket) => {
+    stats.connections += 1;
     sockets.add(socket);
     socket.setKeepAlive(true, 10000);
     let authed = false;
@@ -49,12 +64,15 @@ export async function startLocalMcpTcpBridge(
         if (!authed) {
           if (msg.type === 'myharness.auth' && msg.token === token) {
             authed = true;
+            stats.authenticated += 1;
             continue;
           }
+          stats.authRejected += 1;
           socket.destroy();
           return;
         }
 
+        stats.requests += 1;
         void handler.handleJsonRpc(msg as unknown as JsonRpcRequest).then((resp) => {
           if (resp && !socket.destroyed) {
             socket.write(`${JSON.stringify(resp)}\n`, 'utf8');
@@ -82,12 +100,17 @@ export async function startLocalMcpTcpBridge(
     localPort: addr.port,
     remotePort,
     token,
+    stats,
     close: async () => {
       for (const s of sockets) s.destroy();
       sockets.clear();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     },
   };
+}
+
+export function pickRemoteForwardPort(): number {
+  return 43000 + Math.floor(Math.random() * 14000);
 }
 
 export function loadRemoteRelaySource(): string {
@@ -97,6 +120,16 @@ export function loadRemoteRelaySource(): string {
     return fs.readFileSync(candidate, 'utf8');
   }
   const srcFallback = path.resolve(dir, '..', '..', 'src', 'bridge', 'remote-relay.py');
+  return fs.readFileSync(srcFallback, 'utf8');
+}
+
+export function loadRemoteSessionHostSource(): string {
+  const dir = path.dirname(fileURLToPath(import.meta.url));
+  const candidate = path.join(dir, 'remote-session-host.py');
+  if (fs.existsSync(candidate)) {
+    return fs.readFileSync(candidate, 'utf8');
+  }
+  const srcFallback = path.resolve(dir, '..', '..', 'src', 'bridge', 'remote-session-host.py');
   return fs.readFileSync(srcFallback, 'utf8');
 }
 

@@ -3,10 +3,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const srcRelay = path.join(root, 'src', 'bridge', 'remote-relay.py');
-const dstRelay = path.join(root, 'dist', 'bridge', 'remote-relay.py');
 
-if (fs.existsSync(srcRelay)) {
-  fs.mkdirSync(path.dirname(dstRelay), { recursive: true });
-  fs.copyFileSync(srcRelay, dstRelay);
+for (const file of ['remote-relay.py', 'remote-session-host.py']) {
+  const src = path.join(root, 'src', 'bridge', file);
+  const dst = path.join(root, 'dist', 'bridge', file);
+  if (fs.existsSync(src)) {
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    fs.copyFileSync(src, dst);
+  }
 }
