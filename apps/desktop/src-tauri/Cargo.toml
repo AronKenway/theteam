@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "theteam"
 version = "0.1.2"
 description = "The Team (奇迹小组) — Local Multi-Model AI Agent Desktop Workbench"

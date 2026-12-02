@@ -354,8 +354,16 @@ const RunBubbleRow = memo(function RunBubbleRow({
   const peerQuestionPreview = dispatchInfo
     ? dispatchInfo.instruction.replace(/\s+/g, ' ').trim()
     : isPeerConsult
-      ? msg.split('\n').slice(1, 3).join(' ').trim()
+      ? msg.split('\n').slice(1).join(' ').replace(/\s+/g, ' ').trim()
+      : isRoundtable
+        ? msg.split('\n').slice(1).join(' ').replace(/\s+/g, ' ').trim()
+        : null;
+  const fullSystemPromptBody = dispatchInfo
+    ? dispatchInfo.instruction
+    : isPeerConsult || isRoundtable
+      ? msg.split('\n').slice(1).join('\n').trim()
       : null;
+  const expandLabel = dispatchInfo ? '派发指令' : isPeerConsult ? '协商内容' : '圆桌议题';
 
   const submitInlineEdit = async () => {
     const clean = editDraft.trim();
@@ -399,28 +407,22 @@ const RunBubbleRow = memo(function RunBubbleRow({
             )}
             <span className="text-[10px] text-[var(--text-muted)]">{formatTime(run.record.startedAt)}</span>
           </div>
-          {dispatchInfo ? (
+          {fullSystemPromptBody && peerQuestionPreview && (
             <div className="flex max-w-2xl flex-col items-center">
               <button
                 type="button"
                 onClick={() => setDispatchExpanded((v) => !v)}
                 className="max-w-xl truncate rounded-lg px-2 py-0.5 text-[11px] text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]"
-                title={dispatchExpanded ? '收起派发指令' : '点击查看完整派发指令'}
+                title={dispatchExpanded ? `收起${expandLabel}` : `点击查看完整${expandLabel}`}
               >
-                {dispatchExpanded ? '▾ 收起派发指令' : `▸ “${peerQuestionPreview}”`}
+                {dispatchExpanded ? `▾ 收起${expandLabel}` : `▸ “${peerQuestionPreview}”`}
               </button>
               {dispatchExpanded && (
-                <div className="mt-1.5 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/80 px-3.5 py-2.5 text-left text-xs leading-relaxed text-[var(--text-secondary)] whitespace-pre-wrap break-words">
-                  {dispatchInfo.instruction}
+                <div className="mt-1.5 w-full max-h-96 overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/80 px-3.5 py-2.5 text-left text-xs leading-relaxed text-[var(--text-secondary)] whitespace-pre-wrap break-words">
+                  {fullSystemPromptBody}
                 </div>
               )}
             </div>
-          ) : (
-            peerQuestionPreview && (
-              <span className="max-w-lg truncate text-[10px] text-[var(--text-muted)]">
-                “{peerQuestionPreview}”
-              </span>
-            )
           )}
         </div>
       ) : hideUserBubble ? null : (
