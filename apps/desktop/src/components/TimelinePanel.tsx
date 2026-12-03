@@ -1097,9 +1097,10 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   const freshHintKey = `${workspaceId}:${taskId || 'draft'}:${provider}`;
   const dismissedStage = freshDismissMap[freshHintKey];
 
-  // Auto-clear saved dismissal once context drops below 50% (e.g. after a real Fresh refresh)
+  // Auto-clear saved dismissal ONLY when context truly drops well below the soft threshold (after a real Fresh reset)
   useEffect(() => {
-    if (dismissedStage && activeProviderContextTokens > 0 && contextPct < 50) {
+    const resetCutoff = Math.round(activeContextSpec.softFreshTokens * 0.7);
+    if (dismissedStage && activeProviderContextTokens > 0 && activeProviderContextTokens < resetCutoff) {
       setFreshDismissMap((prev) => {
         if (!prev[freshHintKey]) return prev;
         const next = { ...prev };
@@ -1108,7 +1109,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
         return next;
       });
     }
-  }, [dismissedStage, activeProviderContextTokens, contextPct, freshHintKey]);
+  }, [dismissedStage, activeProviderContextTokens, activeContextSpec.softFreshTokens, freshHintKey]);
 
   const mascotFreshHint: MascotFreshHint | null =
     !oneShotFresh &&
