@@ -1,9 +1,10 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { ApprovalDecision, ApprovalRequest, NormalizedEvent, PermissionTier, ProviderId } from '@theteam/shared';
 import type { PeerConsultHandler, PeerDispatchHandler, PeerRunStatusHandler } from '../adapters/types.js';
+import { killProcessTree } from '../process-utils.js';
 import { VirtualPathMapper } from './virtual-fs.js';
 
 const execFileAsync = promisify(execFile);
@@ -32,6 +33,7 @@ export interface McpBridgeContext {
   dispatchPeer?: PeerDispatchHandler;
   getPeerRunStatus?: PeerRunStatusHandler;
   maxPeerDispatches?: number;
+  abortSignal?: AbortSignal;
   onFileTouched?: (hostPath: string) => void;
 }
 
@@ -247,11 +249,23 @@ export class LocalMcpBridgeHandler {
   private shellApprovedForRun = false;
   private peerConsultCount = 0;
   private readonly dispatchedRunIds = new Set<string>();
+  private readonly activeShellChildren = new Set<ChildProcess>();
   private readonly rpcInFlight = new Map<string, Promise<JsonRpcResponse | null>>();
   private readonly rpcCompleted = new Map<string, JsonRpcResponse | null>();
 
   constructor(private readonly ctx: McpBridgeContext) {
     this.mapper = new VirtualPathMapper(ctx.workspaceRoot);
+  }
+
+  /**
+   * Terminates any still-running shell process trees (e.g. lingering MATLAB / Python workers)
+   * spawned during this run when the run ends or is aborted.
+   */
+  dispose(): void {
+    for (const child of this.activeShellChildren) {
+      killProcessTree(child);
+    }
+    this.activeShellChildren.clear();
   }
 
   getVisibleTools(): McpToolDef[] {
@@ -740,15 +754,24 @@ export class LocalMcpBridgeHandler {
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
       });
+      this.activeShellChildren.add(child);
 
       let stdout = '';
       let stderr = '';
       let timedOut = false;
+      let aborted = false;
 
       const timer = setTimeout(() => {
         timedOut = true;
-        child.kill('SIGTERM');
+        // Kill the entire process tree (powershell + spawned MATLAB/python children) to prevent orphan processes
+        killProcessTree(child);
       }, timeoutMs);
+
+      const onAbort = () => {
+        aborted = true;
+        killProcessTree(child);
+      };
+      this.ctx.abortSignal?.addEventListener('abort', onAbort, { once: true });
 
       child.stdout?.on('data', (d: Buffer) => {
         if (stdout.length < 64000) stdout += d.toString('utf8');
@@ -757,9 +780,11 @@ export class LocalMcpBridgeHandler {
         if (stderr.length < 32000) stderr += d.toString('utf8');
       });
 
-      child.on('close', (code) => {
+      const finish = (code: number | null) => {
         clearTimeout(timer);
-        const exitCode = timedOut ? 124 : (code ?? 1);
+        this.ctx.abortSignal?.removeEventListener('abort', onAbort);
+        this.activeShellChildren.delete(child);
+        const exitCode = aborted ? 130 : timedOut ? 124 : (code ?? 1);
         resolve(
           JSON.stringify({
             exitCode,
@@ -768,7 +793,13 @@ export class LocalMcpBridgeHandler {
             stderr: this.mapper.sanitizeOutput(stderr.slice(0, 32000)),
           }),
         );
+      };
+
+      child.on('error', (err) => {
+        stderr += `\n${err.message}`;
+        finish(1);
       });
+      child.on('close', (code) => finish(code));
     });
   }
 

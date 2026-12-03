@@ -1,4 +1,7 @@
 import { spawn, execFile, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -11,26 +14,243 @@ export interface SpawnCliOptions {
   stdinText?: string;
 }
 
+export type KnownCliName = 'codex' | 'agy' | 'gemini';
+
+const ENV_OVERRIDE_KEY: Record<KnownCliName, string> = {
+  codex: 'THETEAM_CODEX_BIN',
+  agy: 'THETEAM_AGY_BIN',
+  gemini: 'THETEAM_GEMINI_BIN',
+};
+
 /**
- * Spawns a CLI process safely across Windows (.cmd shims) and POSIX.
- * Prompts should always be passed via stdinText to avoid shell quoting or length limits.
+ * Returns common installation directories for user CLIs on Windows / macOS / Linux
+ * so desktop users don't need to manually configure system PATH.
  */
-export function spawnCli(options: SpawnCliOptions): ChildProcess {
+export function getKnownCliCandidatePaths(
+  name: KnownCliName,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  const home = env.USERPROFILE || env.HOME || os.homedir();
+  const appData = env.APPDATA || path.join(home, 'AppData', 'Roaming');
+  const localAppData = env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+  const programFiles = env.ProgramFiles || 'C:\\Program Files';
+  const nvmSymlink = env.NVM_SYMLINK;
+
+  if (platform === 'win32') {
+    const commonNpmDirs = [
+      path.join(appData, 'npm'),
+      path.join(localAppData, 'pnpm'),
+      path.join(home, '.npm-global'),
+      path.join(home, '.volta', 'bin'),
+      path.join(home, 'scoop', 'shims'),
+      path.join(home, '.local', 'bin'),
+      ...(nvmSymlink ? [nvmSymlink] : []),
+      path.join(programFiles, 'nodejs'),
+    ];
+
+    if (name === 'codex') {
+      const list = [
+        // Official Codex Desktop App bundled binary (works even without Node/npm installed!)
+        path.join(localAppData, 'OpenAI', 'Codex', 'bin', 'codex.exe'),
+        path.join(home, '.cargo', 'bin', 'codex.exe'),
+        path.join(home, '.codex', 'bin', 'codex.exe'),
+      ];
+      for (const dir of commonNpmDirs) {
+        list.push(path.join(dir, 'codex.exe'), path.join(dir, 'codex.cmd'));
+      }
+      return list;
+    }
+
+    if (name === 'agy') {
+      return [
+        // Official Antigravity CLI default install location on Windows
+        path.join(localAppData, 'agy', 'bin', 'agy.exe'),
+        path.join(localAppData, 'agy', 'bin', 'agy.cmd'),
+        path.join(localAppData, 'Programs', 'antigravity', 'bin', 'agy.exe'),
+        path.join(localAppData, 'Programs', 'antigravity', 'bin', 'agy.cmd'),
+        path.join(programFiles, 'Antigravity', 'bin', 'agy.exe'),
+        path.join(home, '.antigravity', 'bin', 'agy.exe'),
+        path.join(home, '.local', 'bin', 'agy.exe'),
+        ...commonNpmDirs.flatMap((dir) => [path.join(dir, 'agy.exe'), path.join(dir, 'agy.cmd')]),
+      ];
+    }
+
+    // gemini
+    return commonNpmDirs.flatMap((dir) => [path.join(dir, 'gemini.exe'), path.join(dir, 'gemini.cmd')]);
+  }
+
+  // macOS / Linux common paths (GUI launches often lack shell profile PATH additions)
+  const posixDirs = [
+    path.join(home, '.local', 'bin'),
+    path.join(home, '.npm-global', 'bin'),
+    path.join(home, '.volta', 'bin'),
+    path.join(home, '.cargo', 'bin'),
+    path.join(home, 'Library', 'pnpm'),
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+  ];
+  if (name === 'agy') {
+    posixDirs.unshift(path.join(home, '.antigravity', 'bin'), path.join(home, '.agy', 'bin'));
+  }
+  return posixDirs.map((d) => path.join(d, name));
+}
+
+function isKnownCliName(raw: string): raw is KnownCliName {
+  return raw === 'codex' || raw === 'agy' || raw === 'gemini';
+}
+
+function searchInPathEnv(
+  baseName: string,
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): string | null {
+  const pathVal = env.PATH || env.Path || '';
+  if (!pathVal) return null;
+  const sep = platform === 'win32' ? ';' : ':';
+  const dirs = pathVal.split(sep).map((d) => d.trim().replace(/^"|"$/g, '')).filter(Boolean);
+  const exts = platform === 'win32' ? ['.exe', '.cmd', '.bat'] : [''];
+
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const candidate = path.join(dir, `${baseName}${ext}`);
+      try {
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+          return candidate;
+        }
+      } catch {
+        // ignore inaccessible dirs
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolves a CLI binary (`codex`, `agy`, `gemini`, or an explicit path) by checking:
+ * 1. Explicit env override (`THETEAM_CODEX_BIN` / `THETEAM_AGY_BIN` / `THETEAM_GEMINI_BIN`)
+ * 2. Current PATH directories (preferring `.exe` over `.cmd` on Windows)
+ * 3. Well-known official desktop / npm / pnpm / volta / scoop install paths
+ */
+export function resolveCliBinary(
+  command: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const trimmed = command.trim();
+  if (!trimmed) return trimmed;
+
+  // Already an explicit path (absolute or relative with separator)
+  if (trimmed.includes('/') || trimmed.includes('\\')) {
+    return trimmed;
+  }
+
+  const baseName = trimmed.replace(/\.(?:exe|cmd|bat)$/i, '').toLowerCase();
+  if (isKnownCliName(baseName)) {
+    const override = env[ENV_OVERRIDE_KEY[baseName]]?.trim();
+    if (override && fs.existsSync(override)) {
+      return override;
+    }
+  }
+
+  const fromPath = searchInPathEnv(baseName, env, platform);
+  if (fromPath) {
+    return fromPath;
+  }
+
+  if (isKnownCliName(baseName)) {
+    for (const candidate of getKnownCliCandidatePaths(baseName, env, platform)) {
+      try {
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+          return candidate;
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  return trimmed;
+}
+
+/**
+ * Builds a child process environment whose PATH includes:
+ * - The resolved binary's own directory
+ * - The running Node.js runtime directory (so bundled `runtime/node.exe` powers `.cmd` shims even if Node isn't on system PATH!)
+ * - Common user CLI directories
+ */
+export function buildEnrichedCliEnv(
+  resolvedBin?: string,
+  extraEnv?: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
   const isWin = process.platform === 'win32';
-  const env: NodeJS.ProcessEnv = {
+  const sep = isWin ? ';' : ':';
+  const home = process.env.USERPROFILE || process.env.HOME || os.homedir();
+  const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
+  const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+
+  const extraDirs: string[] = [];
+  if (resolvedBin && (resolvedBin.includes('/') || resolvedBin.includes('\\'))) {
+    extraDirs.push(path.dirname(resolvedBin));
+  }
+  const nodeDir = path.dirname(process.execPath);
+  if (nodeDir) extraDirs.push(nodeDir);
+
+  if (isWin) {
+    extraDirs.push(
+      path.join(localAppData, 'OpenAI', 'Codex', 'bin'),
+      path.join(localAppData, 'agy', 'bin'),
+      path.join(appData, 'npm'),
+      path.join(localAppData, 'pnpm'),
+      path.join(home, '.volta', 'bin'),
+      path.join(home, 'scoop', 'shims'),
+    );
+  } else {
+    extraDirs.push(path.join(home, '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin');
+  }
+
+  const existingPath = extraEnv?.PATH || extraEnv?.Path || process.env.PATH || process.env.Path || '';
+  const existingParts = existingPath.split(sep).filter(Boolean);
+  const seen = new Set(existingParts.map((d) => (isWin ? d.toLowerCase() : d)));
+  const prepend: string[] = [];
+  for (const dir of extraDirs) {
+    const key = isWin ? dir.toLowerCase() : dir;
+    if (!seen.has(key) && fs.existsSync(dir)) {
+      seen.add(key);
+      prepend.push(dir);
+    }
+  }
+
+  const mergedPath = [...prepend, ...existingParts].join(sep);
+  const merged: NodeJS.ProcessEnv = {
     ...process.env,
     PYTHONIOENCODING: 'utf-8',
     FORCE_COLOR: '0',
     NO_COLOR: '1',
-    ...options.env,
+    ...extraEnv,
+    PATH: mergedPath,
   };
+  if (isWin) {
+    merged.Path = mergedPath;
+  }
+  return merged;
+}
+
+/**
+ * Spawns a CLI process safely across Windows (.exe directly, .cmd/.bat via cmd.exe) and POSIX.
+ * Automatically discovers binaries outside PATH and enriches PATH with the bundled Node runtime.
+ */
+export function spawnCli(options: SpawnCliOptions): ChildProcess {
+  const isWin = process.platform === 'win32';
+  const resolved = resolveCliBinary(options.command);
+  const env = buildEnrichedCliEnv(resolved, options.env);
 
   let child: ChildProcess;
-  if (isWin && !options.command.toLowerCase().endsWith('.exe')) {
-    // Use cmd.exe /d /s /c for npm .cmd shims (codex.cmd, gemini.cmd)
-    const cmdBin = options.command.toLowerCase().endsWith('.cmd')
-      ? options.command
-      : `${options.command}.cmd`;
+  const lower = resolved.toLowerCase();
+  const isBatchShim = isWin && (lower.endsWith('.cmd') || lower.endsWith('.bat') || (!lower.endsWith('.exe') && !resolved.includes('\\') && !resolved.includes('/')));
+
+  if (isBatchShim) {
+    const cmdBin = lower.endsWith('.cmd') || lower.endsWith('.bat') ? resolved : `${resolved}.cmd`;
     child = spawn('cmd.exe', ['/d', '/s', '/c', cmdBin, ...options.args], {
       cwd: options.cwd,
       env,
@@ -38,7 +258,7 @@ export function spawnCli(options: SpawnCliOptions): ChildProcess {
       windowsHide: true,
     });
   } else {
-    child = spawn(options.command, options.args, {
+    child = spawn(resolved, options.args, {
       cwd: options.cwd,
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -56,16 +276,23 @@ export function spawnCli(options: SpawnCliOptions): ChildProcess {
 
 export async function probeCliVersion(command: string, args: string[] = ['--version']): Promise<string | null> {
   const isWin = process.platform === 'win32';
+  const resolved = resolveCliBinary(command);
+  const env = buildEnrichedCliEnv(resolved);
+  const lower = resolved.toLowerCase();
+  const isBatchShim = isWin && (lower.endsWith('.cmd') || lower.endsWith('.bat') || (!lower.endsWith('.exe') && !resolved.includes('\\') && !resolved.includes('/')));
+
   try {
-    if (isWin && !command.toLowerCase().endsWith('.exe')) {
-      const cmdBin = command.toLowerCase().endsWith('.cmd') ? command : `${command}.cmd`;
+    if (isBatchShim) {
+      const cmdBin = lower.endsWith('.cmd') || lower.endsWith('.bat') ? resolved : `${resolved}.cmd`;
       const { stdout, stderr } = await execFileAsync('cmd.exe', ['/d', '/s', '/c', cmdBin, ...args], {
+        env,
         timeout: 8000,
         windowsHide: true,
       });
       return (stdout || stderr).trim().split(/\r?\n/)[0] || null;
     }
-    const { stdout, stderr } = await execFileAsync(command, args, {
+    const { stdout, stderr } = await execFileAsync(resolved, args, {
+      env,
       timeout: 8000,
       windowsHide: true,
     });

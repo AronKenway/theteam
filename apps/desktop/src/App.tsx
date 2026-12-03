@@ -51,7 +51,13 @@ import { ClaudeWebImportModal } from './components/ClaudeWebImportModal';
 import { ContextInspector } from './components/ContextInspector';
 import { AgentAvatar, HeaderQuotaAvatarBar, type MemberConfig } from './components/MemberAvatars';
 import { RoundtableModal } from './components/RoundtableModal';
-import { PRISM_THEMES, SettingsModal, type PrismThemeId, type SettingsTabId } from './components/SettingsModal';
+import {
+  PRISM_THEMES,
+  SettingsModal,
+  resolveChatFontFamilyCss,
+  type PrismThemeId,
+  type SettingsTabId,
+} from './components/SettingsModal';
 import { TimelinePanel, type LiveRunView } from './components/TimelinePanel';
 import {
   ResearchBreadcrumb,
@@ -225,6 +231,23 @@ export function App() {
   const [chatFontSize, setChatFontSize] = useState<number>(() =>
     loadNumPref('myharness.chatFontSize', 15, 12, 20),
   );
+  const [chatLineHeight, setChatLineHeight] = useState<number>(() => {
+    try {
+      const raw = localStorage.getItem('myharness.chatLineHeight');
+      const n = raw ? Number(raw) : NaN;
+      if (Number.isFinite(n) && n >= 1.3 && n <= 2.4) return Math.round(n * 100) / 100;
+    } catch {
+      // ignore
+    }
+    return 1.72;
+  });
+  const [chatFontFamily, setChatFontFamily] = useState<string>(() => {
+    try {
+      return localStorage.getItem('myharness.chatFontFamily') || 'system';
+    } catch {
+      return 'system';
+    }
+  });
   const [userProfile, setUserProfile] = useState<UserProfile>({
     displayName: '',
     avatarPreset: 'prism-blue',
@@ -328,12 +351,16 @@ export function App() {
 
   useEffect(() => {
     document.documentElement.style.setProperty('--chat-font-size', `${chatFontSize}px`);
+    document.documentElement.style.setProperty('--chat-line-height', String(chatLineHeight));
+    document.documentElement.style.setProperty('--chat-font-family', resolveChatFontFamilyCss(chatFontFamily));
     try {
       localStorage.setItem('myharness.chatFontSize', String(chatFontSize));
+      localStorage.setItem('myharness.chatLineHeight', String(chatLineHeight));
+      localStorage.setItem('myharness.chatFontFamily', chatFontFamily);
     } catch {
       // ignore
     }
-  }, [chatFontSize]);
+  }, [chatFontSize, chatLineHeight, chatFontFamily]);
 
   useEffect(() => {
     try {
@@ -2226,12 +2253,16 @@ export function App() {
         onMcpServersChanged={refreshMcpServers}
         theme={theme}
         chatFontSize={chatFontSize}
+        chatLineHeight={chatLineHeight}
+        chatFontFamily={chatFontFamily}
         showMascots={showMascots}
         showAura={showAura}
         smoothCaret={smoothCaret}
         userProfile={userProfile}
         onChangeTheme={setTheme}
         onChangeChatFontSize={setChatFontSize}
+        onChangeChatLineHeight={setChatLineHeight}
+        onChangeChatFontFamily={setChatFontFamily}
         onToggleMascots={() => setShowMascots((v) => !v)}
         onToggleAura={() => setShowAura((v) => !v)}
         onToggleSmoothCaret={() => setSmoothCaret((v) => !v)}

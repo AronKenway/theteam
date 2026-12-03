@@ -660,6 +660,7 @@ export class VpsClaudeAdapter implements WorkerAdapter {
       consultPeer: ctx.consultPeer,
       dispatchPeer: ctx.dispatchPeer,
       getPeerRunStatus: ctx.getPeerRunStatus,
+      abortSignal: ctx.abortSignal,
     });
 
     const state = createClaudeStreamState(ctx.previousSessionId);
@@ -668,6 +669,7 @@ export class VpsClaudeAdapter implements WorkerAdapter {
       'You are operating inside The Team (奇迹小组) on a bridged project workspace mounted at /workspace via the local workspace MCP server (`myharness`).',
       'Always use mcp__myharness__workspace_* tools (workspace_tree, workspace_read, workspace_search, workspace_write, workspace_edit, workspace_git_status, workspace_git_diff, workspace_shell) to inspect and edit files under /workspace/.',
       'All file paths must start with /workspace/. Never assume project files exist on the remote Linux host outside /workspace.',
+      'When running MATLAB or external tools via workspace_shell, always use non-interactive exit flags (e.g. `matlab -batch "..."`) and clean up any temporary background processes before finishing so no orphan MATLAB or tool instances remain open.',
       'If workspace tools are unavailable or fail, refer to this workspace as "The Team 本地工作区" (never call it "MyHarness").',
       ctx.consultPeer
         ? 'You ALSO have `mcp__myharness__peer_consult` to directly consult or debate with the two other live local models in The Team (`codex-local` = OpenAI Codex CLI, `gemini-local` = Google Antigravity/Gemini CLI) in read-only mode whenever you want a second opinion, design critique, or code review.'
@@ -929,6 +931,7 @@ export class VpsClaudeAdapter implements WorkerAdapter {
         break;
       }
     } finally {
+      mcpHandler.dispose();
       await bridge.close();
     }
 

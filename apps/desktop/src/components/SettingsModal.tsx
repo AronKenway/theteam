@@ -75,12 +75,16 @@ interface SettingsModalProps {
   onMcpServersChanged?: () => Promise<void>;
   theme: PrismThemeId;
   chatFontSize: number;
+  chatLineHeight: number;
+  chatFontFamily: string;
   showMascots: boolean;
   showAura: boolean;
   smoothCaret: boolean;
   userProfile: UserProfile;
   onChangeTheme: (t: PrismThemeId) => void;
   onChangeChatFontSize: (px: number) => void;
+  onChangeChatLineHeight: (lh: number) => void;
+  onChangeChatFontFamily: (family: string) => void;
   onToggleMascots: () => void;
   onToggleAura: () => void;
   onToggleSmoothCaret: () => void;
@@ -96,6 +100,31 @@ const FONT_SIZE_PRESETS: Array<{ label: string; px: number }> = [
   { label: '大', px: 17 },
   { label: '特大', px: 19 },
 ];
+
+const LINE_HEIGHT_PRESETS: Array<{ label: string; value: number }> = [
+  { label: '紧凑', value: 1.45 },
+  { label: '标准', value: 1.72 },
+  { label: '宽松', value: 1.95 },
+  { label: '超宽', value: 2.2 },
+];
+
+export const CHAT_FONT_PRESETS: Array<{ id: string; label: string; css: string }> = [
+  { id: 'system', label: '系统默认', css: 'inherit' },
+  { id: 'yahei', label: '微软雅黑', css: "'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', sans-serif" },
+  { id: 'serif', label: '书卷宋体', css: "'Source Serif 4', 'Noto Serif SC', 'Songti SC', 'SimSun', Georgia, serif" },
+  { id: 'kaiti', label: '雅致楷体', css: "'LXGW WenKai', 'Kaiti SC', 'KaiTi', 'STKaiti', serif" },
+  { id: 'fangsong', label: '公文仿宋', css: "'FangSong', 'STFangsong', 'Noto Serif SC', serif" },
+  { id: 'mono', label: '等宽极客', css: "'JetBrains Mono', 'Cascadia Code', 'Consolas', 'Microsoft YaHei UI', monospace" },
+];
+
+export function resolveChatFontFamilyCss(value: string): string {
+  const clean = value.trim();
+  if (!clean || clean === 'system') return 'inherit';
+  const preset = CHAT_FONT_PRESETS.find((p) => p.id === clean);
+  if (preset) return preset.css;
+  const safeName = clean.replace(/["';{}]/g, '');
+  return safeName ? `"${safeName}", 'Microsoft YaHei UI', sans-serif` : 'inherit';
+}
 
 const QUICK_AVATAR_EMOJIS = ['🦊', '🚀', '🔬', '⚡', '🌌', '🐱', '🔥', '🧠'];
 
@@ -123,12 +152,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onMcpServersChanged,
   theme,
   chatFontSize,
+  chatLineHeight,
+  chatFontFamily,
   showMascots,
   showAura,
   smoothCaret,
   userProfile,
   onChangeTheme,
   onChangeChatFontSize,
+  onChangeChatLineHeight,
+  onChangeChatFontFamily,
   onToggleMascots,
   onToggleAura,
   onToggleSmoothCaret,
@@ -599,55 +632,159 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 </section>
 
-                {/* Chat Font Size Controls */}
+                {/* Chat Typography: Font Size, Line Height & Font Family */}
                 <section>
                   <div className="mb-3 flex items-center justify-between">
                     <h3 className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
                       <Type className="h-3.5 w-3.5 text-[var(--accent)]" />
-                      对话字号大小
+                      对话排版与字体
                     </h3>
-                    <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2 py-0.5 font-mono text-[11px] font-semibold text-[var(--accent)]">
-                      {chatFontSize}px
-                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2 py-0.5 font-mono text-[11px] font-semibold text-[var(--accent)]">
+                        {chatFontSize}px
+                      </span>
+                      <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
+                        行距 {chatLineHeight.toFixed(2)}
+                      </span>
+                    </div>
                   </div>
-                  <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4">
-                    <div className="flex flex-wrap items-center gap-2">
-                      {FONT_SIZE_PRESETS.map((p) => {
-                        const active = chatFontSize === p.px;
-                        return (
+                  <div className="space-y-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4">
+                    {/* Font Size */}
+                    <div className="space-y-2">
+                      <div className="text-[11px] font-medium text-[var(--text-secondary)]">字号大小</div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {FONT_SIZE_PRESETS.map((p) => {
+                          const active = chatFontSize === p.px;
+                          return (
+                            <button
+                              key={p.px}
+                              type="button"
+                              onClick={() => onChangeChatFontSize(p.px)}
+                              className={`rounded-lg border px-3 py-1 text-xs font-medium transition ${
+                                active
+                                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                                  : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 text-[var(--text-secondary)] hover:border-[var(--border-strong)]'
+                              }`}
+                            >
+                              {p.label} ({p.px}px)
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="flex items-center gap-3">
+                        <span className="text-[11px] text-[var(--text-muted)]">A</span>
+                        <input
+                          type="range"
+                          min={12}
+                          max={20}
+                          step={1}
+                          value={chatFontSize}
+                          onChange={(e) => onChangeChatFontSize(Number(e.target.value))}
+                          className="h-1.5 flex-1 cursor-pointer accent-[#5CC6FC]"
+                        />
+                        <span className="text-base font-semibold text-[var(--text-primary)]">A</span>
+                      </div>
+                    </div>
+
+                    {/* Line Height */}
+                    <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-medium text-[var(--text-secondary)]">行间距</span>
+                        <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                          {chatLineHeight.toFixed(2)}×
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {LINE_HEIGHT_PRESETS.map((p) => {
+                          const active = Math.abs(chatLineHeight - p.value) < 0.01;
+                          return (
+                            <button
+                              key={p.value}
+                              type="button"
+                              onClick={() => onChangeChatLineHeight(p.value)}
+                              className={`rounded-lg border px-3 py-1 text-xs font-medium transition ${
+                                active
+                                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                                  : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 text-[var(--text-secondary)] hover:border-[var(--border-strong)]'
+                              }`}
+                            >
+                              {p.label} ({p.value})
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="flex items-center gap-3">
+                        <span className="text-[10px] text-[var(--text-muted)]">紧</span>
+                        <input
+                          type="range"
+                          min={1.3}
+                          max={2.4}
+                          step={0.05}
+                          value={chatLineHeight}
+                          onChange={(e) => onChangeChatLineHeight(Number(e.target.value))}
+                          className="h-1.5 flex-1 cursor-pointer accent-[#5CC6FC]"
+                        />
+                        <span className="text-[10px] text-[var(--text-muted)]">宽</span>
+                      </div>
+                    </div>
+
+                    {/* Font Family */}
+                    <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3.5">
+                      <div className="text-[11px] font-medium text-[var(--text-secondary)]">对话字体</div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {CHAT_FONT_PRESETS.map((f) => {
+                          const active = chatFontFamily === f.id;
+                          return (
+                            <button
+                              key={f.id}
+                              type="button"
+                              onClick={() => onChangeChatFontFamily(f.id)}
+                              style={{ fontFamily: f.css }}
+                              className={`rounded-lg border px-3 py-1 text-xs font-medium transition ${
+                                active
+                                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                                  : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 text-[var(--text-secondary)] hover:border-[var(--border-strong)]'
+                              }`}
+                            >
+                              {f.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="flex items-center gap-2 pt-0.5">
+                        <input
+                          type="text"
+                          value={CHAT_FONT_PRESETS.some((p) => p.id === chatFontFamily) ? '' : chatFontFamily}
+                          onChange={(e) => onChangeChatFontFamily(e.target.value || 'system')}
+                          placeholder="或输入本机已安装字体名（如 LXGW WenKai、思源黑体、PingFang SC）"
+                          className="flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)] focus:border-[var(--accent)]"
+                        />
+                        {!CHAT_FONT_PRESETS.some((p) => p.id === chatFontFamily) && (
                           <button
-                            key={p.px}
                             type="button"
-                            onClick={() => onChangeChatFontSize(p.px)}
-                            className={`rounded-lg border px-3 py-1 text-xs font-medium transition ${
-                              active
-                                ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
-                                : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 text-[var(--text-secondary)] hover:border-[var(--border-strong)]'
-                            }`}
+                            onClick={() => onChangeChatFontFamily('system')}
+                            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 px-2.5 py-1.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                           >
-                            {p.label} ({p.px}px)
+                            恢复默认
                           </button>
-                        );
-                      })}
+                        )}
+                      </div>
                     </div>
-                    <div className="flex items-center gap-3">
-                      <span className="text-[11px] text-[var(--text-muted)]">A</span>
-                      <input
-                        type="range"
-                        min={12}
-                        max={20}
-                        step={1}
-                        value={chatFontSize}
-                        onChange={(e) => onChangeChatFontSize(Number(e.target.value))}
-                        className="h-1.5 flex-1 cursor-pointer accent-[#5CC6FC]"
-                      />
-                      <span className="text-base font-semibold text-[var(--text-primary)]">A</span>
-                    </div>
+
+                    {/* Live Preview */}
                     <div
-                      className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/65 px-3.5 py-2.5 leading-relaxed text-[var(--text-primary)]"
-                      style={{ fontSize: `${chatFontSize}px` }}
+                      className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/65 px-3.5 py-2.5 text-[var(--text-primary)]"
+                      style={{
+                        fontSize: `${chatFontSize}px`,
+                        lineHeight: chatLineHeight,
+                        fontFamily: resolveChatFontFamilyCss(chatFontFamily),
+                      }}
                     >
-                      实时字号预览：多模型协作对话正文与 <code className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[0.85em] text-[var(--accent)]">inline_code</code> 会按此字号等比缩放。
+                      实时排版预览：多模型协作对话正文与{' '}
+                      <code className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[0.85em] text-[var(--accent)]">
+                        inline_code
+                      </code>{' '}
+                      会按当前字号、行间距与字体实时生效。长段科研讨论与多轮汇报读起来更舒适、不费眼。
                     </div>
                   </div>
                 </section>

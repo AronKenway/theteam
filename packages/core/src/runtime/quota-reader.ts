@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { ProviderQuota } from '@theteam/shared';
+import { buildEnrichedCliEnv, resolveCliBinary } from '../process-utils.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -255,14 +256,22 @@ export async function readAgyLocalQuota(options?: { force?: boolean }): Promise<
     return await inFlightAgyQuota;
   }
 
-  const bin = process.platform === 'win32' ? 'agy.exe' : 'agy';
+  const bin = resolveCliBinary('agy');
+  const env = buildEnrichedCliEnv(bin);
+  const isBatchShim = process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(bin);
   inFlightAgyQuota = (async () => {
     try {
-      const { stdout } = await execFileAsync(bin, ['-p', '/quota', '--print-timeout', '12s'], {
-        timeout: 15_000,
-        windowsHide: true,
-        env: { ...process.env, NO_COLOR: '1', FORCE_COLOR: '0' },
-      });
+      const { stdout } = isBatchShim
+        ? await execFileAsync('cmd.exe', ['/d', '/s', '/c', bin, '-p', '/quota', '--print-timeout', '12s'], {
+            timeout: 15_000,
+            windowsHide: true,
+            env,
+          })
+        : await execFileAsync(bin, ['-p', '/quota', '--print-timeout', '12s'], {
+            timeout: 15_000,
+            windowsHide: true,
+            env,
+          });
       const parsed = parseAgyQuotaOutput(stdout || '');
       cachedAgyQuota = { quota: parsed, fetchedAt: Date.now() };
       return parsed;

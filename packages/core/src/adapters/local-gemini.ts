@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { NormalizedEvent, ProviderHealth, RunRequest } from '@theteam/shared';
-import { killProcessTree, probeCliVersion, spawnCli } from '../process-utils.js';
+import { buildEnrichedCliEnv, killProcessTree, probeCliVersion, resolveCliBinary, spawnCli } from '../process-utils.js';
 import { readAgyLocalQuota } from '../runtime/quota-reader.js';
 import { JsonLineParser } from './jsonl-parser.js';
 import type { RunExecutionContext, WorkerAdapter, WorkerRunResult } from './types.js';
@@ -389,12 +389,23 @@ export function normalizeGeminiEvent(
 }
 
 async function detectAgyBinary(): Promise<string | null> {
-  const bin = process.platform === 'win32' ? 'agy.exe' : 'agy';
+  const resolved = resolveCliBinary('agy');
+  const isWin = process.platform === 'win32';
+  const env = buildEnrichedCliEnv(resolved);
+  const lower = resolved.toLowerCase();
+  const isBatchShim = isWin && (lower.endsWith('.cmd') || lower.endsWith('.bat'));
   try {
-    const { stdout, stderr } = await execFileAsync(bin, ['--version'], {
-      timeout: 5000,
-      windowsHide: true,
-    });
+    const { stdout, stderr } = isBatchShim
+      ? await execFileAsync('cmd.exe', ['/d', '/s', '/c', resolved, '--version'], {
+          env,
+          timeout: 5000,
+          windowsHide: true,
+        })
+      : await execFileAsync(resolved, ['--version'], {
+          env,
+          timeout: 5000,
+          windowsHide: true,
+        });
     const out = (stdout || stderr).trim().split(/\r?\n/)[0];
     return out || 'agy';
   } catch {
@@ -435,7 +446,7 @@ export class LocalGeminiAdapter implements WorkerAdapter {
     let state: GeminiStreamState;
 
     if (useAgy) {
-      command = process.platform === 'win32' ? 'agy.exe' : 'agy';
+      command = resolveCliBinary('agy');
       args = buildAgyArgs(request, ctx.previousSessionId);
       stdinText = `${JSON.stringify({ event: 'user', message: { content: ctx.renderedPrompt } })}\n`;
       state = createGeminiStreamState(

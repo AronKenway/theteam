@@ -3,6 +3,7 @@ import type { NormalizedEvent, RunRequest } from '@theteam/shared';
 import {
   buildCodexApprovalPolicy,
   buildCodexSandboxPolicy,
+  hasEphemeralExternalMcps,
   parseAppServerRateLimits,
   parseCodexAccountRateLimits,
 } from '../src/adapters/codex-app-server.js';
@@ -442,5 +443,12 @@ describe('Adapter Event Normalizers', () => {
         bridgeStats: { connections: 1, authenticated: 1, authRejected: 0 },
       }),
     ).toBeNull();
+  });
+
+  it('distinguishes persistent web-access browser MCP from ephemeral heavy MCP servers', () => {
+    expect(hasEphemeralExternalMcps([])).toBe(false);
+    expect(hasEphemeralExternalMcps(['web-access', 'browser-cdp', 'web-access_browser-cdp'])).toBe(false);
+    expect(hasEphemeralExternalMcps(['web-access', 'matlab-mcp'])).toBe(true);
+    expect(hasEphemeralExternalMcps(['solidworks'])).toBe(true);
   });
 });

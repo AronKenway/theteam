@@ -367,16 +367,21 @@ select optgroup {
   animation: mascot-hop 0.65s var(--prism-ease-spring) infinite;
 }
 
-/* Editorial Prose Typography (Dark & Light Adaptive, Driven by --chat-font-size) */
+/* Editorial Prose Typography (Dark & Light Adaptive, Driven by --chat-font-size / --chat-line-height / --chat-font-family) */
 :root {
   --chat-font-size: 15px;
+  --chat-line-height: 1.72;
+  --chat-font-family: inherit;
 }
 .harness-chat-text {
   font-size: var(--chat-font-size, 15px);
+  line-height: var(--chat-line-height, 1.72) !important;
+  font-family: var(--chat-font-family, inherit);
 }
 .harness-prose {
   font-size: var(--chat-font-size, 15px);
-  line-height: 1.72;
+  line-height: var(--chat-line-height, 1.72);
+  font-family: var(--chat-font-family, inherit);
   color: var(--text-primary);
   min-width: 0;
   max-width: 100%;

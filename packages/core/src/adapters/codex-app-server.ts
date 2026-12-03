@@ -7,7 +7,7 @@ import type {
   QuotaResetCredit,
   RunRequest,
 } from '@theteam/shared';
-import { killProcessTree } from '../process-utils.js';
+import { buildEnrichedCliEnv, killProcessTree, resolveCliBinary } from '../process-utils.js';
 import type { RunExecutionContext, WorkerRunResult } from './types.js';
 
 interface RpcPending {
@@ -167,6 +167,17 @@ export function parseCodexAccountRateLimits(payload: Record<string, unknown>): P
  * - Applies per-turn `sandboxPolicy` & `approvalPolicy` dynamically (including native Guided approvals).
  * - Uses `turn/interrupt` for clean instant aborts without terminating the warm daemon.
  */
+const PERSISTENT_BROWSER_MCP_RE = /^(?:web[-_]?access|browser[-_]?cdp|web[-_]?access[_-]browser[-_]?cdp)$/i;
+const EPHEMERAL_MCP_IDLE_RECYCLE_MS = 15_000;
+
+export function hasEphemeralExternalMcps(enabledMcpNames?: string[]): boolean {
+  if (!enabledMcpNames || enabledMcpNames.length === 0) return false;
+  return enabledMcpNames.some((name) => {
+    const clean = name.trim();
+    return Boolean(clean) && !PERSISTENT_BROWSER_MCP_RE.test(clean);
+  });
+}
+
 export class CodexAppServerClient {
   private child: ChildProcess | null = null;
   private initializedPromise: Promise<void> | null = null;
@@ -183,12 +194,37 @@ export class CodexAppServerClient {
   private lastResetCredits?: { availableCount: number; credits: QuotaResetCredit[] };
   private lastAccountQuota: ProviderQuota | null = null;
   private lastRateLimitsReadAt = 0;
+  private hasEphemeralExternalMcpsLoaded = false;
+  private ephemeralRecycleTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor() {
     process.once('exit', () => this.dispose());
   }
 
+  private clearEphemeralRecycleTimer(): void {
+    if (this.ephemeralRecycleTimer) {
+      clearTimeout(this.ephemeralRecycleTimer);
+      this.ephemeralRecycleTimer = null;
+    }
+  }
+
+  private scheduleEphemeralRecycleIfIdle(): void {
+    this.clearEphemeralRecycleTimer();
+    if (!this.hasEphemeralExternalMcpsLoaded || this.activeByThread.size > 0 || !this.child) {
+      return;
+    }
+    this.ephemeralRecycleTimer = setTimeout(() => {
+      this.ephemeralRecycleTimer = null;
+      if (this.activeByThread.size === 0 && this.hasEphemeralExternalMcpsLoaded) {
+        this.dispose();
+      }
+    }, EPHEMERAL_MCP_IDLE_RECYCLE_MS);
+    this.ephemeralRecycleTimer.unref?.();
+  }
+
   dispose(): void {
+    this.clearEphemeralRecycleTimer();
+    this.hasEphemeralExternalMcpsLoaded = false;
     if (this.child) {
       killProcessTree(this.child);
       this.child = null;
@@ -232,21 +268,35 @@ export class CodexAppServerClient {
     }
 
     const isWin = process.platform === 'win32';
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
-      PYTHONIOENCODING: 'utf-8',
-      FORCE_COLOR: '0',
-      NO_COLOR: '1',
-    };
+    const resolvedCodex = resolveCliBinary('codex');
+    const env = buildEnrichedCliEnv(resolvedCodex);
+    const lowerCodex = resolvedCodex.toLowerCase();
+    const isBatchShim =
+      isWin &&
+      (lowerCodex.endsWith('.cmd') ||
+        lowerCodex.endsWith('.bat') ||
+        (!lowerCodex.endsWith('.exe') && !resolvedCodex.includes('\\') && !resolvedCodex.includes('/')));
 
-    const child = isWin
-      ? spawn('cmd.exe', ['/d', '/s', '/c', 'codex.cmd', 'app-server', '--stdio', ...disableArgs], {
-          cwd,
-          env,
-          stdio: ['pipe', 'pipe', 'pipe'],
-          windowsHide: true,
-        })
-      : spawn('codex', ['app-server', '--stdio', ...disableArgs], {
+    const child = isBatchShim
+      ? spawn(
+          'cmd.exe',
+          [
+            '/d',
+            '/s',
+            '/c',
+            lowerCodex.endsWith('.cmd') || lowerCodex.endsWith('.bat') ? resolvedCodex : `${resolvedCodex}.cmd`,
+            'app-server',
+            '--stdio',
+            ...disableArgs,
+          ],
+          {
+            cwd,
+            env,
+            stdio: ['pipe', 'pipe', 'pipe'],
+            windowsHide: true,
+          },
+        )
+      : spawn(resolvedCodex, ['app-server', '--stdio', ...disableArgs], {
           cwd,
           env,
           stdio: ['pipe', 'pipe', 'pipe'],
@@ -636,6 +686,7 @@ export class CodexAppServerClient {
       }
       active.settled = true;
       this.activeByThread.delete(threadId);
+      this.scheduleEphemeralRecycleIfIdle();
       const exitCode = status === 'completed' ? 0 : status === 'interrupted' ? 130 : 1;
       active.resolve({
         sessionId: threadId,
@@ -654,6 +705,10 @@ export class CodexAppServerClient {
     ctx: RunExecutionContext,
     disabledMcpNames: string[],
   ): Promise<WorkerRunResult> {
+    this.clearEphemeralRecycleTimer();
+    if (hasEphemeralExternalMcps(ctx.enabledMcpNames)) {
+      this.hasEphemeralExternalMcpsLoaded = true;
+    }
     await this.ensureReady(disabledMcpNames, ctx.workspace.rootPath);
     if (ctx.abortSignal.aborted) {
       return { sessionId: ctx.previousSessionId, finalText: '', exitCode: 130 };
