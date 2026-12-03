@@ -1117,9 +1117,10 @@ export class HarnessOrchestrator extends EventEmitter {
       dispatchDepth?: number;
     },
   ): Promise<{ ok: boolean; finalText: string; errorMessage?: string }> {
-    // Per-(workspace, provider) lane so Claude, Gemini, and Codex run 100% in parallel
-    // and never block each other; only back-to-back writes on the SAME provider serialize.
-    const lockLane = `${request.workspaceId}::${request.provider}`;
+    // Per-(task, provider) lane so:
+    // - Back-to-back turns for the SAME provider in the SAME conversation serialize (protecting shared sessionId).
+    // - Different conversations / branched chats (even in the same workspace) and different providers run in parallel!
+    const lockLane = `${request.taskId}::${request.provider}`;
     const lockMode = request.permission === 'read-only' ? 'read' : 'write';
     let release = () => {};
 
@@ -1148,7 +1149,7 @@ export class HarnessOrchestrator extends EventEmitter {
             this.emitEvent({
               type: 'thinking.delta',
               runId: request.runId,
-              delta: `[排队中] 同模型 ${PROVIDER_DISPLAY[request.provider]} 上一轮仍在执行，等待完成后将自动开始（可随时点击停止取消）...\n`,
+              delta: `[排队中] 当前对话的 ${PROVIDER_DISPLAY[request.provider]} 上一轮仍在执行，等待完成后将自动开始（可随时点击停止取消）...\n`,
               ts: Date.now(),
             });
           },

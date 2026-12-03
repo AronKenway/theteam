@@ -2,6 +2,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import type { NormalizedEvent, ProviderHealth, RunRequest } from '@theteam/shared';
+import type { RunExecutionContext, WorkerAdapter, WorkerRunResult } from '../src/adapters/types.js';
+import { HarnessOrchestrator } from '../src/runtime/orchestrator.js';
 import { HarnessStore } from '../src/storage/workspace-store.js';
 
 describe('Conversation Rewind, Retract & Branching', () => {
@@ -99,6 +102,85 @@ describe('Conversation Rewind, Retract & Branching', () => {
       // Single-run delete removes only the targeted run
       expect(store.deleteSingleRun(task.id, 'r-2')).toBe(true);
       expect(store.listRuns(task.id).map((r) => r.id)).toEqual(['r-1', 'r-3']);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('runs the same provider in parallel across branched conversations without queueing', async () => {
+    const { store, ws, task } = makeStore();
+    try {
+      let releaseParent!: () => void;
+      const parentGate = new Promise<void>((r) => {
+        releaseParent = r;
+      });
+      const activeTaskIds: string[] = [];
+      let maxConcurrent = 0;
+
+      const fakeClaude: WorkerAdapter = {
+        id: 'claude-vps',
+        async checkHealth(): Promise<ProviderHealth> {
+          return { provider: 'claude-vps', available: true };
+        },
+        async run(request: RunRequest, _ctx: RunExecutionContext): Promise<WorkerRunResult> {
+          activeTaskIds.push(request.taskId);
+          maxConcurrent = Math.max(maxConcurrent, activeTaskIds.length);
+          if (request.taskId === task.id) {
+            await parentGate;
+          }
+          activeTaskIds.splice(activeTaskIds.indexOf(request.taskId), 1);
+          return { finalText: `done:${request.taskId}`, exitCode: 0 };
+        },
+      };
+
+      const orchestrator = new HarnessOrchestrator(store, [fakeClaude]);
+      const events: NormalizedEvent[] = [];
+      orchestrator.on('event', (ev: NormalizedEvent) => events.push(ev));
+
+      const branchTask = store.createTask(ws.id, '主线对话 · 分支');
+
+      // Start long-running writable Claude run on parent task
+      const parentRun = await orchestrator.startRun({
+        workspaceId: ws.id,
+        taskId: task.id,
+        provider: 'claude-vps',
+        permission: 'full-auto',
+        sessionStrategy: 'fresh',
+        userMessage: 'long task on main',
+        requireStructuredHandoff: false,
+      });
+
+      // Immediately start writable Claude run on branched task in the SAME workspace
+      const branchRun = await orchestrator.startRun({
+        workspaceId: ws.id,
+        taskId: branchTask.id,
+        provider: 'claude-vps',
+        permission: 'full-auto',
+        sessionStrategy: 'fresh',
+        userMessage: 'parallel discussion on branch',
+        requireStructuredHandoff: false,
+      });
+
+      // Branched run must finish BEFORE parentGate is released (proving zero queueing!)
+      const deadline = Date.now() + 3000;
+      while (
+        !events.some((e) => e.type === 'run.completed' && e.runId === branchRun.id) &&
+        Date.now() < deadline
+      ) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(events.some((e) => e.type === 'run.completed' && e.runId === branchRun.id)).toBe(true);
+      expect(maxConcurrent).toBe(2);
+
+      releaseParent();
+      const deadline2 = Date.now() + 3000;
+      while (
+        !events.some((e) => e.type === 'run.completed' && e.runId === parentRun.id) &&
+        Date.now() < deadline2
+      ) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(events.some((e) => e.type === 'run.completed' && e.runId === parentRun.id)).toBe(true);
     } finally {
       store.close();
     }
