@@ -301,4 +301,81 @@ describe('peer_dispatch end to end', () => {
       { provider: 'claude', depth: 3, canDispatch: false, hasRootIntent: true },
     ]);
   });
+
+  it('excludes bulky imported-recent history and inherits chosen model/effort on peer_dispatch', async () => {
+    const dataDir = makeTempDir('myharness-dispatch-lean-data-');
+    const repoDir = makeTempDir('myharness-dispatch-lean-repo-');
+    const store = new HarnessStore(dataDir);
+    stores.push(store);
+    const events: NormalizedEvent[] = [];
+
+    let codexSawModel: string | undefined;
+    let codexSawEffort: string | undefined;
+    let codexSawImportedRecent = false;
+
+    const claude: WorkerAdapter = {
+      id: 'claude-vps',
+      async checkHealth(): Promise<ProviderHealth> {
+        return { provider: 'claude-vps', available: true };
+      },
+      async run(_request: RunRequest, ctx: RunExecutionContext): Promise<WorkerRunResult> {
+        if (ctx.dispatchPeer) {
+          await ctx.dispatchPeer({ peer: 'codex-local', instruction: '只查文献并写报告' });
+        }
+        return { finalText: '已派发 Codex', exitCode: 0 };
+      },
+    };
+
+    const codex: WorkerAdapter = {
+      id: 'codex-local',
+      async checkHealth(): Promise<ProviderHealth> {
+        return { provider: 'codex-local', available: true };
+      },
+      async run(request: RunRequest, ctx: RunExecutionContext): Promise<WorkerRunResult> {
+        codexSawModel = request.model;
+        codexSawEffort = request.effort;
+        codexSawImportedRecent = ctx.renderedPrompt.includes('HUGE_IMPORTED_HISTORY_BLOB');
+        return { finalText: '文献已整理', exitCode: 0 };
+      },
+    };
+
+    const orchestrator = new HarnessOrchestrator(store, [claude, codex]);
+    orchestrator.on('event', (ev: NormalizedEvent) => events.push(ev));
+    const ws = store.createWorkspace({ name: 'LeanRepo', rootPath: repoDir });
+    const task = store.createTask(ws.id, 'LeanTask');
+    fs.writeFileSync(
+      path.join(path.dirname(task.specPath), 'imported-recent.md'),
+      'HUGE_IMPORTED_HISTORY_BLOB '.repeat(500),
+      'utf8',
+    );
+
+    // User previously ran Codex with explicit model/effort
+    const warmup = await orchestrator.startRun({
+      workspaceId: ws.id,
+      taskId: task.id,
+      provider: 'codex-local',
+      model: 'gpt-6.2-sol',
+      effort: 'medium',
+      permission: 'read-only',
+      sessionStrategy: 'fresh',
+      userMessage: 'hi',
+      requireStructuredHandoff: false,
+    });
+    await waitUntil(() => events.some((e) => e.type === 'run.completed' && e.runId === warmup.id));
+
+    await orchestrator.startRun({
+      workspaceId: ws.id,
+      taskId: task.id,
+      provider: 'claude-vps',
+      permission: 'full-auto',
+      sessionStrategy: 'fresh',
+      userMessage: '让 Codex 查文献',
+      requireStructuredHandoff: false,
+    });
+
+    await waitUntil(() => events.filter((e) => e.type === 'run.completed').length === 3, 5000);
+    expect(codexSawModel).toBe('gpt-6.2-sol');
+    expect(codexSawEffort).toBe('medium');
+    expect(codexSawImportedRecent).toBe(false);
+  });
 });

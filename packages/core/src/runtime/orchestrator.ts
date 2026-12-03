@@ -10,6 +10,7 @@ import type {
   ParallelReviewInput,
   ProviderHealth,
   ProviderId,
+  ReasoningEffort,
   RoundtableInput,
   RunRecord,
   RunRequest,
@@ -132,6 +133,7 @@ export class HarnessOrchestrator extends EventEmitter {
   private readonly adapters: Map<ProviderId, WorkerAdapter>;
   private readonly activeControllers = new Map<string, AbortController>();
   private readonly runDispatchChains = new Map<string, DispatchChainState>();
+  private readonly lastProviderPrefs = new Map<ProviderId, { model?: string; effort?: ReasoningEffort }>();
 
   constructor(store?: HarnessStore, adapters?: WorkerAdapter[]) {
     super();
@@ -159,7 +161,30 @@ export class HarnessOrchestrator extends EventEmitter {
     return await Promise.all(checks);
   }
 
+  private resolvePeerModelPrefs(
+    provider: ProviderId,
+    taskId: string,
+  ): { model?: string; effort?: ReasoningEffort } {
+    const cached = this.lastProviderPrefs.get(provider);
+    if (cached && (cached.model || cached.effort)) return cached;
+    const recent = this.store
+      .listRuns(taskId)
+      .slice()
+      .reverse()
+      .find((r) => r.provider === provider && (r.model || r.effort));
+    if (recent) {
+      return { model: recent.model, effort: recent.effort };
+    }
+    return {};
+  }
+
   async startRun(input: StartRunInput): Promise<RunRecord> {
+    if (input.model || input.effort) {
+      this.lastProviderPrefs.set(input.provider, {
+        model: input.model,
+        effort: input.effort,
+      });
+    }
     const { record, request, adapter, abortController } = await this.prepareRun(input);
     void this.executeRun(request, adapter, abortController, { acquireLock: true, enablePeerConsult: true });
     return record;
@@ -820,15 +845,22 @@ export class HarnessOrchestrator extends EventEmitter {
       '请以只读顾问视角直接给出清晰、有建设性的回复（指出盲区、权衡、具体建议或反驳意见），不需要输出 Handoff 标记。',
     ].join('\n');
 
+    const peerPrefs = this.resolvePeerModelPrefs(peerReq.peer, parentRequest.taskId);
     const { record, request, adapter, abortController } = await this.prepareRun({
       workspaceId: parentRequest.workspaceId,
       taskId: parentRequest.taskId,
       provider: peerReq.peer,
+      model: peerPrefs.model,
+      effort: peerPrefs.effort,
       permission: 'read-only',
       sessionStrategy: 'fresh',
       userMessage: prompt,
       extraFilePaths: peerReq.files,
-      contextOverrides: [{ id: 'git-diff', enabled: Boolean(peerReq.includeGitDiff) }],
+      contextOverrides: [
+        { id: 'imported-recent', enabled: false },
+        { id: 'imported-full', enabled: false },
+        { id: 'git-diff', enabled: Boolean(peerReq.includeGitDiff) },
+      ],
       requireStructuredHandoff: false,
     });
 
@@ -882,14 +914,23 @@ export class HarnessOrchestrator extends EventEmitter {
     chain.totalDispatches += 1;
 
     const fromDisplay = PROVIDER_DISPLAY[parentRequest.provider];
+    const peerPrefs = this.resolvePeerModelPrefs(req.peer, parentRequest.taskId);
     const { record, request, adapter, abortController } = await this.prepareRun(
       {
         workspaceId: parentRequest.workspaceId,
         taskId: parentRequest.taskId,
         provider: req.peer,
+        model: peerPrefs.model,
+        effort: peerPrefs.effort,
         permission: parentRequest.permission,
         sessionStrategy: req.sessionStrategy ?? 'fresh',
         userMessage: formatDispatchMessage(fromDisplay, req.instruction, false),
+        // Exclude bulky imported verbatim history (often 50KB+) from cold fresh dispatched tasks;
+        // concise memory/spec/handoff + research layers + the dispatch brief are already injected.
+        contextOverrides: [
+          { id: 'imported-recent', enabled: false },
+          { id: 'imported-full', enabled: false },
+        ],
         requireStructuredHandoff: true,
       },
       {
@@ -960,6 +1001,10 @@ export class HarnessOrchestrator extends EventEmitter {
         permission: rec.permission,
         sessionStrategy: 'fresh',
         userMessage: confirmedMessage,
+        contextOverrides: [
+          { id: 'imported-recent', enabled: false },
+          { id: 'imported-full', enabled: false },
+        ],
         requireStructuredHandoff: true,
       },
       {
