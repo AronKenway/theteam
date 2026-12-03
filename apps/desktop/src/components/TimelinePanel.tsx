@@ -10,7 +10,9 @@ import {
   History,
   ImagePlus,
   Loader2,
+  Maximize2,
   MessagesSquare,
+  Minimize2,
   Pencil,
   Plug,
   Plus,
@@ -868,6 +870,23 @@ const RunBubbleRow = memo(function RunBubbleRow({
   );
 });
 
+const COMPOSER_HEIGHT_STORAGE_KEY = 'myharness.composerHeight';
+const COMPOSER_MIN_HEIGHT = 68;
+const COMPOSER_AUTO_MAX_HEIGHT = 280;
+const COMPOSER_MAX_HEIGHT = 520;
+
+function readSavedComposerHeight(): number | null {
+  try {
+    const raw = window.localStorage.getItem(COMPOSER_HEIGHT_STORAGE_KEY);
+    if (!raw) return null;
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return null;
+    return Math.max(COMPOSER_MIN_HEIGHT, Math.min(COMPOSER_MAX_HEIGHT, Math.round(n)));
+  } catch {
+    return null;
+  }
+}
+
 export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   workspaceId,
   taskTitle,
@@ -927,6 +946,9 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   const [mcpOpen, setMcpOpen] = useState(false);
   const [daemonBase, setDaemonBase] = useState('http://127.0.0.1:47821');
   const [lightboxImg, setLightboxImg] = useState<{ url: string; name: string } | null>(null);
+  const [composerHeight, setComposerHeight] = useState<number | null>(() => readSavedComposerHeight());
+  const [composerExpanded, setComposerExpanded] = useState(false);
+  const [resizingComposer, setResizingComposer] = useState(false);
   const enabledMcpCount = mcpServers.filter((m) => m.enabled).length;
 
   useEffect(() => {
@@ -941,9 +963,70 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   const topSentinelRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const composerBoxRef = useRef<HTMLDivElement>(null);
   const dragDepthRef = useRef(0);
   const prevScrollHeightRef = useRef<number | null>(null);
   const lastTailRunIdRef = useRef<string | null>(null);
+
+  const handleResetComposerHeight = useCallback(() => {
+    setComposerExpanded(false);
+    setComposerHeight(null);
+    try {
+      window.localStorage.removeItem(COMPOSER_HEIGHT_STORAGE_KEY);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const handleComposerResizeStart = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      const taEl = composerBoxRef.current?.querySelector('textarea');
+      const startHeight = taEl?.offsetHeight ?? composerHeight ?? 84;
+      const startY = e.clientY;
+      const maxAllowed = Math.min(
+        COMPOSER_MAX_HEIGHT,
+        Math.max(240, Math.floor(window.innerHeight * 0.6)),
+      );
+      let latestHeight = Math.max(COMPOSER_MIN_HEIGHT, Math.min(maxAllowed, startHeight));
+
+      setComposerExpanded(false);
+      setResizingComposer(true);
+      document.body.style.cursor = 'ns-resize';
+      document.body.style.userSelect = 'none';
+
+      const onMouseMove = (moveEvent: MouseEvent) => {
+        const delta = startY - moveEvent.clientY;
+        latestHeight = Math.max(
+          COMPOSER_MIN_HEIGHT,
+          Math.min(maxAllowed, Math.round(startHeight + delta)),
+        );
+        setComposerHeight(latestHeight);
+      };
+
+      const onMouseUp = () => {
+        window.removeEventListener('mousemove', onMouseMove);
+        window.removeEventListener('mouseup', onMouseUp);
+        setResizingComposer(false);
+        document.body.style.cursor = '';
+        document.body.style.userSelect = '';
+        try {
+          window.localStorage.setItem(COMPOSER_HEIGHT_STORAGE_KEY, String(latestHeight));
+        } catch {
+          // ignore storage errors
+        }
+      };
+
+      window.addEventListener('mousemove', onMouseMove);
+      window.addEventListener('mouseup', onMouseUp);
+    },
+    [composerHeight],
+  );
+
+  const effectiveComposerHeight = composerExpanded
+    ? Math.max(280, Math.min(480, Math.floor((typeof window !== 'undefined' ? window.innerHeight : 800) * 0.42)))
+    : composerHeight;
 
   const runningRuns = runs.filter((r) => r.record.status === 'running');
   const isStreaming = runningRuns.length > 0;
@@ -1675,9 +1758,29 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           )}
 
           <div
+            ref={composerBoxRef}
             data-streaming={isStreaming ? 'true' : 'false'}
             className="prism-composer rounded-2xl p-3"
           >
+            {/* Top-Edge Drag Handle for Resizing Composer Height */}
+            <div
+              role="separator"
+              aria-orientation="horizontal"
+              aria-label="拖拽调整输入框高度"
+              title="上下拖拽调整输入框高度 · 双击恢复自动高度"
+              onMouseDown={handleComposerResizeStart}
+              onDoubleClick={handleResetComposerHeight}
+              className="group absolute -top-2 left-8 right-36 z-20 flex h-4 cursor-ns-resize items-center justify-center"
+            >
+              <span
+                className={`h-1 rounded-full transition-all duration-150 ${
+                  resizingComposer
+                    ? 'w-20 bg-[var(--accent)] shadow-[0_0_10px_var(--accent)]'
+                    : 'w-11 bg-[var(--border-strong)]/60 group-hover:w-20 group-hover:bg-[var(--accent)]/85'
+                }`}
+              />
+            </div>
+
             {/* Quick @Member Group Bar */}
             <div className="mb-2 flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2">
               <div className="flex flex-wrap items-center gap-1.5">
@@ -1720,9 +1823,41 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                   </span>
                 )}
               </div>
-              <span className="hidden font-mono text-[10px] text-[var(--text-muted)] md:inline">
-                输入 @ 多人点名 · 输入 / 调用 Skill
-              </span>
+              <div className="flex shrink-0 items-center gap-2">
+                <span className="hidden font-mono text-[10px] text-[var(--text-muted)] lg:inline">
+                  输入 @ 多人点名 · 输入 / 调用 Skill
+                </span>
+                {composerHeight !== null && !composerExpanded && (
+                  <button
+                    type="button"
+                    onClick={handleResetComposerHeight}
+                    title="恢复输入框自动伸缩高度（也可双击顶部拖拽条恢复）"
+                    className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-hover)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                  >
+                    自动高度
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setComposerExpanded((v) => !v)}
+                  title={
+                    composerExpanded
+                      ? '收起输入框'
+                      : '展开大输入框（也可拖拽顶部边缘自由调整高度）'
+                  }
+                  className={`flex h-6 w-6 items-center justify-center rounded-lg border transition ${
+                    composerExpanded
+                      ? 'border-[var(--accent)]/50 bg-[var(--accent-soft)] text-[var(--accent)]'
+                      : 'border-transparent text-[var(--text-muted)] hover:border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {composerExpanded ? (
+                    <Minimize2 className="h-3.5 w-3.5" />
+                  ) : (
+                    <Maximize2 className="h-3.5 w-3.5" />
+                  )}
+                </button>
+              </div>
             </div>
 
             {/* Uploaded Attachment Preview Chips (Thumbnails & Files) */}
@@ -1830,7 +1965,13 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                 }
               }}
               placeholder={`在群里给 @${activeMember.shortName} 发消息（输入 @ 可点名多人，输入 / 调用 Skill，支持拖拽与 Ctrl+V 截图）...`}
-              className="harness-chat-text max-h-44 w-full resize-none bg-transparent px-1 leading-relaxed text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+              autoGrow={{ minHeight: COMPOSER_MIN_HEIGHT, maxHeight: COMPOSER_AUTO_MAX_HEIGHT }}
+              style={
+                effectiveComposerHeight !== null
+                  ? { height: effectiveComposerHeight }
+                  : undefined
+              }
+              className="harness-chat-text w-full resize-none overflow-y-auto bg-transparent px-1 text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
             />
 
             {/* Bottom Controls */}

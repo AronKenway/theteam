@@ -11,6 +11,11 @@ interface SmoothCaretTextareaProps {
   smoothCaret?: boolean;
   accentColor?: string;
   className?: string;
+  style?: React.CSSProperties;
+  autoGrow?: {
+    minHeight?: number;
+    maxHeight?: number;
+  };
 }
 
 const MIRROR_STYLE_PROPS: Array<keyof CSSStyleDeclaration> = [
@@ -52,6 +57,8 @@ export const SmoothCaretTextarea: React.FC<SmoothCaretTextareaProps> = ({
   smoothCaret = true,
   accentColor,
   className = '',
+  style,
+  autoGrow,
 }) => {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const mirrorRef = useRef<HTMLDivElement | null>(null);
@@ -179,6 +186,32 @@ export const SmoothCaretTextarea: React.FC<SmoothCaretTextareaProps> = ({
     }, 420);
   }, []);
 
+  const explicitHeight = style?.height;
+  const autoGrowMin = autoGrow?.minHeight;
+  const autoGrowMax = autoGrow?.maxHeight;
+
+  useLayoutEffect(() => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+
+    if (explicitHeight !== undefined) {
+      ta.style.height = typeof explicitHeight === 'number' ? `${explicitHeight}px` : explicitHeight;
+      if (focused && !isComposing) measureCaret(true);
+      return;
+    }
+
+    if (autoGrowMin !== undefined || autoGrowMax !== undefined) {
+      const minH = autoGrowMin ?? 68;
+      const maxH = autoGrowMax ?? 280;
+      const prevScrollTop = ta.scrollTop;
+      ta.style.height = '0px';
+      const next = Math.max(minH, Math.min(ta.scrollHeight, maxH));
+      ta.style.height = `${next}px`;
+      ta.scrollTop = prevScrollTop;
+      if (focused && !isComposing) measureCaret(true);
+    }
+  }, [value, explicitHeight, autoGrowMin, autoGrowMax, focused, isComposing, measureCaret]);
+
   useLayoutEffect(() => {
     if (focused && !isComposing) {
       measureCaret(false);
@@ -277,7 +310,8 @@ export const SmoothCaretTextarea: React.FC<SmoothCaretTextareaProps> = ({
         onPaste={onPaste}
         placeholder={placeholder}
         style={{
-          caretColor: showOpticalCaret ? 'transparent' : undefined,
+          ...style,
+          caretColor: showOpticalCaret ? 'transparent' : style?.caretColor,
         }}
         className={className}
       />
