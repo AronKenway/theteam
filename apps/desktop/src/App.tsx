@@ -281,6 +281,9 @@ export function App() {
   const [expandedArchiveIds, setExpandedArchiveIds] = useState<Record<string, boolean>>({});
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   const [pendingResearchNodeId, setPendingResearchNodeId] = useState<string | null>(null);
+  const [renamingWsId, setRenamingWsId] = useState<string | null>(null);
+  const [wsRenameDraft, setWsRenameDraft] = useState('');
+  const wsRenameCancelledRef = useRef(false);
   const [renamingTaskId, setRenamingTaskId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [taskContextMenu, setTaskContextMenu] = useState<{
@@ -991,6 +994,27 @@ export function App() {
     setActiveTaskId(task.id);
   };
 
+  const handleStartRenameWorkspace = (ws: WorkspaceConfig) => {
+    wsRenameCancelledRef.current = false;
+    setRenamingTaskId(null);
+    setRenamingWsId(ws.id);
+    setWsRenameDraft(ws.name);
+  };
+
+  const handleRenameWorkspaceSubmit = async (wsId: string) => {
+    if (wsRenameCancelledRef.current) {
+      wsRenameCancelledRef.current = false;
+      setRenamingWsId(null);
+      return;
+    }
+    const clean = wsRenameDraft.trim();
+    const current = workspaces.find((w) => w.id === wsId);
+    setRenamingWsId(null);
+    if (!clean || (current && clean === current.name)) return;
+    const { workspace } = await daemonApi.updateWorkspace(wsId, { name: clean });
+    setWorkspaces((prev) => prev.map((w) => (w.id === wsId ? workspace : w)));
+  };
+
   const handleRenameTaskSubmit = async (wsId: string, taskId: string) => {
     const clean = renameDraft.trim();
     setRenamingTaskId(null);
@@ -1486,6 +1510,7 @@ export function App() {
                 const wsView = isResearchEnabled ? (researchViews[ws.id] ?? 'chat') : 'chat';
                 const isExpanded = expandedWsIds[ws.id] ?? true;
                 const isCurrentWs = ws.id === activeWorkspaceId;
+                const isRenamingWs = renamingWsId === ws.id;
 
                 return (
                   <div key={ws.id} className="space-y-0.5">
@@ -1495,7 +1520,7 @@ export function App() {
                         e.preventDefault();
                         e.stopPropagation();
                         const menuW = 200;
-                        const menuH = 120;
+                        const menuH = 160;
                         const x = Math.min(e.clientX, window.innerWidth - menuW - 12);
                         const y = Math.min(e.clientY, window.innerHeight - menuH - 12);
                         setWorkspaceContextMenu({
@@ -1510,88 +1535,129 @@ export function App() {
                           : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                       }`}
                     >
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setExpandedWsIds((prev) => ({ ...prev, [ws.id]: !isExpanded }));
-                          setActiveWorkspaceId(ws.id);
-                        }}
-                        title={ws.rootPath}
-                        className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
-                      >
-                        {isExpanded ? (
-                          <ChevronDown className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
-                        ) : (
-                          <ChevronRight className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
-                        )}
-                        {isExpanded ? (
-                          <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
-                        ) : (
-                          <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-                        )}
-                        <span className="truncate font-semibold">{ws.name}</span>
-                      </button>
-
-                      {isResearchEnabled && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setActiveWorkspaceId(ws.id);
-                            setExpandedWsIds((prev) => ({ ...prev, [ws.id]: true }));
-                            setResearchViews((prev) => ({ ...prev, [ws.id]: 'research' }));
-                            if (!wsGraph) void refreshResearchGraph(ws.id);
-                          }}
-                          title="研究模式已开启"
-                          className="shrink-0 rounded p-1 text-[var(--accent)] transition hover:bg-[var(--bg-active)]"
-                        >
-                          <GitBranch className="h-3 w-3" />
-                        </button>
-                      )}
-
-                      {/* Hover Quick Actions for this Project */}
-                      <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition group-hover:opacity-100">
-                        {!isResearchEnabled && (
+                      {isRenamingWs ? (
+                        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                          {isExpanded ? (
+                            <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                          ) : (
+                            <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                          )}
+                          <input
+                            autoFocus
+                            value={wsRenameDraft}
+                            onFocus={(e) => e.currentTarget.select()}
+                            onChange={(e) => setWsRenameDraft(e.target.value)}
+                            onBlur={() => void handleRenameWorkspaceSubmit(ws.id)}
+                            onKeyDown={(e) => {
+                              if (e.nativeEvent.isComposing) return;
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                void handleRenameWorkspaceSubmit(ws.id);
+                              } else if (e.key === 'Escape') {
+                                e.preventDefault();
+                                wsRenameCancelledRef.current = true;
+                                setRenamingWsId(null);
+                              }
+                            }}
+                            maxLength={80}
+                            placeholder="输入项目名称..."
+                            className="min-w-0 flex-1 rounded bg-[var(--bg-input)] px-1.5 py-0.5 text-xs font-semibold text-[var(--text-primary)] outline-none ring-1 ring-[var(--accent)]"
+                          />
+                        </div>
+                      ) : (
+                        <>
                           <button
                             type="button"
-                            onClick={() => void handleToggleResearchMode(ws, true)}
-                            title="开启研究模式"
-                            className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--accent)]"
+                            onClick={() => {
+                              setExpandedWsIds((prev) => ({ ...prev, [ws.id]: !isExpanded }));
+                              setActiveWorkspaceId(ws.id);
+                            }}
+                            title={`${ws.rootPath}\n右键或点击右侧铅笔图标可重命名项目`}
+                            className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                           >
-                            <GitBranch className="h-3 w-3" />
+                            {isExpanded ? (
+                              <ChevronDown className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                            ) : (
+                              <ChevronRight className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                            )}
+                            {isExpanded ? (
+                              <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                            ) : (
+                              <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                            )}
+                            <span className="truncate font-semibold">{ws.name}</span>
                           </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => void handleCreateQuickTask(ws.id)}
-                          title={`在 ${ws.name} 中新建对话`}
-                          className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)]"
-                        >
-                          <Plus className="h-3 w-3" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setActiveWorkspaceId(ws.id);
-                            setImportOpen(true);
-                          }}
-                          title={`导入 ClaudeWeb 会话到 ${ws.name}`}
-                          className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-[#E07A57]"
-                        >
-                          <CloudDownload className="h-3 w-3" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (window.confirm(`从列表移除项目「${ws.name}」？（不会删除电脑里的源码文件）`)) {
-                              void handleDeleteWorkspace(ws.id);
-                            }
-                          }}
-                          title="从列表移除项目（不删除磁盘文件）"
-                          className="rounded p-1 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400"
-                        >
-                          <Trash2 className="h-3 w-3" />
-                        </button>
-                      </div>
+
+                          {isResearchEnabled && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setActiveWorkspaceId(ws.id);
+                                setExpandedWsIds((prev) => ({ ...prev, [ws.id]: true }));
+                                setResearchViews((prev) => ({ ...prev, [ws.id]: 'research' }));
+                                if (!wsGraph) void refreshResearchGraph(ws.id);
+                              }}
+                              title="研究模式已开启"
+                              className="shrink-0 rounded p-1 text-[var(--accent)] transition hover:bg-[var(--bg-active)]"
+                            >
+                              <GitBranch className="h-3 w-3" />
+                            </button>
+                          )}
+
+                          {/* Hover Quick Actions for this Project */}
+                          <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition group-hover:opacity-100">
+                            <button
+                              type="button"
+                              onClick={() => handleStartRenameWorkspace(ws)}
+                              title="重命名项目（仅修改显示名称，不改动磁盘文件夹）"
+                              className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)]"
+                            >
+                              <Pencil className="h-3 w-3" />
+                            </button>
+                            {!isResearchEnabled && (
+                              <button
+                                type="button"
+                                onClick={() => void handleToggleResearchMode(ws, true)}
+                                title="开启研究模式"
+                                className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--accent)]"
+                              >
+                                <GitBranch className="h-3 w-3" />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => void handleCreateQuickTask(ws.id)}
+                              title={`在 ${ws.name} 中新建对话`}
+                              className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)]"
+                            >
+                              <Plus className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setActiveWorkspaceId(ws.id);
+                                setImportOpen(true);
+                              }}
+                              title={`导入 ClaudeWeb 会话到 ${ws.name}`}
+                              className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-[#E07A57]"
+                            >
+                              <CloudDownload className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (window.confirm(`从列表移除项目「${ws.name}」？（不会删除电脑里的源码文件）`)) {
+                                  void handleDeleteWorkspace(ws.id);
+                                }
+                              }}
+                              title="从列表移除项目（不删除磁盘文件）"
+                              className="rounded p-1 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </div>
+                        </>
+                      )}
                     </div>
 
                     {/* Nested Conversations under this Project (Active + Collapsible Archived) */}
@@ -2502,6 +2568,17 @@ export function App() {
               style={{ left: workspaceContextMenu.x, top: workspaceContextMenu.y }}
               className="prism-popover animate-prism-pop fixed z-50 w-52 rounded-xl p-1.5 text-xs text-[var(--text-primary)]"
             >
+              <button
+                type="button"
+                onClick={() => {
+                  setWorkspaceContextMenu(null);
+                  handleStartRenameWorkspace(ws);
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition hover:bg-[var(--bg-hover)]"
+              >
+                <Pencil className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                <span>重命名项目</span>
+              </button>
               <button
                 type="button"
                 onClick={() => {

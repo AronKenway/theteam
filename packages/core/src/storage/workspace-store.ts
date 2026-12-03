@@ -365,7 +365,8 @@ export class HarnessStore {
     const existing = this.getWorkspace(id);
     if (!existing) return null;
     const now = new Date().toISOString();
-    const nextName = patch.name ?? existing.name;
+    const trimmedName = patch.name?.trim();
+    const nextName = trimmedName ? trimmedName.slice(0, 80) : existing.name;
     const nextMode = patch.storageMode ?? existing.storageMode;
     const nextVps = patch.vpsProfileId === undefined ? existing.vpsProfileId : patch.vpsProfileId ?? undefined;
 
