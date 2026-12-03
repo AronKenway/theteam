@@ -1,9 +1,20 @@
 import React, { useEffect, useRef, useState } from 'react';
+import type { ProviderId } from '@theteam/shared';
+
+export interface MascotFreshHint {
+  provider: ProviderId;
+  tokens: number;
+  pct: number;
+  high: boolean;
+}
 
 interface PixelMascotsProps {
   visible: boolean;
   isBusy: boolean;
   onStartRoundtable?: () => void;
+  freshHint?: MascotFreshHint | null;
+  onAcceptFreshHint?: () => void;
+  onDismissFreshHint?: () => void;
 }
 
 type BuddyMood = 'idle' | 'walk' | 'sleep' | 'cuddle' | 'excited';
@@ -31,7 +42,14 @@ const PRISM_SPARK_COLORS = ['#4285F4', '#5CC6FC', '#9B72CB', '#EA4335', '#FBBC04
  * Behaviors: autonomous strolling & turning, group cuddling with pixel hearts,
  * idle nap with floating Zzz, and excited hopping with rainbow prism sparkles.
  */
-export const PixelMascots: React.FC<PixelMascotsProps> = ({ visible, isBusy, onStartRoundtable }) => {
+export const PixelMascots: React.FC<PixelMascotsProps> = ({
+  visible,
+  isBusy,
+  onStartRoundtable,
+  freshHint,
+  onAcceptFreshHint,
+  onDismissFreshHint,
+}) => {
   const [claudeX, setClaudeX] = useState(8);
   const [irisX, setIrisX] = useState(66);
   const [codexX, setCodexX] = useState(124);
@@ -233,10 +251,58 @@ export const PixelMascots: React.FC<PixelMascotsProps> = ({ visible, isBusy, onS
   const isExcited = mood === 'excited' || isBusy;
   const isWalking = mood === 'walk';
 
+  const freshHintMeta = freshHint
+    ? (() => {
+        const k = Math.round(freshHint.tokens / 1000);
+        if (freshHint.provider === 'gemini-local') {
+          return {
+            buddy: 'iris' as BuddyName,
+            color: '#9B72CB',
+            text: freshHint.high
+              ? `喵！窗口 ${freshHint.pct}% 啦，建议下轮 Fresh 轻装吧~`
+              : `喵~ 聊了 ${k}k 了，下轮 Fresh 续接更省心哦`,
+          };
+        }
+        if (freshHint.provider === 'codex-local') {
+          return {
+            buddy: 'codex' as BuddyName,
+            color: '#FB923C',
+            text: freshHint.high
+              ? `窗口 ${freshHint.pct}% 快热啦 🔥 建议下轮 Fresh！`
+              : `上下文 ${k}k 啦，下轮要 Fresh 轻装上阵吗？`,
+          };
+        }
+        return {
+          buddy: 'claude' as BuddyName,
+          color: '#E07A57',
+          text: freshHint.high
+            ? `快装满啦 (${freshHint.pct}%)，建议下轮 Fresh 轻装续接~`
+            : `记了 ${k}k 啦，下轮要不要轻装 Fresh 一下？`,
+        };
+      })()
+    : null;
+
+  const handleAcceptFresh = () => {
+    const origin =
+      freshHintMeta?.buddy === 'claude'
+        ? claudeXRef.current + 14
+        : freshHintMeta?.buddy === 'iris'
+          ? irisXRef.current + 14
+          : codexXRef.current + 14;
+    spawnBurst(origin, 10, 'pixel');
+    setMood('excited');
+    setTimeout(() => {
+      if (!isBusy) setMood('idle');
+    }, 1000);
+    onAcceptFreshHint?.();
+    setCheer('好嘞！下轮轻装 Fresh，发完自动回续聊 ✨');
+    setTimeout(() => setCheer(null), 2600);
+  };
+
   return (
     <div className="pointer-events-none absolute -top-[30px] right-4 z-20 h-[36px] w-[196px] select-none">
-      {/* Speech Bubble */}
-      {cheer && (
+      {/* Speech Bubble: Poke Cheer takes brief priority; otherwise gentle Fresh whisper */}
+      {cheer ? (
         <button
           type="button"
           onClick={() => onStartRoundtable?.()}
@@ -244,7 +310,38 @@ export const PixelMascots: React.FC<PixelMascotsProps> = ({ visible, isBusy, onS
         >
           {cheer}
         </button>
-      )}
+      ) : freshHintMeta ? (
+        <div
+          className={`pointer-events-auto animate-prism-pop absolute -top-10 right-0 flex items-center gap-1.5 whitespace-nowrap rounded-full border bg-[var(--bg-popover)] py-1 pl-2.5 pr-1.5 text-[11px] shadow-lg backdrop-blur-md ${
+            freshHint?.high ? 'border-amber-500/45' : 'border-[var(--border-strong)]'
+          }`}
+        >
+          <span
+            className="h-2 w-2 shrink-0 rounded-full"
+            style={{
+              backgroundColor: freshHintMeta.color,
+              boxShadow: `0 0 6px ${freshHintMeta.color}`,
+            }}
+          />
+          <span className="font-medium text-[var(--text-primary)]">{freshHintMeta.text}</span>
+          <button
+            type="button"
+            onClick={handleAcceptFresh}
+            title="预约下轮轻装 Fresh 续接（自动保留 Spec / Memory / Handoff，发完自动恢复智能续聊）"
+            className="rounded-full border border-[#5CC6FC]/40 bg-[#5CC6FC]/15 px-2 py-0.5 text-[10px] font-semibold text-[#5CC6FC] transition hover:bg-[#5CC6FC]/25"
+          >
+            下轮 Fresh
+          </button>
+          <button
+            type="button"
+            onClick={() => onDismissFreshHint?.()}
+            title={freshHint?.high ? '本轮忽略提醒' : '先忽略，超过 70% 时再提醒'}
+            className="rounded-full px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            忽略
+          </button>
+        </div>
+      ) : null}
 
       {/* Rainbow Pixel Sparkles / Hearts / Zzz Particles */}
       {particles.map((p) => (

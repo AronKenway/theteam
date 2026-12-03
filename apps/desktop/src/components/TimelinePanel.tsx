@@ -49,7 +49,7 @@ import { ContextVialPopover } from './ContextVialPopover';
 import { LiveWorkProcess } from './LiveWorkProcess';
 import { AgentAvatar, GROUP_MEMBERS, type MemberConfig } from './MemberAvatars';
 import { ModelPickerPopover } from './ModelPickerPopover';
-import { PixelMascots } from './PixelMascots';
+import { PixelMascots, type MascotFreshHint } from './PixelMascots';
 import { RichMarkdown } from './RichMarkdown';
 import type { PrismThemeId } from './SettingsModal';
 import { SmoothCaretTextarea } from './SmoothCaretTextarea';
@@ -78,6 +78,7 @@ export interface LiveRunView {
 
 interface TimelinePanelProps {
   workspaceId: string;
+  taskId?: string;
   taskTitle: string;
   workspaceName: string;
   userProfile?: UserProfile | null;
@@ -878,6 +879,28 @@ const COMPOSER_HEIGHT_STORAGE_KEY = 'myharness.composerHeight';
 const COMPOSER_MIN_HEIGHT = 68;
 const COMPOSER_AUTO_MAX_HEIGHT = 280;
 const COMPOSER_MAX_HEIGHT = 520;
+const FRESH_HINT_DISMISS_STORAGE_KEY = 'myharness.freshHintDismissed';
+
+type FreshDismissStage = 'soft' | 'high';
+
+function readFreshDismissMap(): Record<string, FreshDismissStage> {
+  try {
+    const raw = window.localStorage.getItem(FRESH_HINT_DISMISS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, FreshDismissStage>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeFreshDismissMap(map: Record<string, FreshDismissStage>): void {
+  try {
+    window.localStorage.setItem(FRESH_HINT_DISMISS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function readSavedComposerHeight(): number | null {
   try {
@@ -893,6 +916,7 @@ function readSavedComposerHeight(): number | null {
 
 export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   workspaceId,
+  taskId = '',
   taskTitle,
   workspaceName,
   userProfile,
@@ -956,12 +980,10 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   const [composerHeight, setComposerHeight] = useState<number | null>(() => readSavedComposerHeight());
   const [composerExpanded, setComposerExpanded] = useState(false);
   const [resizingComposer, setResizingComposer] = useState(false);
-  const [freshDismissedAt, setFreshDismissedAt] = useState<Partial<Record<ProviderId, number>>>({});
+  const [freshDismissMap, setFreshDismissMap] = useState<Record<string, FreshDismissStage>>(() =>
+    readFreshDismissMap(),
+  );
   const enabledMcpCount = mcpServers.filter((m) => m.enabled).length;
-
-  useEffect(() => {
-    setFreshDismissedAt({});
-  }, [workspaceId, taskTitle]);
 
   useEffect(() => {
     void getDaemonUrl().then(setDaemonBase);
@@ -1071,12 +1093,45 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   const contextTokens = Math.max(contextPack?.totalEstimatedTokens ?? 0, activeProviderContextTokens);
   const contextPct = Math.min(100, Math.round((contextTokens / activeContextSpec.windowTokens) * 100));
   const overSoftFreshThreshold = activeProviderContextTokens >= activeContextSpec.softFreshTokens;
-  const dismissedTokens = freshDismissedAt[provider];
-  const showGentleFreshBanner =
+  const overHighFreshThreshold = activeProviderContextTokens > 0 && contextPct >= 70;
+  const freshHintKey = `${workspaceId}:${taskId || 'draft'}:${provider}`;
+  const dismissedStage = freshDismissMap[freshHintKey];
+
+  // Auto-clear saved dismissal once context drops below 50% (e.g. after a real Fresh refresh)
+  useEffect(() => {
+    if (dismissedStage && activeProviderContextTokens > 0 && contextPct < 50) {
+      setFreshDismissMap((prev) => {
+        if (!prev[freshHintKey]) return prev;
+        const next = { ...prev };
+        delete next[freshHintKey];
+        writeFreshDismissMap(next);
+        return next;
+      });
+    }
+  }, [dismissedStage, activeProviderContextTokens, contextPct, freshHintKey]);
+
+  const mascotFreshHint: MascotFreshHint | null =
     !oneShotFresh &&
     sessionStrategy === 'resume' &&
-    overSoftFreshThreshold &&
-    (dismissedTokens === undefined || activeProviderContextTokens >= dismissedTokens + 150_000);
+    ((overHighFreshThreshold && dismissedStage !== 'high') ||
+      (overSoftFreshThreshold && !overHighFreshThreshold && !dismissedStage))
+      ? {
+          provider,
+          tokens: activeProviderContextTokens,
+          pct: contextPct,
+          high: overHighFreshThreshold,
+        }
+      : null;
+
+  const handleDismissFreshHint = useCallback(() => {
+    const stage: FreshDismissStage = overHighFreshThreshold ? 'high' : 'soft';
+    setFreshDismissMap((prev) => {
+      const next = { ...prev, [freshHintKey]: stage };
+      writeFreshDismissMap(next);
+      return next;
+    });
+  }, [freshHintKey, overHighFreshThreshold]);
+
   const activeMember = GROUP_MEMBERS[provider];
   const activeConfig = memberConfigs[provider];
   const remainingEarlierCount = Math.max(0, totalRunsCount - runs.length);
@@ -1596,6 +1651,9 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             visible={showMascots}
             isBusy={isStreaming}
             onStartRoundtable={() => onOpenRoundtable(input)}
+            freshHint={mascotFreshHint}
+            onAcceptFreshHint={() => onArmOneShotFresh?.()}
+            onDismissFreshHint={handleDismissFreshHint}
           />
 
           {/* Popovers */}
@@ -1880,62 +1938,6 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
               </div>
             </div>
 
-            {/* Gentle Context Refresh Banner (Non-blocking, One-Shot Fresh) */}
-            {oneShotFresh && sessionStrategy === 'fresh' ? (
-              <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#5CC6FC]/35 bg-[#5CC6FC]/10 px-2.5 py-1.5 text-[11px] text-[var(--text-secondary)]">
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <Sparkles className="h-3.5 w-3.5 shrink-0 text-[#5CC6FC]" />
-                  <span className="truncate">
-                    已预约下轮轻装 <span className="font-mono font-semibold text-[#5CC6FC]">Fresh</span>{' '}
-                    续接（保留最新 Spec / Memory / Handoff，发完自动切回智能续聊）
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => onCancelOneShotFresh?.()}
-                  className="shrink-0 rounded-md px-2 py-0.5 text-[10px] font-medium text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  取消
-                </button>
-              </div>
-            ) : showGentleFreshBanner ? (
-              <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/8 px-2.5 py-1.5 text-[11px] text-[var(--text-secondary)]">
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <RotateCcw className="h-3.5 w-3.5 shrink-0 text-amber-400" />
-                  <span className="min-w-0 leading-snug">
-                    <span className="font-semibold text-[var(--text-primary)]">@{activeMember.shortName}</span>{' '}
-                    当前会话已累积{' '}
-                    <span className="font-mono font-semibold text-amber-400">
-                      {(activeProviderContextTokens / 1000).toFixed(1)}k
-                    </span>{' '}
-                    tokens（{contextPct}% / {activeContextSpec.windowLabel}），建议下轮轻装刷新以节省缓存重算并保持专注（自动保留 Spec / Memory / Handoff）
-                  </span>
-                </div>
-                <div className="flex shrink-0 items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => onArmOneShotFresh?.()}
-                    className="rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-medium text-amber-300 transition hover:bg-amber-500/25"
-                  >
-                    下轮 Fresh 刷新
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setFreshDismissedAt((prev) => ({
-                        ...prev,
-                        [provider]: activeProviderContextTokens,
-                      }))
-                    }
-                    title="暂不刷新，后续上下文再增长 150k 时再温和提醒"
-                    className="rounded-md px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                  >
-                    暂不
-                  </button>
-                </div>
-              </div>
-            ) : null}
-
             {/* Uploaded Attachment Preview Chips (Thumbnails & Files) */}
             {(attachments.length > 0 || uploadingFiles || uploadError) && (
               <div className="mb-2 flex flex-wrap items-center gap-2">
@@ -2086,11 +2088,19 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
 
                 <button
                   type="button"
-                  onClick={() => onChangeSessionStrategy(sessionStrategy === 'resume' ? 'fresh' : 'resume')}
+                  onClick={() => {
+                    if (oneShotFresh && sessionStrategy === 'fresh') {
+                      onCancelOneShotFresh?.();
+                    } else {
+                      onChangeSessionStrategy(sessionStrategy === 'resume' ? 'fresh' : 'resume');
+                    }
+                  }}
                   title={
-                    sessionStrategy === 'resume'
-                      ? '智能续聊（推荐）：同模型连续对话零冗余注入，最大化 Prompt 缓存命中率；跨模型切回自动同步增量'
-                      : 'Fresh 模式：每次开启新会话并注入冻结的静态缓存前缀'
+                    oneShotFresh && sessionStrategy === 'fresh'
+                      ? '已预约下轮轻装 Fresh 续接：发完这条消息后自动切回智能续聊（点击取消）'
+                      : sessionStrategy === 'resume'
+                        ? '智能续聊（推荐）：同模型连续对话零冗余注入，最大化 Prompt 缓存命中率；跨模型切回自动同步增量'
+                        : 'Fresh 模式：每次开启新会话并注入冻结的静态缓存前缀'
                   }
                   className={`h-7 rounded-full border px-2.5 text-[11px] font-medium transition ${
                     sessionStrategy === 'resume'
@@ -2098,7 +2108,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                       : 'border-[#5CC6FC]/40 bg-[#5CC6FC]/12 text-[#5CC6FC]'
                   }`}
                 >
-                  {sessionStrategy === 'resume' ? '智能续聊' : 'Fresh'}
+                  {sessionStrategy === 'resume' ? '智能续聊' : oneShotFresh ? 'Fresh · 单次' : 'Fresh'}
                 </button>
 
                 <button
@@ -2151,7 +2161,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                   }}
                   title={`点击展开 ${activeContextSpec.windowLabel} 浅水上下文试管（当前 ${(contextTokens / 1000).toFixed(1)}k）`}
                   className={`inline-flex items-center gap-1.5 rounded-full px-2 py-1 font-mono text-[11px] hover:bg-[var(--bg-hover)] ${
-                    overSoftFreshThreshold
+                    overHighFreshThreshold
                       ? 'text-amber-400 hover:text-amber-300'
                       : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                   }`}
@@ -2170,7 +2180,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                       cy="10"
                       r="7.5"
                       fill="none"
-                      stroke={overSoftFreshThreshold ? '#F59E0B' : 'var(--accent)'}
+                      stroke={overHighFreshThreshold ? '#F59E0B' : 'var(--accent)'}
                       strokeWidth="2"
                       strokeLinecap="round"
                       strokeDasharray={47.1}

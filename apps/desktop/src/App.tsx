@@ -2013,6 +2013,7 @@ export function App() {
                 <div className="min-h-0 flex-1">
                   <TimelinePanel
                     workspaceId={activeWorkspace.id}
+                    taskId={activeTask?.id ?? ''}
                     taskTitle={activeTask?.title || pendingResearchNode?.title || ''}
                     workspaceName={activeWorkspace.name}
                     userProfile={userProfile}
