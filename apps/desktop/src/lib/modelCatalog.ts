@@ -344,3 +344,32 @@ export function getGroupedModels(provider: ProviderId): Array<{ group: string; i
   }
   return Array.from(map.entries()).map(([group, items]) => ({ group, items }));
 }
+
+export interface ProviderContextSpec {
+  windowTokens: number;
+  windowLabel: string;
+  /** Gentle threshold where a one-shot Fresh refresh is recommended to save cache-rebuild quota & keep focus sharp. */
+  softFreshTokens: number;
+}
+
+export const PROVIDER_CONTEXT_SPECS: Record<ProviderId, ProviderContextSpec> = {
+  'claude-vps': {
+    windowTokens: 1_000_000,
+    windowLabel: '1M',
+    softFreshTokens: 280_000,
+  },
+  'gemini-local': {
+    windowTokens: 1_000_000,
+    windowLabel: '1M',
+    softFreshTokens: 280_000,
+  },
+  'codex-local': {
+    windowTokens: 256_000,
+    windowLabel: '256K',
+    softFreshTokens: 160_000,
+  },
+};
+
+export function getProviderContextSpec(provider: ProviderId): ProviderContextSpec {
+  return PROVIDER_CONTEXT_SPECS[provider] ?? PROVIDER_CONTEXT_SPECS['claude-vps'];
+}

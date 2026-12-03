@@ -1,8 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { Layers, Sparkles } from 'lucide-react';
 import type { ContextPack, ProviderHealth, ProviderId } from '@theteam/shared';
-
-const MAX_CONTEXT_TOKENS = 1_000_000;
+import { getProviderContextSpec } from '../lib/modelCatalog';
 
 interface ContextVialPopoverProps {
   open: boolean;
@@ -20,7 +19,15 @@ interface ContextVialPopoverProps {
  * Genuine 1D damped shallow-water wave physics glass test tube (N=28 coupled spring columns).
  * Hovering / moving the mouse across the vial injects real wave impulses that slosh across the meniscus.
  */
-function ShallowWaterVial({ fillRatio, isBusy }: { fillRatio: number; isBusy: boolean }) {
+function ShallowWaterVial({
+  fillRatio,
+  isBusy,
+  windowTokens,
+}: {
+  fillRatio: number;
+  isBusy: boolean;
+  windowTokens: number;
+}) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const cols = 28;
   const heightsRef = useRef<Float32Array>(new Float32Array(cols));
@@ -210,9 +217,9 @@ function ShallowWaterVial({ fillRatio, isBusy }: { fillRatio: number; isBusy: bo
         className="block cursor-pointer"
       />
       <div className="flex h-[132px] flex-col justify-between font-mono text-[10px] text-[var(--text-muted)]">
-        <span>750k</span>
-        <span>500k</span>
-        <span>250k</span>
+        <span>{Math.round((windowTokens * 0.75) / 1000)}k</span>
+        <span>{Math.round((windowTokens * 0.5) / 1000)}k</span>
+        <span>{Math.round((windowTokens * 0.25) / 1000)}k</span>
       </div>
     </div>
   );
@@ -231,9 +238,10 @@ export const ContextVialPopover: React.FC<ContextVialPopoverProps> = ({
 }) => {
   if (!open) return null;
 
+  const activeSpec = getProviderContextSpec(activeProvider);
   const packTokens = contextPack?.totalEstimatedTokens ?? 0;
   const totalTokens = Math.max(packTokens, livePromptTokens ?? 0);
-  const pct = Math.min(100, (totalTokens / MAX_CONTEXT_TOKENS) * 100);
+  const pct = Math.min(100, (totalTokens / activeSpec.windowTokens) * 100);
   const items = contextPack?.items ?? [];
 
   const sumByKind = (kinds: string[]) =>
@@ -267,14 +275,18 @@ export const ContextVialPopover: React.FC<ContextVialPopoverProps> = ({
       <div className="fixed inset-0 z-30" onClick={onClose} />
       <div className="prism-popover animate-prism-pop absolute bottom-14 right-0 z-40 w-[396px] overflow-hidden rounded-2xl p-4 text-xs">
         <div className="flex gap-4">
-          {/* Left: 1M Physics Glass Shallow-Water Vial */}
+          {/* Left: Physics Glass Shallow-Water Vial */}
           <div className="flex flex-col items-center justify-between border-r border-[var(--border-subtle)] pr-4">
             <div className="flex w-full items-center justify-between font-mono text-[10px] text-[var(--text-muted)]">
-              <span>1M</span>
+              <span>{activeSpec.windowLabel}</span>
               <span className="font-semibold text-[var(--accent)]">{pct.toFixed(1)}%</span>
             </div>
             <div className="my-2">
-              <ShallowWaterVial fillRatio={Math.max(0.14, pct / 100)} isBusy={isBusy} />
+              <ShallowWaterVial
+                fillRatio={Math.max(0.14, pct / 100)}
+                isBusy={isBusy}
+                windowTokens={activeSpec.windowTokens}
+              />
             </div>
             <span className="rounded-full border border-[var(--border-subtle)] px-2.5 py-0.5 font-mono text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
               {isBusy ? 'ACTIVE' : 'IDLE'}
@@ -287,7 +299,7 @@ export const ContextVialPopover: React.FC<ContextVialPopoverProps> = ({
               <div className="flex items-center justify-between">
                 <span className="text-[11px] text-[var(--text-secondary)]">当前群聊主回复成员</span>
                 <span className="rounded border border-emerald-500/35 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-emerald-400">
-                  1M WINDOW
+                  {activeSpec.windowLabel} WINDOW
                 </span>
               </div>
               <div className="mt-1 truncate font-mono text-xs font-semibold text-[var(--text-primary)]">
@@ -299,7 +311,7 @@ export const ContextVialPopover: React.FC<ContextVialPopoverProps> = ({
               <div className="flex items-center justify-between text-[11px]">
                 <span className="font-medium text-[var(--text-secondary)]">深海电离上下文切片</span>
                 <span className="font-mono text-[var(--text-primary)]">
-                  {(totalTokens / 1000).toFixed(1)}k / 1M
+                  {(totalTokens / 1000).toFixed(1)}k / {activeSpec.windowLabel}
                 </span>
               </div>
               <div className="space-y-1 text-[11px]">
@@ -347,7 +359,7 @@ export const ContextVialPopover: React.FC<ContextVialPopoverProps> = ({
             <div className="space-y-2 border-t border-[var(--border-subtle)] pt-2.5">
               <div className="flex items-center justify-between text-[10px] text-[var(--text-muted)]">
                 <span>三家独立窗口占用</span>
-                <span className="font-mono">满 65% 可切 Fresh 刷新</span>
+                <span className="font-mono">超建议线可轻装 Fresh</span>
               </div>
               {(
                 [
@@ -358,8 +370,10 @@ export const ContextVialPopover: React.FC<ContextVialPopoverProps> = ({
               ).map((row) => {
                 const st = providerHealth.find((h) => h.provider === row.id);
                 const ok = Boolean(st?.available);
+                const rowSpec = getProviderContextSpec(row.id);
                 const rowCtx = perProviderContextTokens?.[row.id];
-                const rowPct = rowCtx ? Math.min(100, Math.round((rowCtx / MAX_CONTEXT_TOKENS) * 100)) : 0;
+                const rowPct = rowCtx ? Math.min(100, Math.round((rowCtx / rowSpec.windowTokens) * 100)) : 0;
+                const overSoft = Boolean(rowCtx && (rowCtx >= rowSpec.softFreshTokens || rowPct >= 65));
                 return (
                   <div key={row.id} className="space-y-1">
                     <div className="flex items-center justify-between text-[11px]">
@@ -369,8 +383,8 @@ export const ContextVialPopover: React.FC<ContextVialPopoverProps> = ({
                       </span>
                       <span className="inline-flex items-center gap-1.5 font-mono text-[10px]">
                         {rowCtx ? (
-                          <span className={rowPct >= 65 ? 'text-amber-400' : 'text-[var(--text-secondary)]'}>
-                            {(rowCtx / 1000).toFixed(1)}k ({rowPct}%)
+                          <span className={overSoft ? 'text-amber-400' : 'text-[var(--text-secondary)]'}>
+                            {(rowCtx / 1000).toFixed(1)}k / {rowSpec.windowLabel} ({rowPct}%)
                           </span>
                         ) : null}
                         <span className={ok ? 'text-emerald-400' : 'text-amber-400'}>

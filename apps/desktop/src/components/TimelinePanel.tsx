@@ -43,6 +43,7 @@ import type {
 } from '@theteam/shared';
 import { dispatchNeedsConfirmation, parseDispatchMessage } from '@theteam/shared';
 import { daemonApi, getDaemonUrl } from '../lib/api';
+import { getProviderContextSpec } from '../lib/modelCatalog';
 import { AmbientAuraCanvas } from './AmbientAuraCanvas';
 import { ContextVialPopover } from './ContextVialPopover';
 import { LiveWorkProcess } from './LiveWorkProcess';
@@ -90,6 +91,7 @@ interface TimelinePanelProps {
   memberConfigs: Record<ProviderId, MemberConfig>;
   permission: PermissionTier;
   sessionStrategy: SessionStrategy;
+  oneShotFresh?: boolean;
   requireHandoff: boolean;
   contextPack: ContextPack | null;
   providerHealth: ProviderHealth[];
@@ -103,6 +105,8 @@ interface TimelinePanelProps {
   onUpdateMemberConfig: (p: ProviderId, patch: Partial<MemberConfig>) => void;
   onChangePermission: (p: PermissionTier) => void;
   onChangeSessionStrategy: (s: SessionStrategy) => void;
+  onArmOneShotFresh?: () => void;
+  onCancelOneShotFresh?: () => void;
   onToggleRequireHandoff: () => void;
   onToggleMcpServer: (server: McpServerConfig) => Promise<void>;
   onOpenMcpSettings: () => void;
@@ -902,6 +906,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   memberConfigs,
   permission,
   sessionStrategy,
+  oneShotFresh = false,
   requireHandoff,
   contextPack,
   providerHealth,
@@ -915,6 +920,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   onUpdateMemberConfig,
   onChangePermission,
   onChangeSessionStrategy,
+  onArmOneShotFresh,
+  onCancelOneShotFresh,
   onToggleRequireHandoff,
   onToggleMcpServer,
   onOpenMcpSettings,
@@ -949,7 +956,12 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   const [composerHeight, setComposerHeight] = useState<number | null>(() => readSavedComposerHeight());
   const [composerExpanded, setComposerExpanded] = useState(false);
   const [resizingComposer, setResizingComposer] = useState(false);
+  const [freshDismissedAt, setFreshDismissedAt] = useState<Partial<Record<ProviderId, number>>>({});
   const enabledMcpCount = mcpServers.filter((m) => m.enabled).length;
+
+  useEffect(() => {
+    setFreshDismissedAt({});
+  }, [workspaceId, taskTitle]);
 
   useEffect(() => {
     void getDaemonUrl().then(setDaemonBase);
@@ -1054,9 +1066,17 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     return map;
   }, [runs]);
 
+  const activeContextSpec = getProviderContextSpec(provider);
   const activeProviderContextTokens = perProviderContextTokens[provider] ?? 0;
   const contextTokens = Math.max(contextPack?.totalEstimatedTokens ?? 0, activeProviderContextTokens);
-  const contextPct = Math.min(100, Math.round((contextTokens / 1_000_000) * 100));
+  const contextPct = Math.min(100, Math.round((contextTokens / activeContextSpec.windowTokens) * 100));
+  const overSoftFreshThreshold = activeProviderContextTokens >= activeContextSpec.softFreshTokens;
+  const dismissedTokens = freshDismissedAt[provider];
+  const showGentleFreshBanner =
+    !oneShotFresh &&
+    sessionStrategy === 'resume' &&
+    overSoftFreshThreshold &&
+    (dismissedTokens === undefined || activeProviderContextTokens >= dismissedTokens + 150_000);
   const activeMember = GROUP_MEMBERS[provider];
   const activeConfig = memberConfigs[provider];
   const remainingEarlierCount = Math.max(0, totalRunsCount - runs.length);
@@ -1860,6 +1880,62 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
               </div>
             </div>
 
+            {/* Gentle Context Refresh Banner (Non-blocking, One-Shot Fresh) */}
+            {oneShotFresh && sessionStrategy === 'fresh' ? (
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#5CC6FC]/35 bg-[#5CC6FC]/10 px-2.5 py-1.5 text-[11px] text-[var(--text-secondary)]">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <Sparkles className="h-3.5 w-3.5 shrink-0 text-[#5CC6FC]" />
+                  <span className="truncate">
+                    已预约下轮轻装 <span className="font-mono font-semibold text-[#5CC6FC]">Fresh</span>{' '}
+                    续接（保留最新 Spec / Memory / Handoff，发完自动切回智能续聊）
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onCancelOneShotFresh?.()}
+                  className="shrink-0 rounded-md px-2 py-0.5 text-[10px] font-medium text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  取消
+                </button>
+              </div>
+            ) : showGentleFreshBanner ? (
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/8 px-2.5 py-1.5 text-[11px] text-[var(--text-secondary)]">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <RotateCcw className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                  <span className="min-w-0 leading-snug">
+                    <span className="font-semibold text-[var(--text-primary)]">@{activeMember.shortName}</span>{' '}
+                    当前会话已累积{' '}
+                    <span className="font-mono font-semibold text-amber-400">
+                      {(activeProviderContextTokens / 1000).toFixed(1)}k
+                    </span>{' '}
+                    tokens（{contextPct}% / {activeContextSpec.windowLabel}），建议下轮轻装刷新以节省缓存重算并保持专注（自动保留 Spec / Memory / Handoff）
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => onArmOneShotFresh?.()}
+                    className="rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-medium text-amber-300 transition hover:bg-amber-500/25"
+                  >
+                    下轮 Fresh 刷新
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setFreshDismissedAt((prev) => ({
+                        ...prev,
+                        [provider]: activeProviderContextTokens,
+                      }))
+                    }
+                    title="暂不刷新，后续上下文再增长 150k 时再温和提醒"
+                    className="rounded-md px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    暂不
+                  </button>
+                </div>
+              </div>
+            ) : null}
+
             {/* Uploaded Attachment Preview Chips (Thumbnails & Files) */}
             {(attachments.length > 0 || uploadingFiles || uploadError) && (
               <div className="mb-2 flex flex-wrap items-center gap-2">
@@ -2065,7 +2141,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                 </button>
               </div>
 
-              {/* Right: 512K Vial Ring + Send */}
+              {/* Right: Context Vial Ring + Send */}
               <div className="flex items-center gap-2.5">
                 <button
                   type="button"
@@ -2073,8 +2149,12 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                     setPickerOpen(false);
                     setVialOpen((v) => !v);
                   }}
-                  title="点击展开 1M 浅水上下文试管"
-                  className="inline-flex items-center gap-1.5 rounded-full px-2 py-1 font-mono text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  title={`点击展开 ${activeContextSpec.windowLabel} 浅水上下文试管（当前 ${(contextTokens / 1000).toFixed(1)}k）`}
+                  className={`inline-flex items-center gap-1.5 rounded-full px-2 py-1 font-mono text-[11px] hover:bg-[var(--bg-hover)] ${
+                    overSoftFreshThreshold
+                      ? 'text-amber-400 hover:text-amber-300'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
                 >
                   <svg className="h-4 w-4 -rotate-90" viewBox="0 0 20 20">
                     <circle
@@ -2090,7 +2170,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                       cy="10"
                       r="7.5"
                       fill="none"
-                      stroke="var(--accent)"
+                      stroke={overSoftFreshThreshold ? '#F59E0B' : 'var(--accent)'}
                       strokeWidth="2"
                       strokeLinecap="round"
                       strokeDasharray={47.1}

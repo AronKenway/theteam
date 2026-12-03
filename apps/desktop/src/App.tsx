@@ -301,6 +301,7 @@ export function App() {
   const [memberConfigs, setMemberConfigs] = useState<Record<ProviderId, MemberConfig>>(loadMemberConfigs);
   const [permission, setPermission] = useState<PermissionTier>('guided');
   const [sessionStrategy, setSessionStrategy] = useState<SessionStrategy>('resume');
+  const [oneShotFresh, setOneShotFresh] = useState(false);
   const [requireHandoff, setRequireHandoff] = useState(true);
   const [disabledContextIds, setDisabledContextIds] = useState<Set<string>>(new Set());
   const [extraFiles, setExtraFiles] = useState<string[]>([]);
@@ -685,6 +686,13 @@ export function App() {
   useEffect(() => {
     void refreshContextPack();
   }, [refreshContextPack]);
+
+  useEffect(() => {
+    setOneShotFresh((armed) => {
+      if (armed) setSessionStrategy('resume');
+      return false;
+    });
+  }, [activeTaskId]);
 
   const taskLoadSeqRef = useRef(0);
 
@@ -1173,6 +1181,7 @@ export function App() {
   ) => {
     const targetTaskId = await ensureActiveTaskId();
     if (!activeWorkspaceId || !targetTaskId) return;
+    const shouldRevertAfterOneShotFresh = oneShotFresh && sessionStrategy === 'fresh';
     const targets = targetProviders.length > 0 ? targetProviders : [provider];
     const overrides = [
       ...Array.from(disabledContextIds).map((id) => ({ id, enabled: false })),
@@ -1208,6 +1217,11 @@ export function App() {
         };
       }),
     );
+
+    if (shouldRevertAfterOneShotFresh) {
+      setOneShotFresh(false);
+      setSessionStrategy('resume');
+    }
 
     // Refresh task title if backend auto-titled "新对话" / "默认任务" from the first message
     if (activeTask && (activeTask.title === '新对话' || activeTask.title === '默认任务')) {
@@ -2020,6 +2034,7 @@ export function App() {
                     memberConfigs={memberConfigs}
                     permission={permission}
                     sessionStrategy={sessionStrategy}
+                    oneShotFresh={oneShotFresh}
                     requireHandoff={requireHandoff}
                     contextPack={contextPack}
                     providerHealth={providerHealth}
@@ -2032,7 +2047,18 @@ export function App() {
                     onChangeProvider={setProvider}
                     onUpdateMemberConfig={handleUpdateMemberConfig}
                     onChangePermission={setPermission}
-                    onChangeSessionStrategy={setSessionStrategy}
+                    onChangeSessionStrategy={(next) => {
+                      setOneShotFresh(false);
+                      setSessionStrategy(next);
+                    }}
+                    onArmOneShotFresh={() => {
+                      setOneShotFresh(true);
+                      setSessionStrategy('fresh');
+                    }}
+                    onCancelOneShotFresh={() => {
+                      setOneShotFresh(false);
+                      setSessionStrategy('resume');
+                    }}
                     onToggleRequireHandoff={() => setRequireHandoff((v) => !v)}
                     onToggleMcpServer={handleToggleMcpServer}
                     onOpenMcpSettings={() => {
