@@ -198,8 +198,12 @@ fn open_in_ide(target_path: String) -> Result<(), String> {
 fn open_external_path(target_path: String) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let normalized = target_path.replace('/', "\\");
         Command::new("cmd")
-            .args(["/C", "start", "", &target_path])
+            .args(["/C", "start", "", &normalized])
+            .creation_flags(CREATE_NO_WINDOW)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -218,6 +222,60 @@ fn open_external_path(target_path: String) -> Result<(), String> {
     {
         Command::new("xdg-open")
             .arg(&target_path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+fn reveal_in_explorer(target_path: String) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let normalized = target_path.replace('/', "\\");
+        let p = PathBuf::from(&normalized);
+        if p.is_dir() {
+            Command::new("explorer")
+                .arg(&normalized)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        } else if p.exists() {
+            Command::new("explorer")
+                .arg(format!("/select,{normalized}"))
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        } else if let Some(parent) = p.parent() {
+            if parent.exists() {
+                Command::new("explorer")
+                    .arg(parent)
+                    .spawn()
+                    .map_err(|e| e.to_string())?;
+            } else {
+                return Err(format!("路径不存在: {normalized}"));
+            }
+        } else {
+            return Err(format!("路径不存在: {normalized}"));
+        }
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .args(["-R", &target_path])
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let p = PathBuf::from(&target_path);
+        let dir = if p.is_dir() {
+            p
+        } else {
+            p.parent().map(PathBuf::from).unwrap_or(p)
+        };
+        Command::new("xdg-open")
+            .arg(dir)
             .spawn()
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -336,6 +394,7 @@ pub fn run() {
             get_daemon_url,
             open_in_ide,
             open_external_path,
+            reveal_in_explorer,
             pick_folder,
             exit_app
         ])

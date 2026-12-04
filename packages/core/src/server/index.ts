@@ -362,27 +362,55 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
           sourcePath?: string;
         }>(req);
         const attDir = orchestrator.store.getWorkspaceAttachmentsDir(wsId);
-        let buf: Buffer;
+        let buf: Buffer | null = null;
         let origName = body.name?.trim() || 'attachment';
+        let directLocalPath: string | null = null;
+        let fileSize = 0;
 
-        if (body.sourcePath && fs.existsSync(body.sourcePath)) {
-          buf = fs.readFileSync(body.sourcePath);
-          origName = body.name?.trim() || path.basename(body.sourcePath);
+        const cleanSourcePath = body.sourcePath
+          ?.trim()
+          .replace(/^\\\\\?\\UNC\\/, '\\\\')
+          .replace(/^\\\\\?\\/, '');
+
+        if (cleanSourcePath && fs.existsSync(cleanSourcePath)) {
+          const stat = fs.statSync(cleanSourcePath);
+          if (stat.isDirectory()) {
+            return sendJson(res, 400, {
+              error: 'IS_DIRECTORY',
+              isDirectory: true,
+              path: cleanSourcePath,
+            });
+          }
+          origName = body.name?.trim() || path.basename(cleanSourcePath);
+          fileSize = stat.size;
+          if (stat.size <= 50 * 1024 * 1024) {
+            buf = fs.readFileSync(cleanSourcePath);
+          } else {
+            // Large local file (>50MB): reference directly without duplicating into AppData
+            directLocalPath = cleanSourcePath;
+          }
         } else if (body.dataBase64) {
           const cleanB64 = body.dataBase64.includes(',') ? body.dataBase64.split(',').pop()! : body.dataBase64;
           buf = Buffer.from(cleanB64, 'base64');
+          fileSize = buf.length;
+          if (fileSize > 50 * 1024 * 1024) {
+            return sendJson(res, 413, { error: '单个附件不能超过 50MB' });
+          }
         } else {
           return sendJson(res, 400, { error: 'Missing attachment content or sourcePath' });
         }
 
-        if (buf.length > 25 * 1024 * 1024) {
-          return sendJson(res, 413, { error: '单个附件不能超过 25MB' });
-        }
-
         const safeBase = origName.replace(/[^\w.\-\u4e00-\u9fa5]/g, '_').slice(0, 80) || 'file';
         const storedId = `${randomUUID().slice(0, 8)}-${safeBase}`;
-        const localPath = path.join(attDir, storedId);
-        fs.writeFileSync(localPath, buf);
+        let localPath: string;
+        let previewUrl: string | undefined;
+        if (buf) {
+          localPath = path.join(attDir, storedId);
+          fs.writeFileSync(localPath, buf);
+          previewUrl = `/api/workspaces/${encodeURIComponent(wsId)}/attachments/${encodeURIComponent(storedId)}`;
+        } else {
+          localPath = directLocalPath!;
+        }
 
         const mimeType = body.mimeType || guessMimeFromExt(path.extname(safeBase));
         const isImage = mimeType.startsWith('image/');
@@ -391,9 +419,9 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
           name: origName,
           localPath,
           mimeType,
-          size: buf.length,
+          size: fileSize,
           isImage,
-          previewUrl: `/api/workspaces/${encodeURIComponent(wsId)}/attachments/${encodeURIComponent(storedId)}`,
+          previewUrl,
         };
         return sendJson(res, 201, { attachment });
       }

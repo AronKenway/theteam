@@ -48,6 +48,7 @@ import { dispatchNeedsConfirmation, parseDispatchMessage } from '@theteam/shared
 import { daemonApi, getDaemonUrl } from '../lib/api';
 import { getProviderContextSpec } from '../lib/modelCatalog';
 import { AmbientAuraCanvas } from './AmbientAuraCanvas';
+import { ArtifactContextMenu, type ArtifactMenuState } from './ArtifactContextMenu';
 import { ContextVialPopover } from './ContextVialPopover';
 import { LiveWorkProcess } from './LiveWorkProcess';
 import { AgentAvatar, GROUP_MEMBERS, type MemberConfig } from './MemberAvatars';
@@ -144,6 +145,7 @@ interface TimelinePanelProps {
   onOpenRoundtable: (draftTopic: string) => void;
   onResolveApproval: (approvalId: string, decision: ApprovalDecision) => Promise<void>;
   onOpenArtifact: (artifact: ArtifactItem) => void;
+  onDropToArtifacts?: (paths: string[]) => Promise<void>;
   onOpenContext: () => void;
 }
 
@@ -300,6 +302,7 @@ const RunBubbleRow = memo(function RunBubbleRow({
   onAbort,
   onResolveApproval,
   onOpenArtifact,
+  onArtifactContextMenu,
   onPreviewImage,
   onEditAndRewind,
   onRetractToComposer,
@@ -316,6 +319,7 @@ const RunBubbleRow = memo(function RunBubbleRow({
   onAbort: (runId: string) => Promise<void>;
   onResolveApproval: (approvalId: string, decision: ApprovalDecision) => Promise<void>;
   onOpenArtifact: (artifact: ArtifactItem) => void;
+  onArtifactContextMenu?: (e: React.MouseEvent, artifact: ArtifactItem) => void;
   onPreviewImage: (url: string, name: string) => void;
   onEditAndRewind: (
     runId: string,
@@ -796,6 +800,12 @@ const RunBubbleRow = memo(function RunBubbleRow({
                     key={art.id}
                     type="button"
                     onClick={() => onOpenArtifact(art)}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onArtifactContextMenu?.(e, art);
+                    }}
+                    title={`${art.localPath}\n左键预览 · 右键：默认软件打开 / 打开所在文件夹 / 复制路径`}
                     className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-canvas)]/70 px-3 py-1 text-xs font-medium text-[var(--text-primary)] hover:border-[var(--accent)]"
                   >
                     <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
@@ -999,6 +1009,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   onOpenRoundtable,
   onResolveApproval,
   onOpenArtifact,
+  onDropToArtifacts,
   onOpenContext,
 }) => {
   const draftKey = `${workspaceId}:${taskId || (researchNodePreview?.id ? `node:${researchNodePreview.id}` : 'new')}`;
@@ -1083,6 +1094,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   const [mcpOpen, setMcpOpen] = useState(false);
   const [daemonBase, setDaemonBase] = useState('http://127.0.0.1:47821');
   const [lightboxImg, setLightboxImg] = useState<{ url: string; name: string } | null>(null);
+  const [artifactMenu, setArtifactMenu] = useState<ArtifactMenuState | null>(null);
+  const [artifactToast, setArtifactToast] = useState<string | null>(null);
   const [composerHeight, setComposerHeight] = useState<number | null>(() => readSavedComposerHeight());
   const [composerExpanded, setComposerExpanded] = useState(false);
   const [resizingComposer, setResizingComposer] = useState(false);
@@ -1434,14 +1447,34 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       try {
         const daemonBase = await getDaemonUrl();
         const uploaded: Array<AttachmentItem & { thumbUrl?: string }> = [];
+        const droppedFolders: string[] = [];
+        const failedNames: string[] = [];
         for (const p of paths) {
-          const { attachment } = await daemonApi.uploadAttachment(workspaceId, { sourcePath: p });
-          uploaded.push({
-            ...attachment,
-            thumbUrl: attachment.previewUrl ? `${daemonBase}${attachment.previewUrl}` : undefined,
-          });
+          try {
+            const { attachment } = await daemonApi.uploadAttachment(workspaceId, { sourcePath: p });
+            uploaded.push({
+              ...attachment,
+              thumbUrl: attachment.previewUrl ? `${daemonBase}${attachment.previewUrl}` : undefined,
+            });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (msg.includes('IS_DIRECTORY')) {
+              droppedFolders.push(p);
+            } else {
+              failedNames.push(`${p.split(/[\\/]/).pop() || p}: ${msg}`);
+            }
+          }
         }
-        setAttachments((prev) => [...prev, ...uploaded]);
+        if (uploaded.length > 0) {
+          setAttachments((prev) => [...prev, ...uploaded]);
+        }
+        if (droppedFolders.length > 0) {
+          const joined = droppedFolders.join(' ');
+          setInput((prev) => (prev.trim() ? `${prev.trimEnd()} ${joined}` : joined));
+        }
+        if (failedNames.length > 0) {
+          setUploadError(failedNames.join('；'));
+        }
       } catch (err) {
         setUploadError(err instanceof Error ? err.message : String(err));
       } finally {
@@ -1452,37 +1485,75 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   );
 
   // Tauri native OS file drag-and-drop listener (Windows Explorer -> WebView2)
+  // Uses global `@tauri-apps/api/event` listen (target: Any) so it works across all Tauri 2.x builds,
+  // and routes drops landing on the right-side Artifacts pane directly into Artifacts preview.
   useEffect(() => {
     const win = window as unknown as { __TAURI_INTERNALS__?: unknown };
     if (!win.__TAURI_INTERNALS__) return;
-    let unlisten: (() => void) | null = null;
+    const unlisteners: Array<() => void> = [];
     let cancelled = false;
 
-    void import('@tauri-apps/api/webview').then(async ({ getCurrentWebview }) => {
+    const isInsideArtifactsDropZone = (pos?: { x?: number; y?: number }): boolean => {
+      if (!pos || typeof pos.x !== 'number' || typeof pos.y !== 'number') return false;
+      const zone = document.querySelector('[data-drop-zone="artifacts"]');
+      if (!zone) return false;
+      const rect = zone.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      // Tauri 2 reports physical pixels on Windows; check both logical & physical coords safely
+      const hitCss = (cx: number, cy: number) =>
+        cx >= rect.left && cx <= rect.right && cy >= rect.top && cy <= rect.bottom;
+      return hitCss(pos.x / dpr, pos.y / dpr) || hitCss(pos.x, pos.y);
+    };
+
+    void import('@tauri-apps/api/event').then(async ({ listen }) => {
       if (cancelled) return;
       try {
-        unlisten = await getCurrentWebview().onDragDropEvent((event) => {
-          if (event.payload.type === 'enter' || event.payload.type === 'over') {
-            setDragActive(true);
-          } else if (event.payload.type === 'leave') {
-            setDragActive(false);
-          } else if (event.payload.type === 'drop') {
-            setDragActive(false);
-            if (event.payload.paths?.length) {
-              void attachLocalPaths(event.payload.paths);
-            }
+        const reg = async <T,>(eventName: string, handler: (payload: T) => void) => {
+          const fn = await listen<T>(eventName, (ev) => handler(ev.payload));
+          if (cancelled) {
+            fn();
+          } else {
+            unlisteners.push(fn);
           }
-        });
-      } catch {
-        // Fallback to HTML5 drag-and-drop
+        };
+
+        await reg<{ paths?: string[]; position?: { x: number; y: number } }>(
+          'tauri://drag-enter',
+          () => setDragActive(true),
+        );
+        await reg<{ position?: { x: number; y: number } }>('tauri://drag-over', () =>
+          setDragActive(true),
+        );
+        await reg('tauri://drag-leave', () => setDragActive(false));
+        await reg<{ paths?: string[]; position?: { x: number; y: number } }>(
+          'tauri://drag-drop',
+          (payload) => {
+            setDragActive(false);
+            const paths = Array.isArray(payload?.paths) ? payload.paths : [];
+            if (paths.length === 0) return;
+            if (onDropToArtifacts && isInsideArtifactsDropZone(payload?.position)) {
+              void onDropToArtifacts(paths);
+            } else {
+              void attachLocalPaths(paths);
+            }
+          },
+        );
+      } catch (err) {
+        console.warn('Tauri drag-drop listener init failed:', err);
       }
     });
 
     return () => {
       cancelled = true;
-      unlisten?.();
+      for (const fn of unlisteners.splice(0)) {
+        try {
+          fn();
+        } catch {
+          // ignore
+        }
+      }
     };
-  }, [attachLocalPaths]);
+  }, [attachLocalPaths, onDropToArtifacts]);
 
   const tailRun = runs[runs.length - 1];
   const tailRunId = tailRun?.record.id ?? null;
@@ -1631,7 +1702,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             松开鼠标，立即附加文件或截图到本轮对话
           </div>
           <div className="mt-1 text-xs text-[var(--text-secondary)]">
-            文件仅保存于本地，支持图片截图、代码、Markdown、PDF 等格式
+            支持拖入任意本地文件或截图（拖入文件夹将自动填入路径；拖至右侧 Artifacts 面板可直接预览）
           </div>
         </div>
       )}
@@ -1759,6 +1830,9 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                   onAbort={onAbort}
                   onResolveApproval={onResolveApproval}
                   onOpenArtifact={onOpenArtifact}
+                  onArtifactContextMenu={(e, art) =>
+                    setArtifactMenu({ x: e.clientX, y: e.clientY, artifact: art })
+                  }
                   onPreviewImage={handlePreviewImage}
                   onEditAndRewind={onEditAndRewind}
                   onRetractToComposer={handleRetractToComposer}
@@ -2466,6 +2540,23 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
               className="max-h-[82vh] max-w-[90vw] rounded-2xl border border-white/15 object-contain shadow-2xl"
             />
           </div>
+        </div>
+      )}
+
+      <ArtifactContextMenu
+        menu={artifactMenu}
+        onClose={() => setArtifactMenu(null)}
+        onPreview={(art) => onOpenArtifact(art)}
+        onCopied={(msg) => {
+          setArtifactToast(msg);
+          window.setTimeout(() => setArtifactToast((cur) => (cur === msg ? null : cur)), 1800);
+        }}
+      />
+
+      {artifactToast && (
+        <div className="animate-prism-pop pointer-events-none fixed bottom-6 right-6 z-50 inline-flex items-center gap-1.5 rounded-full border border-emerald-500/40 bg-[var(--bg-popover)] px-3 py-1.5 text-xs font-medium text-emerald-400 shadow-lg backdrop-blur-md">
+          <Check className="h-3.5 w-3.5" />
+          <span>{artifactToast}</span>
         </div>
       )}
     </div>

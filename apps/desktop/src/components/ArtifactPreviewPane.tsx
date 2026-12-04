@@ -1,9 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Check,
+  Copy,
   ExternalLink,
   FileSpreadsheet,
   FileText,
   Film,
+  FolderOpen,
   Globe,
   Image as ImageIcon,
   Plus,
@@ -11,7 +14,8 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import type { ArtifactItem, WorkspaceConfig } from '@theteam/shared';
-import { daemonApi, openExternalPath } from '../lib/api';
+import { copyTextToClipboard, daemonApi, openExternalPath, revealInExplorer } from '../lib/api';
+import { ArtifactContextMenu, type ArtifactMenuState } from './ArtifactContextMenu';
 import { RichMarkdown } from './RichMarkdown';
 
 interface ArtifactPreviewPaneProps {
@@ -36,6 +40,13 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
   const [manualPath, setManualPath] = useState<string>('');
   const [frameKey, setFrameKey] = useState(0);
   const [addingError, setAddingError] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<ArtifactMenuState | null>(null);
+  const [copyToast, setCopyToast] = useState<string | null>(null);
+
+  const showCopyToast = (msg: string) => {
+    setCopyToast(msg);
+    window.setTimeout(() => setCopyToast((cur) => (cur === msg ? null : cur)), 1800);
+  };
 
   useEffect(() => {
     if (!selectedArtifact) {
@@ -102,7 +113,10 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
   };
 
   return (
-    <div className="flex h-full flex-col bg-[var(--bg-sidebar)] text-[var(--text-primary)]">
+    <div
+      data-drop-zone="artifacts"
+      className="relative flex h-full flex-col bg-[var(--bg-sidebar)] text-[var(--text-primary)]"
+    >
       {/* URL Bar + File Attach */}
       <div className="space-y-2 border-b border-[var(--border-subtle)] p-3">
         <form onSubmit={handleOpenUrl} className="flex items-center gap-1.5">
@@ -167,7 +181,12 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
                   key={art.id}
                   type="button"
                   onClick={() => onSelectArtifact(art)}
-                  title={art.localPath}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setContextMenu({ x: e.clientX, y: e.clientY, artifact: art });
+                  }}
+                  title={`${art.localPath}\n右键：默认软件打开 / 打开所在文件夹 / 复制路径`}
                   className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition ${
                     active
                       ? 'border-[var(--accent)] bg-[var(--accent-soft)] font-medium text-[var(--text-primary)]'
@@ -203,22 +222,53 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
           </div>
         ) : (
           <div className="flex h-full flex-col">
-            <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-card)] px-3.5 py-2 text-xs">
+            <div
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setContextMenu({ x: e.clientX, y: e.clientY, artifact: selectedArtifact });
+              }}
+              className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-card)] px-3.5 py-2 text-xs"
+            >
               <div className="flex min-w-0 items-center gap-2">
                 {renderIcon(selectedArtifact.kind)}
-                <span className="truncate font-medium">{selectedArtifact.title}</span>
+                <span className="truncate font-medium" title={selectedArtifact.localPath}>
+                  {selectedArtifact.title}
+                </span>
                 <span className="rounded bg-[var(--bg-hover)] px-1.5 py-0.5 font-mono text-[10px] uppercase text-[var(--text-muted)]">
                   {selectedArtifact.kind}
                 </span>
               </div>
-              <button
-                type="button"
-                onClick={() => void openExternalPath(selectedArtifact.localPath)}
-                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--border-subtle)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <ExternalLink className="h-3 w-3" />
-                系统应用打开
-              </button>
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await copyTextToClipboard(selectedArtifact.localPath);
+                    showCopyToast('已复制文件路径');
+                  }}
+                  title="复制文件路径"
+                  className="inline-flex items-center justify-center rounded-md border border-[var(--border-subtle)] p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <Copy className="h-3 w-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void revealInExplorer(selectedArtifact.localPath)}
+                  title="打开所在文件夹"
+                  className="inline-flex items-center justify-center rounded-md border border-[var(--border-subtle)] p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <FolderOpen className="h-3 w-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void openExternalPath(selectedArtifact.localPath)}
+                  title="用系统默认软件打开"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--border-subtle)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <ExternalLink className="h-3 w-3" />
+                  默认打开
+                </button>
+              </div>
             </div>
 
             <div className="flex-1 overflow-auto">
@@ -330,6 +380,18 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
           </div>
         )}
       </div>
+      <ArtifactContextMenu
+        menu={contextMenu}
+        onClose={() => setContextMenu(null)}
+        onCopied={showCopyToast}
+      />
+
+      {copyToast && (
+        <div className="animate-prism-pop pointer-events-none fixed bottom-6 right-6 z-50 inline-flex items-center gap-1.5 rounded-full border border-emerald-500/40 bg-[var(--bg-popover)] px-3 py-1.5 text-xs font-medium text-emerald-400 shadow-lg backdrop-blur-md">
+          <Check className="h-3.5 w-3.5" />
+          <span>{copyToast}</span>
+        </div>
+      )}
     </div>
   );
 };

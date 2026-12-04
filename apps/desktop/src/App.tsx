@@ -2199,6 +2199,24 @@ export function App() {
                       setRightTab('artifacts');
                       setRightOpen(true);
                     }}
+                    onDropToArtifacts={async (paths) => {
+                      if (!activeWorkspace) return;
+                      let lastAdded: ArtifactItem | null = null;
+                      for (const p of paths) {
+                        try {
+                          const { artifact } = await daemonApi.registerArtifact(activeWorkspace.id, p);
+                          lastAdded = artifact;
+                        } catch {
+                          // ignore unsupported or directory paths
+                        }
+                      }
+                      if (lastAdded) {
+                        await refreshWorkspaceData(activeWorkspace.id);
+                        setSelectedArtifact(lastAdded);
+                        setRightTab('artifacts');
+                        setRightOpen(true);
+                      }
+                    }}
                     onOpenContext={() => {
                       setRightTab('context');
                       setRightOpen(true);

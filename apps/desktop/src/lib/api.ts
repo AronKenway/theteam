@@ -81,7 +81,45 @@ export async function openExternalPath(targetPath: string): Promise<void> {
   } catch (err) {
     console.error('open_external_path failed:', err);
   }
-  await navigator.clipboard?.writeText(targetPath);
+  await copyTextToClipboard(targetPath);
+}
+
+export async function revealInExplorer(targetPath: string): Promise<void> {
+  try {
+    const win = window as unknown as { __TAURI_INTERNALS__?: unknown };
+    if (win.__TAURI_INTERNALS__) {
+      const { invoke } = await import('@tauri-apps/api/core');
+      await invoke('reveal_in_explorer', { targetPath });
+      return;
+    }
+  } catch (err) {
+    console.error('reveal_in_explorer failed:', err);
+  }
+  await copyTextToClipboard(targetPath);
+}
+
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // fallback below
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 export async function pickLocalFolder(): Promise<string | null> {
