@@ -116,4 +116,71 @@ describe('ContextEngine & HarnessStore', () => {
     expect(peerPrompt).toContain('<peer_updates>');
     expect(peerPrompt).toContain('建议优化缓存键');
   });
+
+  it('includes a bounded recent-turns hot window after handoff for Fresh continuity and avoids duplicating branch snapshots', async () => {
+    const dataDir = makeTempDir('myharness-hot-data-');
+    const repoDir = makeTempDir('myharness-hot-repo-');
+    const store = new HarnessStore(dataDir);
+    stores.push(store);
+    const engine = new ContextEngine(store);
+
+    const ws = store.createWorkspace({ name: 'HotWindow', rootPath: repoDir });
+    const task = store.createTask(ws.id, 'LongChat', '# Spec\nCore goal');
+
+    // 0 completed runs -> no recent-turns item
+    const emptyPack = await engine.buildPack(ws.id, task.id);
+    expect(emptyPack.items.some((i) => i.id === 'recent-turns')).toBe(false);
+
+    // Add 8 completed runs (only latest 6 should be packed; handoff markers stripped)
+    let lastRunId = '';
+    for (let i = 1; i <= 8; i++) {
+      lastRunId = `run-${i}`;
+      store.createRunRecord({
+        id: lastRunId,
+        workspaceId: ws.id,
+        taskId: task.id,
+        provider: 'claude-vps',
+        permission: 'guided',
+        sessionStrategy: 'resume',
+        userMessage: `第 ${i} 轮需求：讨论参数 alpha=${i}`,
+        finalText: `第 ${i} 轮结论：已采用方案 ${i}。\n${HANDOFF_START_MARKER}\n## 本轮完成\n- 重复标记 ${i}\n${HANDOFF_END_MARKER}`,
+        status: 'completed',
+        startedAt: `2026-12-03T10:0${i}:00.000Z`,
+        finishedAt: `2026-12-03T10:0${i}:30.000Z`,
+      });
+    }
+
+    const pack = await engine.buildPack(ws.id, task.id);
+    const ids = pack.items.map((i) => i.id);
+    expect(ids).toContain('recent-turns');
+    expect(ids.indexOf('handoff')).toBeLessThan(ids.indexOf('recent-turns'));
+    expect(pack.renderedPromptPrefix).toContain('第 8 轮结论：已采用方案 8');
+    expect(pack.renderedPromptPrefix).toContain('第 3 轮结论：已采用方案 3');
+    expect(pack.renderedPromptPrefix).not.toContain('第 1 轮结论：已采用方案 1');
+    expect(pack.renderedPromptPrefix).not.toContain('重复标记 8');
+
+    // Right after branching, imported-recent.md already captures run-8 -> recent-turns should not duplicate it
+    const branched = store.branchTaskFromRun(task.id, lastRunId, { includeTargetRun: true });
+    const branchPack = await engine.buildPack(ws.id, branched.task.id);
+    expect(branchPack.items.some((i) => i.id === 'imported-recent')).toBe(true);
+    expect(branchPack.items.some((i) => i.id === 'recent-turns')).toBe(false);
+
+    // Once a new turn finishes on the branch, recent-turns activates with the newest turn
+    store.createRunRecord({
+      id: 'run-branch-9',
+      workspaceId: ws.id,
+      taskId: branched.task.id,
+      provider: 'claude-vps',
+      permission: 'guided',
+      sessionStrategy: 'resume',
+      userMessage: '分支第 9 轮新问题：验证 beta=99',
+      finalText: '分支第 9 轮新回复：beta=99 已验证通过。',
+      status: 'completed',
+      startedAt: '2026-12-03T11:00:00.000Z',
+      finishedAt: '2026-12-03T11:01:00.000Z',
+    });
+    const branchAfterPack = await engine.buildPack(ws.id, branched.task.id);
+    expect(branchAfterPack.items.some((i) => i.id === 'recent-turns')).toBe(true);
+    expect(branchAfterPack.renderedPromptPrefix).toContain('beta=99 已验证通过');
+  });
 });

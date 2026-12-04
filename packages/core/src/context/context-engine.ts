@@ -99,6 +99,29 @@ export function extractHandoffBlock(text: string): string | null {
   return inner || null;
 }
 
+function stripHandoffBlock(text: string): string {
+  const startIdx = text.indexOf(HANDOFF_START_MARKER);
+  if (startIdx === -1) return text.trim();
+  const endIdx = text.indexOf(HANDOFF_END_MARKER, startIdx + HANDOFF_START_MARKER.length);
+  if (endIdx === -1) return text.slice(0, startIdx).trim();
+  return `${text.slice(0, startIdx).trim()}\n${text.slice(endIdx + HANDOFF_END_MARKER.length).trim()}`.trim();
+}
+
+function truncateClean(text: string, maxChars: number): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  return `${trimmed.slice(0, maxChars).trimEnd()}\n…（已精简，完整记录在历史对话或工作区文件中）`;
+}
+
+const RECENT_TURNS_MAX_COUNT = 6;
+const RECENT_TURNS_MAX_TOTAL_CHARS = 18_000;
+
+const PROVIDER_SHORT_LABEL: Record<string, string> = {
+  'claude-vps': 'Claude',
+  'gemini-local': 'Gemini',
+  'codex-local': 'Codex',
+};
+
 export class ContextEngine {
   constructor(private readonly store: HarnessStore) {}
 
@@ -210,6 +233,19 @@ export class ContextEngine {
       content: docs.handoff,
     });
 
+    const recentTurns = this.buildRecentTurnsDigest(taskId, imported.recent);
+    if (recentTurns) {
+      items.push({
+        id: 'recent-turns',
+        kind: 'recent-turns',
+        label: `近期对话热窗口（近 ${recentTurns.turnCount} 轮 · Fresh 续接保真）`,
+        enabled: true,
+        estimatedTokens: estimateTokens(recentTurns.content),
+        contentPreview: recentTurns.content.slice(0, 260),
+        content: recentTurns.content,
+      });
+    }
+
     const diffText = await readGitDiffSafe(ws.rootPath);
     if (diffText) {
       const sanitizedDiff = mapper.sanitizeOutput(diffText);
@@ -263,6 +299,79 @@ export class ContextEngine {
       pack.researchSummary = research.summary;
     }
     return pack;
+  }
+
+  /**
+   * Builds a compact rolling hot-window of the most recent completed turns in this task so that
+   * Fresh sessions inherit short-term nuance, terminology, and decisions (~8k–10k tokens cap)
+   * without dragging hundreds of thousands of tokens of raw tool outputs or busting static prefix cache.
+   * Skips automatically when `importedRecent` already captures the latest completed turn (e.g. right after branching).
+   */
+  private buildRecentTurnsDigest(
+    taskId: string,
+    importedRecent: string,
+  ): { content: string; turnCount: number } | null {
+    const completed = this.store
+      .listRuns(taskId)
+      .filter((r) => r.status === 'completed' && (r.userMessage.trim() || r.finalText.trim()));
+    if (completed.length === 0) return null;
+
+    // Avoid duplicating turns right after branchTaskFromRun / rewindTaskFromRun snapshotted imported-recent.md
+    if (importedRecent.trim()) {
+      const latest = completed[completed.length - 1];
+      const replyProbe = stripHandoffBlock(latest.finalText).trim().slice(0, 90);
+      const userProbe = latest.userMessage.trim().slice(0, 90);
+      const hasReply = replyProbe.length >= 16 && importedRecent.includes(replyProbe);
+      const hasUser = userProbe.length >= 16 && importedRecent.includes(userProbe);
+      if (hasReply || (hasUser && replyProbe.length < 16)) {
+        return null;
+      }
+    }
+
+    const candidates = completed.slice(-RECENT_TURNS_MAX_COUNT);
+    const selected: Array<{ idx: number; block: string }> = [];
+    let usedChars = 0;
+
+    // Walk newest -> oldest so the latest turns always get priority within the total character budget
+    for (let i = candidates.length - 1; i >= 0; i--) {
+      const run = candidates[i];
+      const rankFromEnd = candidates.length - 1 - i; // 0 = newest
+      const maxUserChars = rankFromEnd < 2 ? 1200 : 700;
+      const maxReplyChars = rankFromEnd < 2 ? 3600 : 1800;
+
+      const userText = truncateClean(run.userMessage, maxUserChars);
+      const cleanReply = stripHandoffBlock(run.finalText);
+      const replyText = truncateClean(cleanReply, maxReplyChars);
+      if (!userText && !replyText) continue;
+
+      const speaker = PROVIDER_SHORT_LABEL[run.provider] ?? run.provider;
+      const ts = run.startedAt ? run.startedAt.replace('T', ' ').slice(0, 16) : '';
+      const turnNumber = completed.length - rankFromEnd;
+
+      const block = [
+        `#### [第 ${turnNumber} 轮${ts ? ` · ${ts}` : ''} · @${speaker}]`,
+        userText ? `**用户**：${userText}` : '',
+        replyText ? `**回复要点**：${replyText}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      if (selected.length > 0 && usedChars + block.length > RECENT_TURNS_MAX_TOTAL_CHARS) {
+        break;
+      }
+      selected.push({ idx: turnNumber, block });
+      usedChars += block.length + 12;
+    }
+
+    if (selected.length === 0) return null;
+    selected.reverse();
+
+    const header =
+      `以下为本对话最近 ${selected.length} 轮的核心往返（已剔除冗长工具输出与重复 Handoff 标记，仅在 Fresh 轻装续接时注入，帮助你无缝衔接近期讨论细节）：`;
+    return {
+      turnCount: selected.length,
+      content: `${header}\n\n${selected.map((s) => s.block).join('\n\n---\n\n')}`,
+    };
   }
 
   /**

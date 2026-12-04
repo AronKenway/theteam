@@ -129,6 +129,7 @@ export type ContextItemKind =
   | 'imported-recent'
   | 'imported-full'
   | 'handoff'
+  | 'recent-turns'
   | 'file'
   | 'file-slice'
   | 'git-diff'

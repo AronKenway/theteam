@@ -259,7 +259,7 @@ export const ContextVialPopover: React.FC<ContextVialPopoverProps> = ({
     'research-pitfalls',
     'research-node',
   ]);
-  const handoffTokens = sumByKind(['handoff']);
+  const handoffTokens = sumByKind(['handoff', 'recent-turns']);
   const fileTokens = sumByKind(['file', 'file-slice', 'git-diff']);
   const sessionHistoryTokens = Math.max(0, totalTokens - (specTokens + handoffTokens + fileTokens));
 
@@ -327,7 +327,7 @@ export const ContextVialPopover: React.FC<ContextVialPopoverProps> = ({
                 <div className="flex items-center justify-between">
                   <span className="flex items-center gap-1.5 text-[var(--text-secondary)]">
                     <span className="h-2 w-2 rounded-xs bg-[#9B72CB]" />
-                    Handoff 交接记忆
+                    Handoff &amp; 近期热记忆
                   </span>
                   <span className="font-mono text-[var(--text-primary)]">
                     {(handoffTokens / 1000).toFixed(1)}k
