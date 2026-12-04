@@ -886,8 +886,38 @@ const COMPOSER_MIN_HEIGHT = 68;
 const COMPOSER_AUTO_MAX_HEIGHT = 280;
 const COMPOSER_MAX_HEIGHT = 520;
 const FRESH_HINT_DISMISS_STORAGE_KEY = 'myharness.freshHintDismissed';
+const COMPOSER_DRAFTS_STORAGE_KEY = 'myharness.composerDrafts';
+const MAX_SAVED_COMPOSER_DRAFTS = 80;
 
 type FreshDismissStage = 'soft' | 'high';
+
+function readComposerDraftsMap(): Record<string, string> {
+  try {
+    const raw = window.localStorage.getItem(COMPOSER_DRAFTS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'string' && v.length > 0) out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeComposerDraftsMap(map: Record<string, string>): void {
+  try {
+    const entries = Object.entries(map).filter(([, v]) => v.length > 0);
+    const trimmed = entries.length > MAX_SAVED_COMPOSER_DRAFTS
+      ? entries.slice(entries.length - MAX_SAVED_COMPOSER_DRAFTS)
+      : entries;
+    window.localStorage.setItem(COMPOSER_DRAFTS_STORAGE_KEY, JSON.stringify(Object.fromEntries(trimmed)));
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 function readFreshDismissMap(): Record<string, FreshDismissStage> {
   try {
@@ -971,12 +1001,80 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   onOpenArtifact,
   onOpenContext,
 }) => {
-  const [input, setInput] = useState('');
+  const draftKey = `${workspaceId}:${taskId || (researchNodePreview?.id ? `node:${researchNodePreview.id}` : 'new')}`;
+  const draftTextMapRef = useRef<Record<string, string> | null>(null);
+  if (draftTextMapRef.current === null) {
+    draftTextMapRef.current = readComposerDraftsMap();
+  }
+  const draftAttachmentsMapRef = useRef<Map<string, Array<AttachmentItem & { thumbUrl?: string }>>>(new Map());
+  const activeDraftKeyRef = useRef<string>(draftKey);
+
+  const [input, setInput] = useState<string>(() => draftTextMapRef.current?.[draftKey] ?? '');
   const [cursorPos, setCursorPos] = useState(0);
   const [triggerIndex, setTriggerIndex] = useState(0);
   const [dismissedTriggerPos, setDismissedTriggerPos] = useState<number | null>(null);
   const [sending, setSending] = useState(false);
   const [attachments, setAttachments] = useState<Array<AttachmentItem & { thumbUrl?: string }>>([]);
+  const latestInputRef = useRef(input);
+  const latestAttachmentsRef = useRef(attachments);
+  latestInputRef.current = input;
+  latestAttachmentsRef.current = attachments;
+
+  // Persist current conversation's draft text & attachments whenever they change
+  useEffect(() => {
+    const key = activeDraftKeyRef.current;
+    const map = draftTextMapRef.current ?? {};
+    if (input.length > 0) {
+      map[key] = input;
+    } else {
+      delete map[key];
+    }
+    draftTextMapRef.current = map;
+    writeComposerDraftsMap(map);
+  }, [input]);
+
+  useEffect(() => {
+    const key = activeDraftKeyRef.current;
+    if (attachments.length > 0) {
+      draftAttachmentsMapRef.current.set(key, attachments);
+    } else {
+      draftAttachmentsMapRef.current.delete(key);
+    }
+  }, [attachments]);
+
+  // Swap draft text & attachments seamlessly when switching conversations or projects
+  useLayoutEffect(() => {
+    const prevKey = activeDraftKeyRef.current;
+    if (prevKey === draftKey) return;
+
+    // Flush latest draft for the conversation we are leaving
+    const map = draftTextMapRef.current ?? {};
+    if (latestInputRef.current.length > 0) {
+      map[prevKey] = latestInputRef.current;
+    } else {
+      delete map[prevKey];
+    }
+    draftTextMapRef.current = map;
+    writeComposerDraftsMap(map);
+
+    if (latestAttachmentsRef.current.length > 0) {
+      draftAttachmentsMapRef.current.set(prevKey, latestAttachmentsRef.current);
+    } else {
+      draftAttachmentsMapRef.current.delete(prevKey);
+    }
+
+    // Activate & restore the draft for the conversation we are entering
+    activeDraftKeyRef.current = draftKey;
+    const restoredText = map[draftKey] ?? '';
+    const restoredAtts = draftAttachmentsMapRef.current.get(draftKey) ?? [];
+    latestInputRef.current = restoredText;
+    latestAttachmentsRef.current = restoredAtts;
+    setInput(restoredText);
+    setCursorPos(restoredText.length);
+    setAttachments(restoredAtts);
+    setDismissedTriggerPos(null);
+    setUploadError(null);
+  }, [draftKey]);
   const [uploadingFiles, setUploadingFiles] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
@@ -1472,6 +1570,14 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       onChangeProvider(chosenProviders[0]);
     }
     const pendingAtts = attachments.map(({ thumbUrl: _omit, ...rest }) => rest);
+    const submittedKey = activeDraftKeyRef.current;
+    if (draftTextMapRef.current) {
+      delete draftTextMapRef.current[submittedKey];
+      writeComposerDraftsMap(draftTextMapRef.current);
+    }
+    draftAttachmentsMapRef.current.delete(submittedKey);
+    latestInputRef.current = '';
+    latestAttachmentsRef.current = [];
     setSending(true);
     setInput('');
     setCursorPos(0);
