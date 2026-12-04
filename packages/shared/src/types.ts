@@ -257,7 +257,7 @@ export interface RunRecord {
   userMessage: string;
   attachments?: AttachmentItem[];
   finalText: string;
-  status: 'running' | 'completed' | 'error' | 'aborted';
+  status: 'queued' | 'running' | 'completed' | 'error' | 'aborted';
   errorMessage?: string;
   inputTokens?: number;
   outputTokens?: number;
@@ -327,7 +327,9 @@ export interface McpProbeResult {
 
 export type NormalizedEvent =
   | { type: 'run.created'; runId: string; record: RunRecord; ts: number }
+  | { type: 'run.queued'; runId: string; provider: ProviderId; position: number; ts: number }
   | { type: 'run.started'; runId: string; provider: ProviderId; sessionId?: string; ts: number }
+  | { type: 'run.cancelled'; runId: string; ts: number }
   | { type: 'text.delta'; runId: string; delta: string; ts: number }
   | { type: 'thinking.delta'; runId: string; delta: string; ts: number }
   | { type: 'tool.started'; runId: string; callId: string; toolName: string; inputSummary: string; ts: number }

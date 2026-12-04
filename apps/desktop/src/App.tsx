@@ -90,7 +90,11 @@ function hydrateRunFromEvents(record: RunRecord, events: NormalizedEvent[]): Liv
 
   for (const ev of events) {
     switch (ev.type) {
+      case 'run.queued':
+        view.queuePosition = ev.position;
+        break;
       case 'run.started':
+        view.queuePosition = undefined;
         if (ev.sessionId) view.record.sessionId = ev.sessionId;
         break;
       case 'thinking.delta':
@@ -829,14 +833,37 @@ export function App() {
           });
           return;
         }
+        if (ev.type === 'run.cancelled') {
+          setRuns((prev) => {
+            if (!prev.some((r) => r.record.id === ev.runId)) return prev;
+            setRunsTotalCount((c) => Math.max(0, c - 1));
+            return prev.filter((r) => r.record.id !== ev.runId);
+          });
+          return;
+        }
         setRuns((prev) =>
           prev.map((item) => {
             if (item.record.id !== ev.runId) return item;
             switch (ev.type) {
+              case 'run.queued':
+                return {
+                  ...item,
+                  queuePosition: ev.position,
+                  record: { ...item.record, status: 'queued' },
+                };
               case 'run.started':
                 return {
                   ...item,
-                  record: { ...item.record, sessionId: ev.sessionId ?? item.record.sessionId },
+                  queuePosition: undefined,
+                  record: {
+                    ...item.record,
+                    status: 'running',
+                    startedAt:
+                      item.record.status === 'queued'
+                        ? new Date(ev.ts).toISOString()
+                        : item.record.startedAt,
+                    sessionId: ev.sessionId ?? item.record.sessionId,
+                  },
                 };
               case 'text.delta':
                 return { ...item, text: item.text + ev.delta };
@@ -2138,6 +2165,22 @@ export function App() {
                       if (!res.aborted && activeTaskId) {
                         await loadTaskRuns(activeTaskId);
                       }
+                    }}
+                    onPromoteQueuedRun={async (runId, interruptActive) => {
+                      await daemonApi.promoteQueuedRun(runId, interruptActive);
+                    }}
+                    onCancelQueuedRun={async (runId) => {
+                      const res = await daemonApi.cancelQueuedRun(runId);
+                      if (res.ok) {
+                        setRuns((prev) => {
+                          if (!prev.some((r) => r.record.id === runId)) return prev;
+                          setRunsTotalCount((c) => Math.max(0, c - 1));
+                          return prev.filter((r) => r.record.id !== runId);
+                        });
+                      } else if (activeTaskId) {
+                        await loadTaskRuns(activeTaskId);
+                      }
+                      return res;
                     }}
                     onEditAndRewind={handleEditAndRewind}
                     onRetractFromRun={handleRetractFromRun}

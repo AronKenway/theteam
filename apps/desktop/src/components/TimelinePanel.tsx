@@ -2,8 +2,10 @@ import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, 
 import {
   AlertTriangle,
   ArrowUp,
+  ArrowUpToLine,
   Check,
   CheckCircle2,
+  Clock,
   Copy,
   FileText,
   GitBranch,
@@ -24,6 +26,7 @@ import {
   Undo2,
   Upload,
   X,
+  Zap,
 } from 'lucide-react';
 import type {
   ApprovalDecision,
@@ -74,6 +77,7 @@ export interface LiveRunView {
   artifacts: ArtifactItem[];
   handoffUpdated: boolean;
   error?: string;
+  queuePosition?: number;
 }
 
 interface TimelinePanelProps {
@@ -118,6 +122,8 @@ interface TimelinePanelProps {
     skillNames?: string[],
   ) => Promise<void>;
   onAbort: (runId: string) => Promise<void>;
+  onPromoteQueuedRun?: (runId: string, interruptActive: boolean) => Promise<void>;
+  onCancelQueuedRun?: (runId: string) => Promise<{ ok: boolean; userMessage?: string }>;
   onEditAndRewind: (
     runId: string,
     nextMessage: string,
@@ -951,6 +957,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   onOpenMcpSettings,
   onSend,
   onAbort,
+  onPromoteQueuedRun,
+  onCancelQueuedRun,
   onEditAndRewind,
   onRetractFromRun,
   onDeleteSingleRun,
@@ -1064,6 +1072,21 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
 
   const runningRuns = runs.filter((r) => r.record.status === 'running');
   const isStreaming = runningRuns.length > 0;
+  const isSelectedProviderBusy = runningRuns.some((r) => r.record.provider === provider);
+
+  const visibleRuns = useMemo(
+    () => runs.filter((r) => r.record.status !== 'queued'),
+    [runs],
+  );
+
+  const queuedRuns = useMemo(
+    () =>
+      runs
+        .filter((r) => r.record.status === 'queued')
+        .slice()
+        .sort((a, b) => (a.queuePosition ?? 999) - (b.queuePosition ?? 999)),
+    [runs],
+  );
 
   // Compute each provider's TRUE independent single-step context window occupancy (never mixing providers
   // and never miscounting multi-step cumulative tool-call billing totals as window occupancy).
@@ -1140,13 +1163,13 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   // Merge consecutive multi-@ broadcast runs (same user message, distinct providers, within 8s)
   // so the timeline renders ONE single right-side user bubble with all @mentions above the replies.
   const runBubbleMeta = useMemo(() => {
-    const meta = runs.map((r) => ({
+    const meta = visibleRuns.map((r) => ({
       hideUserBubble: false,
       mentionProvidersKey: r.record.provider as string,
     }));
     let i = 0;
-    while (i < runs.length) {
-      const head = runs[i].record;
+    while (i < visibleRuns.length) {
+      const head = visibleRuns[i].record;
       const isSystem =
         Boolean(parseDispatchMessage(head.userMessage)) ||
         head.userMessage.startsWith('[多模型圆桌协商') ||
@@ -1159,8 +1182,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       const groupProviders: ProviderId[] = [head.provider];
       const seenProviders = new Set<ProviderId>([head.provider]);
       let j = i + 1;
-      while (j < runs.length) {
-        const next = runs[j].record;
+      while (j < visibleRuns.length) {
+        const next = visibleRuns[j].record;
         const nextMs = Date.parse(next.startedAt);
         const sameTimeWindow =
           Number.isFinite(headMs) && Number.isFinite(nextMs) && Math.abs(nextMs - headMs) <= 8000;
@@ -1181,7 +1204,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       i = j;
     }
     return meta;
-  }, [runs]);
+  }, [visibleRuns]);
 
   const toComposerAttachments = useCallback(
     (atts?: AttachmentItem[]) =>
@@ -1618,7 +1641,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                 </div>
               )}
 
-              {runs.map((run, idx) => (
+              {visibleRuns.map((run, idx) => (
                 <RunBubbleRow
                   key={run.record.id}
                   run={run}
@@ -1939,6 +1962,94 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
               </div>
             </div>
 
+            {/* Explicit Queued Messages Tray (Antigravity-style Queue + One-Click Jump / Steer) */}
+            {queuedRuns.length > 0 && (
+              <div className="mb-2 rounded-xl border border-amber-500/30 bg-amber-500/6 px-2.5 py-2">
+                <div className="mb-1.5 flex items-center justify-between gap-2 text-[10px]">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-amber-400">
+                    <Clock className="h-3 w-3" />
+                    <span>排队等待中（{queuedRuns.length}）</span>
+                  </span>
+                  <span className="hidden text-[var(--text-muted)] sm:inline">
+                    当前执行完毕后自动依次开始 · 可随时点「立即插队」直接引入
+                  </span>
+                </div>
+                <div className="space-y-1.5">
+                  {queuedRuns.map((qr, qIdx) => {
+                    const m = GROUP_MEMBERS[qr.record.provider];
+                    const pos = qr.queuePosition ?? qIdx + 1;
+                    const singleLine = qr.record.userMessage.replace(/\s+/g, ' ').trim();
+                    return (
+                      <div
+                        key={qr.record.id}
+                        className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)]/90 px-2 py-1.5 text-[11px]"
+                      >
+                        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                          <span className="shrink-0 rounded bg-amber-500/18 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-400">
+                            #{pos}
+                          </span>
+                          <AgentAvatar who={qr.record.provider} size={15} />
+                          <span className="shrink-0 font-medium text-[var(--text-secondary)]">
+                            @{m.shortName}
+                          </span>
+                          <span
+                            title={qr.record.userMessage}
+                            className="min-w-0 flex-1 truncate text-[var(--text-primary)]"
+                          >
+                            {singleLine || '（附件消息）'}
+                          </span>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => void onPromoteQueuedRun?.(qr.record.id, true)}
+                            title="中止当前运行并立即执行此条消息（插队引入）"
+                            className="inline-flex items-center gap-1 rounded-md border border-[var(--accent)]/45 bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-semibold text-[var(--accent)] transition hover:brightness-110"
+                          >
+                            <Zap className="h-2.5 w-2.5" />
+                            <span>立即插队</span>
+                          </button>
+                          {pos > 1 && (
+                            <button
+                              type="button"
+                              onClick={() => void onPromoteQueuedRun?.(qr.record.id, false)}
+                              title="移至队首，等当前轮结束后优先执行（不中断当前运行）"
+                              className="inline-flex items-center gap-0.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-hover)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                            >
+                              <ArrowUpToLine className="h-2.5 w-2.5" />
+                              <span>置顶</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const res = await onCancelQueuedRun?.(qr.record.id);
+                              const restored = res?.userMessage ?? qr.record.userMessage;
+                              if (restored) {
+                                setInput((prev) => (prev.trim() ? `${restored}\n${prev}` : restored));
+                              }
+                            }}
+                            title="取消排队并放回输入框修改"
+                            className="rounded-md p-1 text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                          >
+                            <Pencil className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void onCancelQueuedRun?.(qr.record.id)}
+                            title="取消此条排队消息"
+                            className="rounded-md p-1 text-[var(--text-muted)] transition hover:bg-rose-500/15 hover:text-rose-400"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             {/* Uploaded Attachment Preview Chips (Thumbnails & Files) */}
             {(attachments.length > 0 || uploadingFiles || uploadError) && (
               <div className="mb-2 flex flex-wrap items-center gap-2">
@@ -2154,6 +2265,15 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
 
               {/* Right: Context Vial Ring + Send */}
               <div className="flex items-center gap-2.5">
+                {isSelectedProviderBusy && (
+                  <span
+                    title={`@${activeMember.shortName} 当前正在执行，发送后将进入排队列表，可随时点击「立即插队」引入`}
+                    className="hidden items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] text-amber-400 sm:inline-flex"
+                  >
+                    <Clock className="h-2.5 w-2.5" />
+                    <span>发送将排队</span>
+                  </span>
+                )}
                 <button
                   type="button"
                   onClick={() => {

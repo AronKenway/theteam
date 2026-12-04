@@ -830,6 +830,23 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         return sendJson(res, 200, { aborted });
       }
 
+      const runPromoteMatch = pathname.match(/^\/api\/runs\/([^/]+)\/promote$/);
+      if (method === 'POST' && runPromoteMatch) {
+        const body = await readJsonBody<{ interruptActive?: boolean }>(req).catch(() => ({
+          interruptActive: true,
+        }));
+        const result = orchestrator.promoteQueuedRun(decodeURIComponent(runPromoteMatch[1]), {
+          interruptActive: body.interruptActive,
+        });
+        return sendJson(res, result.ok ? 200 : 404, result);
+      }
+
+      const runCancelQueuedMatch = pathname.match(/^\/api\/runs\/([^/]+)\/cancel-queued$/);
+      if (method === 'POST' && runCancelQueuedMatch) {
+        const result = orchestrator.cancelQueuedRun(decodeURIComponent(runCancelQueuedMatch[1]));
+        return sendJson(res, result.ok ? 200 : 404, result);
+      }
+
       // Approvals
       if (method === 'GET' && pathname === '/api/approvals') {
         return sendJson(res, 200, { pending: orchestrator.approvals.listPending() });

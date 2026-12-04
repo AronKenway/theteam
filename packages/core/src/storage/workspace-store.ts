@@ -1070,11 +1070,15 @@ export class HarnessStore {
     return row ? rowToRun(row) : null;
   }
 
-  /** Marks any leftover `running` rows from a crashed/restarted daemon instance as `aborted`. */
+  setRunStatus(runId: string, status: RunRecord['status']): void {
+    this.db.prepare('UPDATE runs SET status = ? WHERE id = ?').run(status, runId);
+  }
+
+  /** Marks any leftover `running` or `queued` rows from a crashed/restarted daemon instance as `aborted`. */
   markStaleRunningRunsAborted(): number {
     const res = this.db
-      .prepare('UPDATE runs SET status = ?, finished_at = ? WHERE status = ?')
-      .run('aborted', new Date().toISOString(), 'running');
+      .prepare("UPDATE runs SET status = ?, finished_at = ? WHERE status IN ('running', 'queued')")
+      .run('aborted', new Date().toISOString());
     return Number(res.changes ?? 0);
   }
 

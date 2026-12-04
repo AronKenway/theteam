@@ -455,6 +455,19 @@ export const daemonApi = {
     }),
   abortRun: (runId: string) =>
     apiFetch<{ aborted: boolean }>(`/api/runs/${encodeURIComponent(runId)}/abort`, { method: 'POST' }),
+  promoteQueuedRun: (runId: string, interruptActive = true) =>
+    apiFetch<{ ok: boolean; interruptedRunIds: string[] }>(
+      `/api/runs/${encodeURIComponent(runId)}/promote`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ interruptActive }),
+      },
+    ),
+  cancelQueuedRun: (runId: string) =>
+    apiFetch<{ ok: boolean; userMessage?: string }>(
+      `/api/runs/${encodeURIComponent(runId)}/cancel-queued`,
+      { method: 'POST' },
+    ),
   /** Re-run a peer_dispatch order the executing model flagged as off-intent, without the self-check. */
   confirmDispatch: (runId: string) =>
     apiFetch<{ run: RunRecord }>(`/api/runs/${encodeURIComponent(runId)}/confirm-dispatch`, { method: 'POST' }),

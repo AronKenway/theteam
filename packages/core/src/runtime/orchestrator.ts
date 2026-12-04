@@ -133,6 +133,17 @@ export class HarnessOrchestrator extends EventEmitter {
   private readonly adapters: Map<ProviderId, WorkerAdapter>;
   private readonly activeControllers = new Map<string, AbortController>();
   private readonly runDispatchChains = new Map<string, DispatchChainState>();
+  private readonly runLaneMeta = new Map<
+    string,
+    {
+      laneKey: string;
+      taskId: string;
+      provider: ProviderId;
+      contextOverrides?: StartRunInput['contextOverrides'];
+      extraFilePaths?: string[];
+    }
+  >();
+  private readonly discardedQueuedRuns = new Set<string>();
   private readonly lastProviderPrefs = new Map<ProviderId, { model?: string; effort?: ReasoningEffort }>();
 
   constructor(store?: HarnessStore, adapters?: WorkerAdapter[]) {
@@ -545,10 +556,10 @@ export class HarnessOrchestrator extends EventEmitter {
       ctrl.abort();
       return true;
     }
-    // Fallback for orphaned/stale `running` runs whose controller is no longer in memory:
+    // Fallback for orphaned/stale `running` or `queued` runs whose controller is no longer in memory:
     // force-finalize them in SQLite and notify connected clients so the UI Stop button always works!
     const existing = this.store.getRun(runId);
-    if (existing && existing.status === 'running') {
+    if (existing && (existing.status === 'running' || existing.status === 'queued')) {
       this.store.finishRunRecord(runId, {
         status: 'aborted',
         finalText: existing.finalText,
@@ -564,6 +575,78 @@ export class HarnessOrchestrator extends EventEmitter {
       return true;
     }
     return false;
+  }
+
+  private broadcastQueuePositions(laneKey: string, provider: ProviderId): void {
+    const ids = this.concurrency.getQueuedRunIds(laneKey);
+    const now = Date.now();
+    for (let i = 0; i < ids.length; i++) {
+      this.emit('event', {
+        type: 'run.queued',
+        runId: ids[i],
+        provider,
+        position: i + 1,
+        ts: now,
+      } satisfies NormalizedEvent);
+    }
+  }
+
+  /**
+   * Promotes a queued run to position #1 in its (task, provider) lane.
+   * When `interruptActive` is true (default, "立即插队"), also aborts the currently active run(s)
+   * on that lane so the promoted run begins immediately as soon as the active run releases the lock.
+   */
+  promoteQueuedRun(
+    runId: string,
+    options?: { interruptActive?: boolean },
+  ): { ok: boolean; interruptedRunIds: string[] } {
+    const meta = this.runLaneMeta.get(runId);
+    if (!meta) return { ok: false, interruptedRunIds: [] };
+    const promoted = this.concurrency.promoteToFront(meta.laneKey, runId);
+    if (!promoted) return { ok: false, interruptedRunIds: [] };
+
+    this.broadcastQueuePositions(meta.laneKey, meta.provider);
+
+    const interruptedRunIds: string[] = [];
+    if (options?.interruptActive !== false) {
+      for (const active of this.concurrency.getActiveRuns(meta.laneKey)) {
+        if (active.runId !== runId && this.abortRun(active.runId)) {
+          interruptedRunIds.push(active.runId);
+        }
+      }
+    }
+    return { ok: true, interruptedRunIds };
+  }
+
+  /**
+   * Cleanly cancels a run that is still waiting in queue (never started), removing its DB row
+   * so no empty aborted card clutters the timeline and returning its original user message for editing.
+   */
+  cancelQueuedRun(runId: string): { ok: boolean; userMessage?: string } {
+    const existing = this.store.getRun(runId);
+    const meta = this.runLaneMeta.get(runId);
+    const isQueuedInMemory = Boolean(meta && this.concurrency.getQueuedRunIds(meta.laneKey).includes(runId));
+
+    if (isQueuedInMemory) {
+      const ctrl = this.activeControllers.get(runId);
+      if (ctrl) {
+        this.discardedQueuedRuns.add(runId);
+        ctrl.abort();
+        return { ok: true, userMessage: existing?.userMessage };
+      }
+    }
+
+    if (existing && existing.status === 'queued') {
+      this.store.deleteSingleRun(existing.taskId, runId);
+      this.emit('event', {
+        type: 'run.cancelled',
+        runId,
+        ts: Date.now(),
+      } satisfies NormalizedEvent);
+      return { ok: true, userMessage: existing.userMessage };
+    }
+
+    return { ok: false };
   }
 
   resolveApproval(approvalId: string, decision: ApprovalDecision): boolean {
@@ -809,6 +892,10 @@ export class HarnessOrchestrator extends EventEmitter {
       dispatch: extra?.dispatch,
     };
 
+    const lockLane = `${input.taskId}::${input.provider}`;
+    const lockMode = input.permission === 'read-only' ? 'read' : 'write';
+    const initialStatus: RunRecord['status'] = this.concurrency.wouldQueue(lockLane, lockMode) ? 'queued' : 'running';
+
     const record: RunRecord = {
       id: runId,
       workspaceId: input.workspaceId,
@@ -821,7 +908,7 @@ export class HarnessOrchestrator extends EventEmitter {
       userMessage: input.userMessage,
       attachments: input.attachments && input.attachments.length > 0 ? input.attachments : undefined,
       finalText: '',
-      status: 'running',
+      status: initialStatus,
       startedAt: new Date().toISOString(),
     };
     this.store.createRunRecord(record);
@@ -829,6 +916,13 @@ export class HarnessOrchestrator extends EventEmitter {
 
     const abortController = new AbortController();
     this.activeControllers.set(runId, abortController);
+    this.runLaneMeta.set(runId, {
+      laneKey: lockLane,
+      taskId: input.taskId,
+      provider: input.provider,
+      contextOverrides: input.contextOverrides,
+      extraFilePaths: input.extraFilePaths,
+    });
     return { record, request, adapter, abortController };
   }
 
@@ -1187,18 +1281,37 @@ export class HarnessOrchestrator extends EventEmitter {
     }
 
     try {
+      let wasQueued = false;
       if (opts.acquireLock) {
         release = await this.concurrency.acquire(lockLane, lockMode, request.runId, {
           signal: abortController.signal,
-          onQueued: () => {
+          onQueued: (position) => {
+            wasQueued = true;
+            this.store.setRunStatus(request.runId, 'queued');
             this.emitEvent({
-              type: 'thinking.delta',
+              type: 'run.queued',
               runId: request.runId,
-              delta: `[排队中] 当前对话的 ${PROVIDER_DISPLAY[request.provider]} 上一轮仍在执行，等待完成后将自动开始（可随时点击停止取消）...\n`,
+              provider: request.provider,
+              position,
               ts: Date.now(),
             });
           },
         });
+      }
+
+      if (wasQueued) {
+        this.store.setRunStatus(request.runId, 'running');
+        this.broadcastQueuePositions(lockLane, request.provider);
+        // Rebuild ContextPack after waiting in queue so Fresh runs see the latest handoff & recent-turns
+        const laneMeta = this.runLaneMeta.get(request.runId);
+        try {
+          request.contextPack = await this.context.buildPack(request.workspaceId, request.taskId, {
+            overrides: laneMeta?.contextOverrides,
+            extraFilePaths: laneMeta?.extraFilePaths,
+          });
+        } catch {
+          // keep initial contextPack if rebuild fails
+        }
       }
 
       const ws = this.store.getWorkspace(request.workspaceId)!;
@@ -1367,6 +1480,16 @@ export class HarnessOrchestrator extends EventEmitter {
 
       return { ok: finalStatus === 'completed', finalText: result.finalText };
     } catch (err) {
+      if (this.discardedQueuedRuns.delete(request.runId)) {
+        this.store.deleteSingleRun(request.taskId, request.runId);
+        this.emit('event', {
+          type: 'run.cancelled',
+          runId: request.runId,
+          ts: Date.now(),
+        } satisfies NormalizedEvent);
+        this.broadcastQueuePositions(lockLane, request.provider);
+        return { ok: false, finalText: '' };
+      }
       const wasAborted = abortController.signal.aborted;
       const message = err instanceof Error ? err.message : String(err);
       this.store.finishRunRecord(request.runId, {
@@ -1394,6 +1517,8 @@ export class HarnessOrchestrator extends EventEmitter {
     } finally {
       this.activeControllers.delete(request.runId);
       this.runDispatchChains.delete(request.runId);
+      this.runLaneMeta.delete(request.runId);
+      this.discardedQueuedRuns.delete(request.runId);
       release();
     }
   }

@@ -2,7 +2,7 @@ export type LockMode = 'read' | 'write';
 
 export interface AcquireOptions {
   signal?: AbortSignal;
-  onQueued?: () => void;
+  onQueued?: (position: number) => void;
 }
 
 interface ActiveLock {
@@ -49,7 +49,8 @@ export class ConcurrencyController {
       return Promise.resolve(this.grant(laneKey, state, mode, runId));
     }
 
-    options?.onQueued?.();
+    const position = state.queue.length + 1;
+    options?.onQueued?.(position);
 
     return new Promise<() => void>((resolve, reject) => {
       const waiter: Waiter = { runId, mode, resolve, reject };
@@ -69,8 +70,32 @@ export class ConcurrencyController {
     });
   }
 
+  /** Returns true if acquiring this lane right now would enter the queue instead of starting immediately. */
+  wouldQueue(laneKey: string, mode: LockMode): boolean {
+    const state = this.states.get(laneKey);
+    if (!state) return false;
+    return !this.canGrant(state, mode);
+  }
+
   getActiveRuns(laneKey: string): ActiveLock[] {
     return [...(this.states.get(laneKey)?.active ?? [])];
+  }
+
+  getQueuedRunIds(laneKey: string): string[] {
+    return (this.states.get(laneKey)?.queue ?? []).map((w) => w.runId);
+  }
+
+  /** Moves a queued waiter to the very front of its lane queue (position #1). */
+  promoteToFront(laneKey: string, runId: string): boolean {
+    const state = this.states.get(laneKey);
+    if (!state) return false;
+    const idx = state.queue.findIndex((w) => w.runId === runId);
+    if (idx === -1) return false;
+    if (idx > 0) {
+      const [waiter] = state.queue.splice(idx, 1);
+      state.queue.unshift(waiter);
+    }
+    return true;
   }
 
   private getOrCreate(laneKey: string): LaneLockState {
