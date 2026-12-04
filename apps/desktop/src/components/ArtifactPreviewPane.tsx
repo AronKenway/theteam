@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Check,
   Copy,
@@ -271,7 +272,15 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
               </div>
             </div>
 
-            <div className="flex-1 overflow-auto">
+            <div
+              onContextMenu={(e) => {
+                if (window.getSelection()?.toString()) return;
+                e.preventDefault();
+                e.stopPropagation();
+                setContextMenu({ x: e.clientX, y: e.clientY, artifact: selectedArtifact });
+              }}
+              className="flex-1 overflow-auto"
+            >
               {(selectedArtifact.kind === 'html' || selectedArtifact.kind === 'pdf') && rawUrl && (
                 <iframe
                   key={`${selectedArtifact.id}-${frameKey}`}
@@ -386,12 +395,14 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
         onCopied={showCopyToast}
       />
 
-      {copyToast && (
-        <div className="animate-prism-pop pointer-events-none fixed bottom-6 right-6 z-50 inline-flex items-center gap-1.5 rounded-full border border-emerald-500/40 bg-[var(--bg-popover)] px-3 py-1.5 text-xs font-medium text-emerald-400 shadow-lg backdrop-blur-md">
-          <Check className="h-3.5 w-3.5" />
-          <span>{copyToast}</span>
-        </div>
-      )}
+      {copyToast &&
+        createPortal(
+          <div className="animate-prism-pop pointer-events-none fixed bottom-6 right-6 z-[9999] inline-flex items-center gap-1.5 rounded-full border border-emerald-500/40 bg-[var(--bg-popover)] px-3 py-1.5 text-xs font-medium text-emerald-400 shadow-lg backdrop-blur-md">
+            <Check className="h-3.5 w-3.5" />
+            <span>{copyToast}</span>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 };

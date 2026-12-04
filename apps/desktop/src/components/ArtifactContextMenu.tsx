@@ -1,4 +1,5 @@
-import React from 'react';
+import React, { useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { Copy, ExternalLink, Eye, Folder, FolderOpen } from 'lucide-react';
 import type { ArtifactItem } from '@theteam/shared';
 import { copyTextToClipboard, openExternalPath, revealInExplorer } from '../lib/api';
@@ -28,18 +29,29 @@ export const ArtifactContextMenu: React.FC<ArtifactContextMenuProps> = ({
   onPreview,
   onCopied,
 }) => {
+  useEffect(() => {
+    if (!menu) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [menu, onClose]);
+
   if (!menu) return null;
   const { artifact, x, y } = menu;
-  const menuW = 224;
-  const menuH = onPreview ? 220 : 185;
+  const menuW = 228;
+  const menuH = onPreview ? 236 : 198;
   const left = Math.max(8, Math.min(x, window.innerWidth - menuW - 12));
   const top = Math.max(8, Math.min(y, window.innerHeight - menuH - 12));
 
-  return (
+  return createPortal(
     <>
       <div
-        className="fixed inset-0 z-50"
-        onClick={onClose}
+        className="fixed inset-0 z-[9998]"
+        onMouseDown={(e) => {
+          if (e.button === 0) onClose();
+        }}
         onContextMenu={(e) => {
           e.preventDefault();
           onClose();
@@ -47,7 +59,7 @@ export const ArtifactContextMenu: React.FC<ArtifactContextMenuProps> = ({
       />
       <div
         style={{ left, top }}
-        className="prism-popover animate-prism-pop fixed z-50 w-56 rounded-xl p-1.5 text-xs text-[var(--text-primary)]"
+        className="prism-popover animate-prism-pop fixed z-[9999] w-56 rounded-xl p-1.5 text-xs text-[var(--text-primary)]"
       >
         <div className="mb-1 border-b border-[var(--border-subtle)] px-2.5 py-1.5">
           <div className="truncate font-semibold text-[var(--text-primary)]" title={artifact.title}>
@@ -124,6 +136,7 @@ export const ArtifactContextMenu: React.FC<ArtifactContextMenuProps> = ({
           <span>复制文件夹路径</span>
         </button>
       </div>
-    </>
+    </>,
+    document.body,
   );
 };
