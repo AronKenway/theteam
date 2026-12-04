@@ -3,6 +3,7 @@ import type { NormalizedEvent, RunRequest } from '@theteam/shared';
 import {
   buildCodexApprovalPolicy,
   buildCodexSandboxPolicy,
+  CodexAppServerClient,
   hasEphemeralExternalMcps,
   parseAppServerRateLimits,
   parseCodexAccountRateLimits,
@@ -450,5 +451,71 @@ describe('Adapter Event Normalizers', () => {
     expect(hasEphemeralExternalMcps(['web-access', 'browser-cdp', 'web-access_browser-cdp'])).toBe(false);
     expect(hasEphemeralExternalMcps(['web-access', 'matlab-mcp'])).toBe(true);
     expect(hasEphemeralExternalMcps(['solidworks'])).toBe(true);
+  });
+
+  it('auto-aborts Codex turn on 2 consecutive willRetry reconnects and resets counter on progress', () => {
+    const client = new CodexAppServerClient();
+    const events: NormalizedEvent[] = [];
+    let resolvedResult: { exitCode: number; finalText: string } | null = null;
+
+    const fakeHandler = {
+      runId: 'r-stall',
+      request: {} as RunRequest,
+      ctx: { emit: (e: NormalizedEvent) => events.push(e) },
+      finalText: '',
+      streamedByItem: new Map<string, string>(),
+      toolStartedAt: new Map<string, number>(),
+      hadStructuredError: false,
+      consecutiveRetries: 0,
+      resolve: (res: { exitCode: number; finalText: string }) => {
+        resolvedResult = res;
+      },
+      reject: () => {},
+      settled: false,
+    };
+
+    const internal = client as unknown as {
+      activeByThread: Map<string, typeof fakeHandler>;
+      handleNotification: (method: string, params: Record<string, unknown>) => void;
+    };
+    internal.activeByThread.set('thr-1', fakeHandler);
+
+    // 1st reconnect -> should wait & emit thinking notice, NOT settle
+    internal.handleNotification('error', {
+      threadId: 'thr-1',
+      error: { message: 'Reconnecting... 2/5' },
+      willRetry: true,
+    });
+    expect(resolvedResult).toBeNull();
+    expect(fakeHandler.consecutiveRetries).toBe(1);
+
+    // Forward progress (text delta) resets consecutive retry counter back to 0
+    internal.handleNotification('item/agentMessage/delta', {
+      threadId: 'thr-1',
+      itemId: 'm1',
+      delta: '已启动检索',
+    });
+    expect(fakeHandler.consecutiveRetries).toBe(0);
+
+    // Next 1st reconnect after progress -> still allowed
+    internal.handleNotification('error', {
+      threadId: 'thr-1',
+      error: { message: 'Reconnecting... 2/5' },
+      willRetry: true,
+    });
+    expect(resolvedResult).toBeNull();
+    expect(fakeHandler.consecutiveRetries).toBe(1);
+
+    // 2nd consecutive reconnect with zero progress -> auto-abort with clear CODEX_RECONNECT_STALL error
+    internal.handleNotification('error', {
+      threadId: 'thr-1',
+      error: { message: 'Reconnecting... 3/5' },
+      willRetry: true,
+    });
+    expect(resolvedResult).not.toBeNull();
+    expect(resolvedResult!.exitCode).toBe(1);
+    expect(resolvedResult!.finalText).toBe('已启动检索');
+    expect(events.some((e) => e.type === 'run.error' && e.code === 'CODEX_RECONNECT_STALL')).toBe(true);
+    expect(internal.activeByThread.has('thr-1')).toBe(false);
   });
 });

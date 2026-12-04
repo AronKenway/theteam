@@ -14,7 +14,7 @@ import {
 } from '@theteam/shared';
 import type { PeerRunStatus, RunExecutionContext, WorkerAdapter, WorkerRunResult } from '../src/adapters/types.js';
 import { LocalMcpBridgeHandler } from '../src/bridge/local-mcp-server.js';
-import { HarnessOrchestrator } from '../src/runtime/orchestrator.js';
+import { HarnessOrchestrator, resolvePeerDispatchEffort } from '../src/runtime/orchestrator.js';
 import { HarnessStore } from '../src/storage/workspace-store.js';
 
 const tempDirs: string[] = [];
@@ -377,5 +377,15 @@ describe('peer_dispatch end to end', () => {
     expect(codexSawModel).toBe('gpt-6.2-sol');
     expect(codexSawEffort).toBe('medium');
     expect(codexSawImportedRecent).toBe(false);
+  });
+
+  it('caps heavy Codex effort to medium on peer_dispatch unless deep reasoning is explicitly requested', () => {
+    expect(resolvePeerDispatchEffort('codex-local', 'high', '查找并下载 5 张图片素材')).toBe('medium');
+    expect(resolvePeerDispatchEffort('codex-local', 'xhigh', '用 web-access 查文献')).toBe('medium');
+    expect(resolvePeerDispatchEffort('codex-local', undefined, '整理数据表格')).toBe('medium');
+    expect(resolvePeerDispatchEffort('codex-local', 'low', '快速检查文件')).toBe('low');
+    expect(resolvePeerDispatchEffort('codex-local', 'high', '请做深度推理与严格证明')).toBe('high');
+    expect(resolvePeerDispatchEffort('claude-vps', 'high', '任何任务')).toBe('high');
+    expect(resolvePeerDispatchEffort('gemini-local', 'xhigh', '任何任务')).toBe('xhigh');
   });
 });

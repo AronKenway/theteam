@@ -124,6 +124,30 @@ function extractSyncedDocMarkdown(raw: string): string | null {
   return null;
 }
 
+const HEAVY_CODEX_EFFORTS = new Set<ReasoningEffort>(['high', 'xhigh', 'max', 'ultra']);
+const EXPLICIT_DEEP_REASONING_RE = /(?:深度推理|极限思考|严格证明|高强度推理|xhigh|ultra|max\s*effort)/i;
+
+/**
+ * Resolves the reasoning effort for a `peer_dispatch` run.
+ * For `codex-local`, defaults/caps heavy efforts (`high`/`xhigh`/`max`/`ultra` or unset CLI default)
+ * to `medium` so I/O-heavy search/asset/literature dispatches don't sit silently for ~6 minutes
+ * and trigger upstream/proxy SSE reconnect loops, unless the instruction explicitly requests deep reasoning.
+ */
+export function resolvePeerDispatchEffort(
+  peer: ProviderId,
+  inheritedEffort: ReasoningEffort | undefined,
+  instruction: string,
+): ReasoningEffort | undefined {
+  if (peer !== 'codex-local') return inheritedEffort;
+  if (EXPLICIT_DEEP_REASONING_RE.test(instruction)) {
+    return inheritedEffort;
+  }
+  if (!inheritedEffort || HEAVY_CODEX_EFFORTS.has(inheritedEffort)) {
+    return 'medium';
+  }
+  return inheritedEffort;
+}
+
 export class HarnessOrchestrator extends EventEmitter {
   readonly store: HarnessStore;
   readonly context: ContextEngine;
@@ -1009,13 +1033,14 @@ export class HarnessOrchestrator extends EventEmitter {
 
     const fromDisplay = PROVIDER_DISPLAY[parentRequest.provider];
     const peerPrefs = this.resolvePeerModelPrefs(req.peer, parentRequest.taskId);
+    const dispatchEffort = resolvePeerDispatchEffort(req.peer, peerPrefs.effort, req.instruction);
     const { record, request, adapter, abortController } = await this.prepareRun(
       {
         workspaceId: parentRequest.workspaceId,
         taskId: parentRequest.taskId,
         provider: req.peer,
         model: peerPrefs.model,
-        effort: peerPrefs.effort,
+        effort: dispatchEffort,
         permission: parentRequest.permission,
         sessionStrategy: req.sessionStrategy ?? 'fresh',
         userMessage: formatDispatchMessage(fromDisplay, req.instruction, false),
@@ -1091,7 +1116,7 @@ export class HarnessOrchestrator extends EventEmitter {
         taskId: rec.taskId,
         provider: rec.provider,
         model: rec.model,
-        effort: rec.effort,
+        effort: resolvePeerDispatchEffort(rec.provider, rec.effort, parsed.instruction),
         permission: rec.permission,
         sessionStrategy: 'fresh',
         userMessage: confirmedMessage,

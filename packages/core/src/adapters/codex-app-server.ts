@@ -24,6 +24,7 @@ interface ActiveTurnHandler {
   streamedByItem: Map<string, string>;
   toolStartedAt: Map<string, number>;
   hadStructuredError: boolean;
+  consecutiveRetries: number;
   inputTokens?: number;
   outputTokens?: number;
   cachedTokens?: number;
@@ -169,6 +170,8 @@ export function parseCodexAccountRateLimits(payload: Record<string, unknown>): P
  */
 const PERSISTENT_BROWSER_MCP_RE = /^(?:web[-_]?access|browser[-_]?cdp|web[-_]?access[_-]browser[-_]?cdp)$/i;
 const EPHEMERAL_MCP_IDLE_RECYCLE_MS = 15_000;
+/** Auto-abort a Codex turn after N consecutive `willRetry` reconnects with zero forward progress in between. */
+export const CODEX_MAX_CONSECUTIVE_RETRIES = 2;
 
 export function hasEphemeralExternalMcps(enabledMcpNames?: string[]): boolean {
   if (!enabledMcpNames || enabledMcpNames.length === 0) return false;
@@ -503,6 +506,7 @@ export class CodexAppServerClient {
       const delta = typeof params.delta === 'string' ? params.delta : '';
       const itemId = String(params.itemId ?? 'msg');
       if (delta) {
+        active.consecutiveRetries = 0;
         active.streamedByItem.set(itemId, (active.streamedByItem.get(itemId) ?? '') + delta);
         active.finalText += delta;
         emit({ type: 'text.delta', runId: active.runId, delta, ts: now });
@@ -524,6 +528,7 @@ export class CodexAppServerClient {
     }
 
     if (method === 'item/started' || method === 'item/completed') {
+      active.consecutiveRetries = 0;
       const item = (params.item ?? {}) as Record<string, unknown>;
       const itemId = String(item.id ?? `item-${now}`);
       const itemType = String(item.type ?? '');
@@ -646,6 +651,7 @@ export class CodexAppServerClient {
       const message = String(errObj.message ?? 'Codex app-server error');
       const willRetry = Boolean(params.willRetry);
       if (willRetry) {
+        active.consecutiveRetries += 1;
         const capacityHint = /at capacity/i.test(message)
           ? '（OpenAI 该模型当前算力满载，如等待过久可点「停止」并切换其他 Codex 模型）'
           : '';
@@ -655,6 +661,40 @@ export class CodexAppServerClient {
           delta: `[Codex 服务端重连中] ${message}${capacityHint}\n`,
           ts: now,
         });
+
+        if (active.consecutiveRetries >= CODEX_MAX_CONSECUTIVE_RETRIES) {
+          const stallMsg =
+            `Codex 连续触发 ${active.consecutiveRetries} 次服务端重连仍无进展（最后状态：${message}），已自动中断以避免无限卡死。` +
+            '常见原因：1) 推理档位过高导致单步静默思考超过代理/网关空闲超时（约 6 分钟）；2) OpenAI 节点临时波动或满载。' +
+            '建议将 Codex 调至 Medium / Low 档位后重试，或改由 Claude / Gemini 接手。';
+          active.hadStructuredError = true;
+          emit({
+            type: 'run.error',
+            runId: active.runId,
+            code: 'CODEX_RECONNECT_STALL',
+            message: stallMsg,
+            recoverable: true,
+            ts: now,
+          });
+          if (active.turnId) {
+            void this.request('turn/interrupt', { threadId, turnId: active.turnId }, 3000).catch(() => {});
+          }
+          active.settled = true;
+          this.activeByThread.delete(threadId);
+          this.loadedThreads.delete(threadId);
+          if (this.activeByThread.size === 0) {
+            this.dispose();
+          }
+          active.resolve({
+            sessionId: threadId,
+            finalText: active.finalText,
+            exitCode: 1,
+            inputTokens: active.inputTokens,
+            outputTokens: active.outputTokens,
+            cachedTokens: active.cachedTokens,
+            contextTokens: active.contextTokens ?? active.inputTokens,
+          });
+        }
       } else {
         active.hadStructuredError = true;
         emit({ type: 'run.error', runId: active.runId, code: 'CODEX_ERROR', message, recoverable: true, ts: now });
@@ -788,6 +828,7 @@ export class CodexAppServerClient {
         streamedByItem: new Map(),
         toolStartedAt: new Map(),
         hadStructuredError: false,
+        consecutiveRetries: 0,
         resolve,
         reject,
         settled: false,
