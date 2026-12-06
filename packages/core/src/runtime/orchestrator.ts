@@ -4,6 +4,7 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import type {
   ApprovalDecision,
+  BlindProposalInput,
   ImportVpsSessionInput,
   ImportVpsSessionResult,
   NormalizedEvent,
@@ -14,10 +15,12 @@ import type {
   RoundtableInput,
   RunRecord,
   RunRequest,
+  SideAskInput,
   StartRunInput,
   VpsClaudeSessionSummary,
 } from '@theteam/shared';
 import {
+  BLIND_PROPOSAL_PREFIX,
   DISPATCH_NEEDS_CONFIRMATION_MARKER,
   dispatchNeedsConfirmation,
   formatDispatchMessage,
@@ -233,19 +236,241 @@ export class HarnessOrchestrator extends EventEmitter {
 
     const records: RunRecord[] = [];
     for (const provider of providers) {
-      const rec = await this.startRun({
-        workspaceId: input.workspaceId,
-        taskId: input.taskId,
-        provider,
-        permission: 'read-only',
-        sessionStrategy: 'fresh',
-        userMessage: prompt,
-        contextOverrides: [{ id: 'git-diff', enabled: input.includeGitDiff ?? true }],
-        requireStructuredHandoff: false,
+      const { record, request, adapter, abortController } = await this.prepareRun(
+        {
+          workspaceId: input.workspaceId,
+          taskId: input.taskId,
+          provider,
+          permission: 'read-only',
+          sessionStrategy: 'fresh',
+          userMessage: prompt,
+          contextOverrides: [{ id: 'git-diff', enabled: input.includeGitDiff ?? true }],
+          requireStructuredHandoff: false,
+        },
+        { noSessionPersistence: true },
+      );
+      void this.executeRun(request, adapter, abortController, {
+        acquireLock: true,
+        enablePeerConsult: false,
+        persistSession: false,
       });
-      records.push(rec);
+      records.push(record);
     }
     return records;
+  }
+
+  /**
+   * Anti-anchoring Blind Dual/Multi Proposal + Auto-Synthesis:
+   * 1) Sends ONLY the user's raw prompt + objective workspace context to all selected providers
+   *    simultaneously in isolated read-only ephemeral sessions so zero draft/bias leaks across models.
+   * 2) Once all blind proposals finish (when `autoSynthesize !== false`), automatically runs a
+   *    synthesizer turn (default: Claude) to compare diffs, surface blind spots, and fuse a final plan.
+   */
+  async startBlindProposal(input: BlindProposalInput): Promise<RunRecord[]> {
+    const rawPrompt = input.prompt.trim();
+    if (!rawPrompt) throw new Error('请输入要背靠背盲出方案的需求或问题');
+    const requested = input.providers?.length ? input.providers : (['claude-vps', 'gemini-local'] as ProviderId[]);
+    const providers = Array.from(new Set(requested.filter((p) => this.adapters.has(p))));
+    if (providers.length === 0) throw new Error('请至少选择 1 个参与模型');
+
+    const userMsg = [
+      `${BLIND_PROPOSAL_PREFIX} · 独立视角]`,
+      rawPrompt,
+      '',
+      '（协作规则：当前为「背靠背盲出方案」，其他模型正在彼此隔离的条件下同步独立作答。请你完全从第一性原理出发，仅基于上述用户原话与客观项目背景，给出清晰可执行的独立方案、核心权衡与容易忽略的盲区；不需要输出 Handoff 标记。）',
+    ].join('\n');
+
+    const records: RunRecord[] = [];
+    const blindPromises: Array<
+      Promise<{ provider: ProviderId; ok: boolean; text: string }>
+    > = [];
+
+    for (const provider of providers) {
+      const prefs = this.resolvePeerModelPrefs(provider, input.taskId);
+      const { record, request, adapter, abortController } = await this.prepareRun(
+        {
+          workspaceId: input.workspaceId,
+          taskId: input.taskId,
+          provider,
+          model: input.models?.[provider] || prefs.model,
+          effort: input.efforts?.[provider] || prefs.effort,
+          permission: 'read-only',
+          sessionStrategy: 'fresh',
+          userMessage: userMsg,
+          attachments: input.attachments,
+          contextOverrides: [
+            { id: 'git-diff', enabled: Boolean(input.includeGitDiff) },
+          ],
+          requireStructuredHandoff: false,
+        },
+        { noSessionPersistence: true },
+      );
+      records.push(record);
+      blindPromises.push(
+        this.executeRun(request, adapter, abortController, {
+          acquireLock: true,
+          enablePeerConsult: false,
+          persistSession: false,
+        }).then((outcome) => ({
+          provider,
+          ok: outcome.ok,
+          text: outcome.finalText || outcome.errorMessage || '(无输出)',
+        })),
+      );
+    }
+
+    if (input.autoSynthesize !== false && providers.length >= 2) {
+      const preferredSynth = input.synthesizer && this.adapters.has(input.synthesizer)
+        ? input.synthesizer
+        : providers.includes('claude-vps')
+          ? 'claude-vps'
+          : providers[0];
+
+      void Promise.all(blindPromises).then(async (results) => {
+        const succeeded = results.filter((r) => r.ok && r.text.trim());
+        if (succeeded.length === 0) return;
+
+        const digest = results
+          .map(
+            (r) =>
+              `### ${PROVIDER_DISPLAY[r.provider]}（独立盲出方案 · ${r.ok ? '完成' : '异常'}）\n${r.text.slice(0, 5000)}`,
+          )
+          .join('\n\n---\n\n');
+
+        const synthPrompt = [
+          `${BLIND_PROPOSAL_PREFIX} · 自动汇总融合]`,
+          `原始需求：${rawPrompt}`,
+          '',
+          '以下是各位协作者在彼此完全隔离下独立给出的方案：',
+          '',
+          digest,
+          '',
+          '请你作为总管对以上背靠背独立方案进行综合对比与融合，输出清晰紧凑的最终结论：',
+          '1. **共同共识**：各独立方案不谋而合的核心思路；',
+          '2. **各自独到点与盲区**：明确指出哪些亮点或风险是某一方独自发现、另一方遗漏的；',
+          '3. **最终融合方案**：吸收各方优点合成一份可直接落地的推荐方案（若有需要用户拍板的关键权衡，列出简明选项）。',
+        ].join('\n');
+
+        try {
+          const synthPrefs = this.resolvePeerModelPrefs(preferredSynth, input.taskId);
+          const { request, adapter, abortController } = await this.prepareRun({
+            workspaceId: input.workspaceId,
+            taskId: input.taskId,
+            provider: preferredSynth,
+            model: input.models?.[preferredSynth] || synthPrefs.model,
+            effort: input.efforts?.[preferredSynth] || synthPrefs.effort,
+            permission: 'read-only',
+            sessionStrategy: 'fresh',
+            userMessage: synthPrompt,
+            contextOverrides: [{ id: 'git-diff', enabled: Boolean(input.includeGitDiff) }],
+            requireStructuredHandoff: true,
+          });
+          await this.executeRun(request, adapter, abortController, {
+            acquireLock: true,
+            enablePeerConsult: false,
+            persistSession: true,
+          });
+        } catch {
+          // Best-effort synthesis; blind results are already visible in the timeline
+        }
+      });
+    }
+
+    return records;
+  }
+
+  /**
+   * Ephemeral, completely isolated Side-Ask micro-thread:
+   * - Never touches SQLite main timeline, never acquires the main provider lane lock,
+   *   never breaks main Prompt Caching, and always uses `--no-session-persistence`.
+   */
+  async sideAsk(
+    input: SideAskInput,
+    callbacks: {
+      signal: AbortSignal;
+      onDelta: (delta: string) => void;
+      onStatus?: (status: string) => void;
+    },
+  ): Promise<{ text: string }> {
+    const ws = this.store.getWorkspace(input.workspaceId);
+    if (!ws) throw new Error(`Workspace not found: ${input.workspaceId}`);
+    const adapter = this.adapters.get(input.provider);
+    if (!adapter) throw new Error(`Unsupported provider: ${input.provider}`);
+
+    const vpsProfile = ws.vpsProfileId ? this.store.getVpsProfile(ws.vpsProfileId) ?? undefined : undefined;
+    const vpsPassword = vpsProfile ? this.store.getVpsProfilePassword(vpsProfile.id) : null;
+    const sourceLabel = input.sourceProvider ? PROVIDER_DISPLAY[input.sourceProvider] : '主对话';
+
+    const historyBlock =
+      input.history && input.history.length > 0
+        ? [
+            '<side_ask_history>',
+            ...input.history.slice(-8).map((m) => `${m.role === 'user' ? '用户' : '助手'}: ${m.content.slice(0, 2000)}`),
+            '</side_ask_history>',
+          ].join('\n')
+        : '';
+
+    const prompt = [
+      '这是用户在主对话中通过「划词侧边问」发起的轻量追问（不影响主线任务，只读、无痕）。',
+      '请紧扣下方引用片段，直接、简洁、准确地解答用户问题（支持 Markdown 与 LaTeX 公式），不要修改任何文件，不要输出 Handoff 标记。',
+      '',
+      `<quoted_excerpt source="${sourceLabel}">`,
+      input.selectedText.trim().slice(0, 6000),
+      '</quoted_excerpt>',
+      ...(historyBlock ? ['', historyBlock] : []),
+      '',
+      `<side_question>\n${input.question.trim()}\n</side_question>`,
+    ].join('\n');
+
+    const dummyRunId = `side-ask-${randomUUID()}`;
+    let streamed = '';
+
+    const result = await adapter.run(
+      {
+        runId: dummyRunId,
+        workspaceId: input.workspaceId,
+        taskId: input.taskId || 'side-ask',
+        provider: input.provider,
+        model: input.model?.trim() || undefined,
+        effort: input.effort || (input.provider === 'codex-local' ? 'medium' : 'low'),
+        permission: 'read-only',
+        sessionStrategy: 'fresh',
+        noSessionPersistence: true,
+        userMessage: prompt,
+        contextPack: {
+          taskId: input.taskId || 'side-ask',
+          items: [],
+          totalEstimatedTokens: 0,
+          renderedPromptPrefix: '',
+        },
+        requireStructuredHandoff: false,
+      },
+      {
+        workspace: ws,
+        vpsProfile,
+        vpsPassword,
+        renderedPrompt: prompt,
+        abortSignal: callbacks.signal,
+        emit: (ev) => {
+          if (ev.type === 'text.delta' && ev.delta) {
+            streamed += ev.delta;
+            callbacks.onDelta(ev.delta);
+          } else if (ev.type === 'status.updated' && ev.status) {
+            callbacks.onStatus?.(ev.status);
+          }
+        },
+        requestApproval: async () => 'deny',
+      },
+    );
+
+    const finalText = (result.finalText || streamed).trim();
+    if (!streamed && finalText) {
+      callbacks.onDelta(finalText);
+    }
+    if (result.exitCode !== 0 && !finalText) {
+      throw new Error(`侧边问调用未完成（${PROVIDER_DISPLAY[input.provider]} exit=${result.exitCode}）`);
+    }
+    return { text: finalText };
   }
 
   /**
@@ -296,16 +521,25 @@ export class HarnessOrchestrator extends EventEmitter {
       )
       .join('\n\n');
 
-    return await this.startRun({
-      workspaceId,
-      taskId,
-      provider,
-      permission: 'read-only',
-      sessionStrategy: 'fresh',
-      userMessage: `请结合当前 Spec、Git Diff 与最近多轮执行记录，重新提炼一份精简、准确、可直接供下一个模型接手的 Handoff 交接摘要。\n\n最近执行记录：\n${digest}`,
-      contextOverrides: [{ id: 'git-diff', enabled: true }],
-      requireStructuredHandoff: true,
+    const { record, request, adapter, abortController } = await this.prepareRun(
+      {
+        workspaceId,
+        taskId,
+        provider,
+        permission: 'read-only',
+        sessionStrategy: 'fresh',
+        userMessage: `请结合当前 Spec、Git Diff 与最近多轮执行记录，重新提炼一份精简、准确、可直接供下一个模型接手的 Handoff 交接摘要。\n\n最近执行记录：\n${digest}`,
+        contextOverrides: [{ id: 'git-diff', enabled: true }],
+        requireStructuredHandoff: true,
+      },
+      { noSessionPersistence: true },
+    );
+    void this.executeRun(request, adapter, abortController, {
+      acquireLock: true,
+      enablePeerConsult: false,
+      persistSession: false,
     });
+    return record;
   }
 
   /**
@@ -439,6 +673,7 @@ export class HarnessOrchestrator extends EventEmitter {
           provider: chosenProvider,
           permission: 'read-only',
           sessionStrategy: 'fresh',
+          noSessionPersistence: true,
           userMessage: prompt,
           contextPack: {
             taskId,
@@ -528,16 +763,19 @@ export class HarnessOrchestrator extends EventEmitter {
             RESEARCH_DRAFT_END,
           ];
 
-    const { record, request, abortController } = await this.prepareRun({
-      workspaceId: node.workspaceId,
-      taskId,
-      provider,
-      permission: 'read-only',
-      sessionStrategy: 'fresh',
-      userMessage: [`[研究树 · AI 起草${kind === 'tombstone' ? '淘汰墓碑' : '结论卡片'}]`, ...instructions, '', '节点对话记录：', digest || '（暂无完成的对话）'].join('\n'),
-      contextOverrides: [{ id: 'git-diff', enabled: false }],
-      requireStructuredHandoff: false,
-    });
+    const { record, request, abortController } = await this.prepareRun(
+      {
+        workspaceId: node.workspaceId,
+        taskId,
+        provider,
+        permission: 'read-only',
+        sessionStrategy: 'fresh',
+        userMessage: [`[研究树 · AI 起草${kind === 'tombstone' ? '淘汰墓碑' : '结论卡片'}]`, ...instructions, '', '节点对话记录：', digest || '（暂无完成的对话）'].join('\n'),
+        contextOverrides: [{ id: 'git-diff', enabled: false }],
+        requireStructuredHandoff: false,
+      },
+      { noSessionPersistence: true },
+    );
 
     void this.executeRun(request, adapter, abortController, {
       acquireLock: true,
@@ -828,23 +1066,31 @@ export class HarnessOrchestrator extends EventEmitter {
         .join('\n\n')
         .slice(0, 28000);
 
-      const distillRun = await this.startRun({
-        workspaceId: input.workspaceId,
-        taskId: task.id,
-        provider: 'gemini-local',
-        permission: 'read-only',
-        sessionStrategy: 'fresh',
-        userMessage: [
-          `这是刚从 ClaudeWeb 导入到本地的早期历史对话（共 ${payload.turns.length} 轮，最近 ${recentSlice.length} 轮原话已单独冻结保留）。`,
-          '请你以只读架构师视角，把下面早期历史提炼成一份精确、无遗漏的结构化交接摘要（保留关键目标、已定架构决策及否决原因、关键参数/文件路径/术语、未完成事项与风险），供 Claude / Gemini / Codex 三模型共同接力：',
-          '',
-          digest,
-        ].join('\n'),
-        contextOverrides: [
-          { id: 'imported-full', enabled: false },
-          { id: 'git-diff', enabled: false },
-        ],
-        requireStructuredHandoff: true,
+      const { record: distillRun, request, adapter, abortController } = await this.prepareRun(
+        {
+          workspaceId: input.workspaceId,
+          taskId: task.id,
+          provider: 'gemini-local',
+          permission: 'read-only',
+          sessionStrategy: 'fresh',
+          userMessage: [
+            `这是刚从 ClaudeWeb 导入到本地的早期历史对话（共 ${payload.turns.length} 轮，最近 ${recentSlice.length} 轮原话已单独冻结保留）。`,
+            '请你以只读架构师视角，把下面早期历史提炼成一份精确、无遗漏的结构化交接摘要（保留关键目标、已定架构决策及否决原因、关键参数/文件路径/术语、未完成事项与风险），供 Claude / Gemini / Codex 三模型共同接力：',
+            '',
+            digest,
+          ].join('\n'),
+          contextOverrides: [
+            { id: 'imported-full', enabled: false },
+            { id: 'git-diff', enabled: false },
+          ],
+          requireStructuredHandoff: true,
+        },
+        { noSessionPersistence: true },
+      );
+      void this.executeRun(request, adapter, abortController, {
+        acquireLock: true,
+        enablePeerConsult: false,
+        persistSession: false,
       });
       distillRunId = distillRun.id;
     }
@@ -868,7 +1114,10 @@ export class HarnessOrchestrator extends EventEmitter {
     this.emit('event', event);
   }
 
-  private async prepareRun(input: StartRunInput, extra?: { dispatch?: RunRequest['dispatch'] }) {
+  private async prepareRun(
+    input: StartRunInput,
+    extra?: { dispatch?: RunRequest['dispatch']; noSessionPersistence?: boolean },
+  ) {
     const ws = this.store.getWorkspace(input.workspaceId);
     if (!ws) throw new Error(`Workspace not found: ${input.workspaceId}`);
     const task = this.store.getTask(input.taskId);
@@ -913,6 +1162,8 @@ export class HarnessOrchestrator extends EventEmitter {
       skillInstructions: skillInstructions?.length ? skillInstructions : undefined,
       contextPack,
       requireStructuredHandoff: input.requireStructuredHandoff ?? true,
+      teamRoleMode: input.teamRoleMode,
+      noSessionPersistence: extra?.noSessionPersistence,
       dispatch: extra?.dispatch,
     };
 
@@ -955,32 +1206,54 @@ export class HarnessOrchestrator extends EventEmitter {
     peerReq: PeerConsultRequest,
     parentAbort: AbortSignal,
   ): Promise<PeerConsultResult> {
+    if (parentRequest.teamRoleMode === 'duo' && peerReq.peer === 'codex-local') {
+      return {
+        peer: 'codex-local',
+        runId: '',
+        ok: false,
+        response:
+          '当前协作模式为「双核模式 (Claude × Gemini)」，用户已关闭 Codex 参与。请直接自行处理，或改为向 gemini-local 发起 peer_consult。',
+      };
+    }
+
     const displayParent = PROVIDER_DISPLAY[parentRequest.provider];
-    const prompt = [
-      `[跨模型实时协商 · 来自 ${displayParent} 的求助]`,
-      peerReq.question,
-      '',
-      '请以只读顾问视角直接给出清晰、有建设性的回复（指出盲区、权衡、具体建议或反驳意见），不需要输出 Handoff 标记。',
-    ].join('\n');
+    const prompt = peerReq.blind
+      ? [
+          `[背靠背盲评求助 · 来自 ${displayParent} 的无偏见第二视角请求]`,
+          peerReq.question,
+          '',
+          '请完全从第一性原理独立思考并给出你的方案、盲区或反例（不要预设上游结论），不需要输出 Handoff 标记。',
+        ].join('\n')
+      : [
+          `[跨模型实时协商 · 来自 ${displayParent} 的求助]`,
+          peerReq.question,
+          '',
+          '请以只读顾问视角直接给出清晰、有建设性的回复（指出盲区、权衡、具体建议或反驳意见），不需要输出 Handoff 标记。',
+        ].join('\n');
 
     const peerPrefs = this.resolvePeerModelPrefs(peerReq.peer, parentRequest.taskId);
-    const { record, request, adapter, abortController } = await this.prepareRun({
-      workspaceId: parentRequest.workspaceId,
-      taskId: parentRequest.taskId,
-      provider: peerReq.peer,
-      model: peerPrefs.model,
-      effort: peerPrefs.effort,
-      permission: 'read-only',
-      sessionStrategy: 'fresh',
-      userMessage: prompt,
-      extraFilePaths: peerReq.files,
-      contextOverrides: [
-        { id: 'imported-recent', enabled: false },
-        { id: 'imported-full', enabled: false },
-        { id: 'git-diff', enabled: Boolean(peerReq.includeGitDiff) },
-      ],
-      requireStructuredHandoff: false,
-    });
+    const { record, request, adapter, abortController } = await this.prepareRun(
+      {
+        workspaceId: parentRequest.workspaceId,
+        taskId: parentRequest.taskId,
+        provider: peerReq.peer,
+        model: peerPrefs.model,
+        effort: peerPrefs.effort,
+        permission: 'read-only',
+        sessionStrategy: 'fresh',
+        teamRoleMode: parentRequest.teamRoleMode,
+        userMessage: prompt,
+        extraFilePaths: peerReq.files,
+        contextOverrides: [
+          { id: 'imported-recent', enabled: false },
+          { id: 'imported-full', enabled: false },
+          ...(peerReq.blind ? [{ id: 'recent-turns', enabled: false }] : []),
+          { id: 'git-diff', enabled: Boolean(peerReq.includeGitDiff) },
+        ],
+        requireStructuredHandoff: false,
+      },
+      { noSessionPersistence: true },
+    );
 
     const onParentAbort = () => abortController.abort();
     parentAbort.addEventListener('abort', onParentAbort, { once: true });
@@ -990,6 +1263,7 @@ export class HarnessOrchestrator extends EventEmitter {
       const outcome = await this.executeRun(request, adapter, abortController, {
         acquireLock: false,
         enablePeerConsult: false,
+        persistSession: false,
       });
       return {
         peer: peerReq.peer,
@@ -1015,6 +1289,11 @@ export class HarnessOrchestrator extends EventEmitter {
   ): Promise<PeerDispatchResult> {
     if (req.peer === parentRequest.provider) throw new Error('A model cannot dispatch work to itself.');
     if (parentRequest.permission === 'read-only') throw new Error('Read-only runs cannot dispatch work.');
+    if (parentRequest.teamRoleMode === 'duo' && req.peer === 'codex-local') {
+      throw new Error(
+        '当前协作模式为「双核模式 (Claude × Gemini)」，用户已关闭 Codex 参与；请直接自行处理或改为派发给 gemini-local。',
+      );
+    }
     if (chain.aborted) {
       throw new Error('当前多模型协作链已被用户停止，不再继续派发。');
     }
@@ -1196,22 +1475,26 @@ export class HarnessOrchestrator extends EventEmitter {
           ].join('\n');
         }
 
-        const { request, adapter, abortController } = await this.prepareRun({
-          workspaceId: input.workspaceId,
-          taskId: input.taskId,
-          provider,
-          model: input.models?.[provider],
-          effort: input.efforts?.[provider],
-          permission: 'read-only',
-          sessionStrategy: 'fresh',
-          userMessage: prompt,
-          contextOverrides: [{ id: 'git-diff', enabled: Boolean(input.includeGitDiff) }],
-          requireStructuredHandoff: false,
-        });
+        const { request, adapter, abortController } = await this.prepareRun(
+          {
+            workspaceId: input.workspaceId,
+            taskId: input.taskId,
+            provider,
+            model: input.models?.[provider],
+            effort: input.efforts?.[provider],
+            permission: 'read-only',
+            sessionStrategy: 'fresh',
+            userMessage: prompt,
+            contextOverrides: [{ id: 'git-diff', enabled: Boolean(input.includeGitDiff) }],
+            requireStructuredHandoff: false,
+          },
+          { noSessionPersistence: true },
+        );
 
         const outcome = await this.executeRun(request, adapter, abortController, {
           acquireLock: true,
           enablePeerConsult: false,
+          persistSession: false,
         });
 
         return {
@@ -1250,22 +1533,26 @@ export class HarnessOrchestrator extends EventEmitter {
       '3. **下一步执行分工建议**（例如哪步交给 Claude、哪步交给 Codex / Antigravity）。',
     ].join('\n');
 
-    const { request, adapter, abortController } = await this.prepareRun({
-      workspaceId: input.workspaceId,
-      taskId: input.taskId,
-      provider: moderator,
-      model: input.models?.[moderator],
-      effort: input.efforts?.[moderator],
-      permission: 'read-only',
-      sessionStrategy: 'fresh',
-      userMessage: synthesisPrompt,
-      contextOverrides: [{ id: 'git-diff', enabled: Boolean(input.includeGitDiff) }],
-      requireStructuredHandoff: true,
-    });
+    const { request, adapter, abortController } = await this.prepareRun(
+      {
+        workspaceId: input.workspaceId,
+        taskId: input.taskId,
+        provider: moderator,
+        model: input.models?.[moderator],
+        effort: input.efforts?.[moderator],
+        permission: 'read-only',
+        sessionStrategy: 'fresh',
+        userMessage: synthesisPrompt,
+        contextOverrides: [{ id: 'git-diff', enabled: Boolean(input.includeGitDiff) }],
+        requireStructuredHandoff: true,
+      },
+      { noSessionPersistence: true },
+    );
 
     await this.executeRun(request, adapter, abortController, {
       acquireLock: true,
       enablePeerConsult: false,
+      persistSession: false,
     });
   }
 

@@ -107,6 +107,13 @@ pnpm build:installer
 
 ---
 
+## Contributors · 贡献者
+
+- **[@AronKenway](https://github.com/AronKenway)** — Creator, Product Designer & Lead Architect
+- **Antigravity (Google DeepMind)** — AI Engineering & Architecture Partner
+
+---
+
 ## License
 
 [MIT](./LICENSE)

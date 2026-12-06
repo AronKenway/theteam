@@ -11,6 +11,7 @@ import {
   FolderPlus,
   FolderSearch,
   GitBranch,
+  Globe,
   Layers,
   MessageSquare,
   PanelRight,
@@ -35,7 +36,10 @@ import type {
   SessionStrategy,
   SkillItem,
   TaskState,
+  TeamRoleMode,
   UserProfile,
+  VpsBrowserSessionInfo,
+  VpsClaudeLoginState,
   VpsProfile,
   WorkspaceConfig,
   ResearchGraph,
@@ -43,7 +47,7 @@ import type {
   ResearchNodeStatus,
   ResearchUpdatedEvent,
 } from '@theteam/shared';
-import { daemonApi, pickLocalFolder, subscribeEvents } from './lib/api';
+import { daemonApi, pickLocalFolder, setWebviewZoom, subscribeEvents } from './lib/api';
 import { clampEffortForModel, normalizeModelId } from './lib/modelCatalog';
 import { ArtifactPreviewPane } from './components/ArtifactPreviewPane';
 import { AmbientAuraCanvas } from './components/AmbientAuraCanvas';
@@ -58,7 +62,8 @@ import {
   type PrismThemeId,
   type SettingsTabId,
 } from './components/SettingsModal';
-import { TimelinePanel, type LiveRunView } from './components/TimelinePanel';
+import { TimelinePanel, type CollabModeId, type LiveRunView } from './components/TimelinePanel';
+import { VpsBrowserFloat } from './components/VpsBrowserFloat';
 import {
   ResearchBreadcrumb,
   ResearchCanvas,
@@ -99,6 +104,9 @@ function hydrateRunFromEvents(record: RunRecord, events: NormalizedEvent[]): Liv
         break;
       case 'thinking.delta':
         view.thinking += ev.delta;
+        break;
+      case 'status.updated':
+        view.liveStatus = ev.status;
         break;
       case 'text.delta':
         view.text += ev.delta;
@@ -310,6 +318,44 @@ export function App() {
   const [sessionStrategy, setSessionStrategy] = useState<SessionStrategy>('resume');
   const [oneShotFresh, setOneShotFresh] = useState(false);
   const [requireHandoff, setRequireHandoff] = useState(true);
+  const [collabMode, setCollabMode] = useState<CollabModeId>(() => {
+    try {
+      const saved = localStorage.getItem('myharness.collabMode');
+      if (
+        saved === 'duo-blind' ||
+        saved === 'duo-claude' ||
+        saved === 'duo-gemini' ||
+        saved === 'roundtable-trio' ||
+        saved === 'roundtable-blind' ||
+        saved === 'free'
+      ) {
+        return saved;
+      }
+    } catch {
+      // ignore
+    }
+    return 'duo-claude';
+  });
+
+  const teamRoleMode: TeamRoleMode = collabMode.startsWith('roundtable')
+    ? 'trio'
+    : collabMode.startsWith('duo')
+      ? 'duo'
+      : 'off';
+
+  const handleChangeCollabMode = useCallback((mode: CollabModeId) => {
+    setCollabMode(mode);
+    if (mode === 'duo-claude' || mode === 'roundtable-trio') {
+      setProvider('claude-vps');
+    } else if (mode === 'duo-gemini') {
+      setProvider('gemini-local');
+    }
+    try {
+      localStorage.setItem('myharness.collabMode', mode);
+    } catch {
+      // ignore
+    }
+  }, []);
   const [disabledContextIds, setDisabledContextIds] = useState<Set<string>>(new Set());
   const [extraFiles, setExtraFiles] = useState<string[]>([]);
   const [includeGitDiff, setIncludeGitDiff] = useState(false);
@@ -329,6 +375,17 @@ export function App() {
   // Modals & MCP
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTabId>('appearance');
+
+  // Floating Resizable Built-in VPS Browser & One-Click Claude OAuth Login
+  const [vpsBrowserOpen, setVpsBrowserOpen] = useState(false);
+  const [vpsBrowserMinimized, setVpsBrowserMinimized] = useState(false);
+  const [vpsBrowserProfile, setVpsBrowserProfile] = useState<VpsProfile | null>(null);
+  const [vpsBrowserSession, setVpsBrowserSession] = useState<VpsBrowserSessionInfo | null>(null);
+  const [vpsBrowserLaunching, setVpsBrowserLaunching] = useState(false);
+  const [vpsBrowserError, setVpsBrowserError] = useState<string | null>(null);
+  const [vpsClaudeLogin, setVpsClaudeLogin] = useState<VpsClaudeLoginState | null>(null);
+  const vpsLoginPollRef = useRef<number | null>(null);
+  const vpsLoginOpenedUrlRef = useRef<string | null>(null);
   const [mcpServers, setMcpServers] = useState<McpServerConfig[]>([]);
   const [importOpen, setImportOpen] = useState(false);
   const [roundtableOpen, setRoundtableOpen] = useState(false);
@@ -358,9 +415,13 @@ export function App() {
   }, [showMascots, showAura, smoothCaret]);
 
   useEffect(() => {
-    document.documentElement.style.setProperty('--chat-font-size', `${chatFontSize}px`);
+    const scale = Math.round((chatFontSize / 15) * 100) / 100;
+    const isTauri = Boolean((window as unknown as { __TAURI__?: unknown }).__TAURI__);
+    // Inside Tauri, native WebView zoom scales sidebar + controls + chat text proportionally without double-scaling
+    document.documentElement.style.setProperty('--chat-font-size', isTauri ? '15px' : `${chatFontSize}px`);
     document.documentElement.style.setProperty('--chat-line-height', String(chatLineHeight));
     document.documentElement.style.setProperty('--chat-font-family', resolveChatFontFamilyCss(chatFontFamily));
+    void setWebviewZoom(scale);
     try {
       localStorage.setItem('myharness.chatFontSize', String(chatFontSize));
       localStorage.setItem('myharness.chatLineHeight', String(chatLineHeight));
@@ -369,6 +430,25 @@ export function App() {
       // ignore
     }
   }, [chatFontSize, chatLineHeight, chatFontFamily]);
+
+  // Global Chrome/VSCode-style zoom shortcuts: Ctrl + / Ctrl - / Ctrl 0
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      if (e.key === '=' || e.key === '+') {
+        e.preventDefault();
+        setChatFontSize((s) => Math.min(20, s + 1));
+      } else if (e.key === '-') {
+        e.preventDefault();
+        setChatFontSize((s) => Math.max(12, s - 1));
+      } else if (e.key === '0') {
+        e.preventDefault();
+        setChatFontSize(15);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   useEffect(() => {
     try {
@@ -869,6 +949,8 @@ export function App() {
                 return { ...item, text: item.text + ev.delta };
               case 'thinking.delta':
                 return { ...item, thinking: item.thinking + ev.delta };
+              case 'status.updated':
+                return { ...item, liveStatus: ev.status };
               case 'tool.started':
                 return {
                   ...item,
@@ -1256,6 +1338,7 @@ export function App() {
           contextOverrides: overrides,
           extraFilePaths: extraFiles,
           requireStructuredHandoff: requireHandoff,
+          teamRoleMode,
         });
         return {
           record: run,
@@ -1415,11 +1498,155 @@ export function App() {
     await refreshWorkspaceData(activeWorkspace.id);
   };
 
+  const handleStartBlindProposal = async (prompt: string, attachments?: AttachmentItem[]) => {
+    if (!activeWorkspaceId) return;
+    const targetTaskId = await ensureActiveTaskId();
+    if (!targetTaskId) return;
+    const providers: ProviderId[] =
+      collabMode === 'roundtable-blind'
+        ? ['claude-vps', 'gemini-local', 'codex-local']
+        : ['claude-vps', 'gemini-local'];
+    const models: Partial<Record<ProviderId, string>> = {};
+    const efforts: Partial<Record<ProviderId, MemberConfig['effort']>> = {};
+    for (const pid of providers) {
+      const cfg = memberConfigs[pid];
+      if (cfg?.model?.trim()) models[pid] = cfg.model.trim();
+      if (cfg?.effort) efforts[pid] = cfg.effort;
+    }
+    const { runs: createdRuns } = await daemonApi.startBlindProposal({
+      workspaceId: activeWorkspaceId,
+      taskId: targetTaskId,
+      prompt,
+      providers,
+      models,
+      efforts,
+      attachments,
+    });
+    setRuns((prev) => {
+      const existing = new Set(prev.map((r) => r.record.id));
+      const added: LiveRunView[] = createdRuns
+        .filter((r) => !existing.has(r.id))
+        .map((record) => ({
+          record,
+          thinking: '',
+          text: '',
+          tools: [],
+          approvals: [],
+          artifacts: [],
+          handoffUpdated: false,
+        }));
+      if (added.length > 0) setRunsTotalCount((c) => c + added.length);
+      return [...prev, ...added];
+    });
+  };
+
   const handleBindVps = async (vpsProfileId: string) => {
     if (!activeWorkspace) return;
     await daemonApi.updateWorkspace(activeWorkspace.id, { vpsProfileId: vpsProfileId || null });
     await refreshGlobal();
   };
+
+  useEffect(() => {
+    return () => {
+      if (vpsLoginPollRef.current !== null) {
+        window.clearInterval(vpsLoginPollRef.current);
+      }
+    };
+  }, []);
+
+  const handleOpenVpsBrowser = useCallback(
+    async (profile: VpsProfile, opts?: { url?: string; restart?: boolean }) => {
+      setVpsBrowserProfile(profile);
+      setVpsBrowserOpen(true);
+      setVpsBrowserMinimized(false);
+      setVpsBrowserLaunching(true);
+      setVpsBrowserError(null);
+      try {
+        const res = await daemonApi.startVpsBrowser({
+          vpsProfileId: profile.id,
+          url: opts?.url,
+          restart: opts?.restart,
+          width: Math.min(1440, Math.max(960, Math.round(window.innerWidth * 0.72))),
+          height: Math.min(900, Math.max(600, Math.round(window.innerHeight * 0.74))),
+        });
+        setVpsBrowserSession(res.session);
+      } catch (err) {
+        setVpsBrowserError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setVpsBrowserLaunching(false);
+      }
+    },
+    [],
+  );
+
+  const handleCloseVpsBrowser = useCallback(async () => {
+    const sid = vpsBrowserSession?.sessionId;
+    setVpsBrowserOpen(false);
+    setVpsBrowserMinimized(false);
+    setVpsBrowserSession(null);
+    setVpsBrowserError(null);
+    if (sid) {
+      await daemonApi.closeVpsBrowser(sid).catch(() => {});
+    }
+  }, [vpsBrowserSession]);
+
+  const handleRestartVpsBrowser = useCallback(async () => {
+    if (!vpsBrowserProfile) return;
+    await handleOpenVpsBrowser(vpsBrowserProfile, { restart: true });
+  }, [vpsBrowserProfile, handleOpenVpsBrowser]);
+
+  const handleStartVpsClaudeLogin = useCallback(
+    async (profile: VpsProfile) => {
+      if (vpsLoginPollRef.current !== null) {
+        window.clearInterval(vpsLoginPollRef.current);
+        vpsLoginPollRef.current = null;
+      }
+      vpsLoginOpenedUrlRef.current = null;
+      setVpsBrowserProfile(profile);
+      setVpsBrowserOpen(true);
+      setVpsBrowserMinimized(false);
+      setVpsBrowserError(null);
+
+      try {
+        const { login } = await daemonApi.startVpsClaudeLogin(profile.id);
+        setVpsClaudeLogin(login);
+
+        // Immediately start polling for the OAuth URL & final login completion
+        vpsLoginPollRef.current = window.setInterval(() => {
+          void daemonApi
+            .getVpsClaudeLoginState(login.loginId)
+            .then(async ({ login: latest }) => {
+              setVpsClaudeLogin(latest);
+              if (latest.authUrl && vpsLoginOpenedUrlRef.current !== latest.authUrl) {
+                vpsLoginOpenedUrlRef.current = latest.authUrl;
+                await handleOpenVpsBrowser(profile, { url: latest.authUrl });
+              }
+              if (latest.status === 'completed' || latest.status === 'error' || latest.status === 'cancelled') {
+                if (vpsLoginPollRef.current !== null) {
+                  window.clearInterval(vpsLoginPollRef.current);
+                  vpsLoginPollRef.current = null;
+                }
+                if (latest.status === 'completed') {
+                  await refreshGlobal();
+                }
+              }
+            })
+            .catch(() => {});
+        }, 1000);
+      } catch (err) {
+        setVpsClaudeLogin({
+          loginId: 'err',
+          vpsProfileId: profile.id,
+          runAsUser: profile.runAsUser || profile.username,
+          status: 'error',
+          message: err instanceof Error ? err.message : String(err),
+          logs: [],
+          startedAt: new Date().toISOString(),
+        });
+      }
+    },
+    [handleOpenVpsBrowser, refreshGlobal],
+  );
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
@@ -1556,7 +1783,7 @@ export function App() {
                           workspace: ws,
                         });
                       }}
-                      className={`group flex items-center gap-1 rounded-lg px-1.5 py-1.5 text-xs transition ${
+                      className={`group flex items-center gap-1 rounded-lg px-2 py-1.5 text-[13.5px] transition ${
                         isCurrentWs
                           ? 'bg-[var(--bg-hover)] text-[var(--text-primary)]'
                           : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
@@ -1709,7 +1936,7 @@ export function App() {
                               setTaskContextMenu({ x: Math.max(8, x), y: Math.max(8, y), wsId: ws.id, task: t });
                             }}
                             title="右键可归档、移动或删除对话"
-                            className={`group/task flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs transition ${
+                            className={`group/task flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-[13px] transition ${
                               active
                                 ? 'prism-nav-active font-medium text-[var(--text-primary)]'
                                 : t.status === 'archived'
@@ -1982,6 +2209,43 @@ export function App() {
           />
 
           <div className="flex shrink-0 items-center gap-1.5">
+            {vpsProfiles.length > 0 && (() => {
+              const targetVps =
+                vpsBrowserProfile ??
+                vpsProfiles.find((p) => p.id === activeWorkspace?.vpsProfileId) ??
+                vpsProfiles[0];
+              const hasLiveSession = Boolean(vpsBrowserOpen && vpsBrowserSession?.status === 'ready');
+              return (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (vpsBrowserOpen) {
+                      setVpsBrowserMinimized((prev) => !prev);
+                    } else if (targetVps) {
+                      void handleOpenVpsBrowser(targetVps);
+                    }
+                  }}
+                  title={
+                    vpsBrowserOpen
+                      ? vpsBrowserMinimized
+                        ? '恢复后台运行中的 VPS 浏览器浮窗'
+                        : '最小化 VPS 浏览器浮窗（保持后台运行）'
+                      : `打开 ${targetVps?.name || 'VPS'} 内置浏览器（仅人类使用，关闭即释放内存）`
+                  }
+                  className={`relative inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                    vpsBrowserOpen && !vpsBrowserMinimized
+                      ? 'bg-[var(--bg-active)] text-[var(--text-primary)] ring-1 ring-[var(--border-strong)]'
+                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <Globe className={`h-3.5 w-3.5 ${hasLiveSession ? 'text-emerald-400' : ''}`} />
+                  <span>VPS 浏览器</span>
+                  {hasLiveSession && vpsBrowserMinimized && (
+                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400 shadow-[0_0_6px_#34d399]" />
+                  )}
+                </button>
+              );
+            })()}
             {activeWorkspace && (() => {
               const researchEnabled = activeResearchGraph?.enabled ?? Boolean(activeWorkspace.researchEnabled);
               return (
@@ -2193,6 +2457,9 @@ export function App() {
                       setRoundtableDraft(draft);
                       setRoundtableOpen(true);
                     }}
+                    collabMode={collabMode}
+                    onChangeCollabMode={handleChangeCollabMode}
+                    onStartBlindProposal={handleStartBlindProposal}
                     onResolveApproval={handleResolveApproval}
                     onOpenArtifact={(art) => {
                       setSelectedArtifact(art);
@@ -2307,6 +2574,8 @@ export function App() {
                   disabledIds={disabledContextIds}
                   extraFiles={extraFiles}
                   includeGitDiff={includeGitDiff}
+                  requireHandoff={requireHandoff}
+                  onToggleRequireHandoff={() => setRequireHandoff((v) => !v)}
                   onToggleItem={(id) =>
                     setDisabledContextIds((prev) => {
                       const next = new Set(prev);
@@ -2423,7 +2692,37 @@ export function App() {
         onSaveUserProfile={handleSaveUserProfile}
         onToggleStorageMode={handleToggleStorageMode}
         onBindVps={handleBindVps}
+        onOpenVpsBrowser={handleOpenVpsBrowser}
+        onStartClaudeLogin={handleStartVpsClaudeLogin}
         onRefresh={refreshGlobal}
+      />
+
+      {/* Embedded Resizable Floating VPS Browser (human-only, SSH-tunneled) */}
+      <VpsBrowserFloat
+        open={vpsBrowserOpen}
+        minimized={vpsBrowserMinimized}
+        profile={vpsBrowserProfile}
+        session={vpsBrowserSession}
+        launching={vpsBrowserLaunching}
+        launchError={vpsBrowserError}
+        loginState={vpsClaudeLogin}
+        onMinimize={() => setVpsBrowserMinimized(true)}
+        onCloseAndTerminate={handleCloseVpsBrowser}
+        onRestartSession={handleRestartVpsBrowser}
+        onSubmitLoginCode={async (code) => {
+          if (!vpsClaudeLogin) return;
+          await daemonApi.submitVpsClaudeLoginCode(vpsClaudeLogin.loginId, code);
+        }}
+        onCancelLogin={async () => {
+          if (!vpsClaudeLogin) return;
+          await daemonApi.cancelVpsClaudeLogin(vpsClaudeLogin.loginId);
+          if (vpsLoginPollRef.current !== null) {
+            window.clearInterval(vpsLoginPollRef.current);
+            vpsLoginPollRef.current = null;
+          }
+          setVpsClaudeLogin(null);
+        }}
+        onClearLoginBanner={() => setVpsClaudeLogin(null)}
       />
 
       {/* Right-Click Context Menu for Conversations (Archive / Move / Rename / Delete) */}

@@ -39,52 +39,35 @@ export const PROVIDER_MODELS: Record<ProviderId, ModelSpec[]> = {
     },
     {
       id: 'opus',
-      label: 'Claude Opus (最新别名 · opus)',
-      group: 'Opus 旗舰',
+      label: 'Claude Opus 5.5 (opus)',
+      group: 'Claude 模型',
       efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
       defaultEffort: 'high',
-    },
-    {
-      id: 'claude-opus-5-5',
-      label: 'Claude Opus 5.5',
-      group: 'Opus 旗舰',
-      efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
-      defaultEffort: 'high',
+      note: '旗舰推理，自动跟随最新 Opus',
     },
     {
       id: 'fable',
-      label: 'Claude Fable (最新别名 · fable)',
-      group: 'Fable',
+      label: 'Claude Fable 5.2 (fable)',
+      group: 'Claude 模型',
       efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
       defaultEffort: 'high',
+      note: '深度推理，自动跟随最新 Fable',
     },
     {
       id: 'sonnet',
-      label: 'Claude Sonnet (最新别名 · sonnet)',
-      group: 'Sonnet 均衡',
+      label: 'Claude Sonnet 5.5 (sonnet)',
+      group: 'Claude 模型',
       efforts: ['low', 'medium', 'high', 'max'],
       defaultEffort: 'high',
-    },
-    {
-      id: 'claude-sonnet-5-5',
-      label: 'Claude Sonnet 5.5',
-      group: 'Sonnet 均衡',
-      efforts: ['low', 'medium', 'high', 'max'],
-      defaultEffort: 'high',
+      note: '均衡主力，自动跟随最新 Sonnet',
     },
     {
       id: 'haiku',
-      label: 'Claude Haiku (快速轻量 · haiku)',
-      group: 'Haiku 轻量',
+      label: 'Claude Haiku 4.5 (haiku)',
+      group: 'Claude 模型',
       efforts: ['low', 'medium', 'high'],
       defaultEffort: 'medium',
-    },
-    {
-      id: 'claude-haiku-4-5',
-      label: 'Claude Haiku 4.5',
-      group: 'Haiku 轻量',
-      efforts: ['low', 'medium', 'high'],
-      defaultEffort: 'medium',
+      note: '快速轻量，自动跟随最新 Haiku',
     },
   ],
 
@@ -260,13 +243,25 @@ export const PROVIDER_MODELS: Record<ProviderId, ModelSpec[]> = {
   ],
 };
 
+const CLAUDE_EXPLICIT_TO_ALIAS: Record<string, string> = {
+  'claude-opus-5-5': 'opus',
+  'claude-fable-5-2': 'fable',
+  'claude-sonnet-5-5': 'sonnet',
+  'claude-haiku-4-5': 'haiku',
+};
+
 /**
- * Normalizes legacy variant IDs saved earlier (e.g. `gemini-4-neon-high` -> `gemini-4-neon`)
+ * Normalizes legacy variant IDs saved earlier (e.g. `gemini-4-neon-high` -> `gemini-4-neon`,
+ * or explicit Claude VPS IDs like `claude-opus-5-5` -> `opus`)
  * so the dropdown and per-model effort slider always stay synchronized.
  */
 export function normalizeModelId(provider: ProviderId, modelId: string): string {
   const trimmed = modelId.trim();
   if (!trimmed) return '';
+  if (provider === 'claude-vps') {
+    const alias = CLAUDE_EXPLICIT_TO_ALIAS[trimmed.toLowerCase()];
+    if (alias) return alias;
+  }
   if (provider === 'gemini-local') {
     const stripped = trimmed.replace(/-(low|medium|high|xhigh)$/i, '');
     if (PROVIDER_MODELS['gemini-local'].some((m) => m.id === stripped)) {

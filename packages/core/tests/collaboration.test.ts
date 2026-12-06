@@ -14,6 +14,7 @@ import type { RunExecutionContext, WorkerAdapter, WorkerRunResult } from '../src
 import { LocalMcpBridgeHandler } from '../src/bridge/local-mcp-server.js';
 import { HarnessOrchestrator } from '../src/runtime/orchestrator.js';
 import { HarnessStore } from '../src/storage/workspace-store.js';
+import { renderTeamRoleProtocol } from '../src/context/context-engine.js';
 
 const tempDirs: string[] = [];
 const stores: HarnessStore[] = [];
@@ -209,6 +210,83 @@ describe('Multi-Model Collaboration (peer_consult + Roundtable)', () => {
 
     // Final synthesis should auto-persist into handoff.md
     expect(store.readTaskDocs(task.id).handoff).toContain('采纳双层架构');
+  });
+
+  it('supports duo/trio team role protocols, runs blind dual proposals & isolated side-ask', async () => {
+    expect(renderTeamRoleProtocol('claude-vps', 'off')).toBeNull();
+    expect(renderTeamRoleProtocol('claude-vps', 'duo')).toContain('双核协作分工');
+    expect(renderTeamRoleProtocol('claude-vps', 'duo')).toContain('请勿向 codex-local');
+    expect(renderTeamRoleProtocol('claude-vps', 'trio')).toContain('铁三角协作分工');
+    expect(renderTeamRoleProtocol('codex-local', 'duo')).toBeNull();
+    expect(renderTeamRoleProtocol('codex-local', 'trio')).toContain('红线');
+
+    const dataDir = makeTempDir('myharness-blind-data-');
+    const repoDir = makeTempDir('myharness-blind-repo-');
+    const store = new HarnessStore(dataDir);
+    stores.push(store);
+
+    const seenBlind: Array<{ provider: ProviderId; noPersist?: boolean; prompt: string }> = [];
+    const makeAdapter = (id: ProviderId): WorkerAdapter => ({
+      id,
+      async checkHealth(): Promise<ProviderHealth> {
+        return { provider: id, available: true };
+      },
+      async run(request: RunRequest, ctx: RunExecutionContext): Promise<WorkerRunResult> {
+        seenBlind.push({
+          provider: id,
+          noPersist: request.noSessionPersistence,
+          prompt: ctx.renderedPrompt,
+        });
+        const text = `[${id}] independent answer`;
+        ctx.emit({ type: 'text.delta', runId: request.runId, delta: text, ts: Date.now() });
+        return { sessionId: `sid-${id}`, finalText: text, exitCode: 0 };
+      },
+    });
+
+    const orchestrator = new HarnessOrchestrator(store, [
+      makeAdapter('claude-vps'),
+      makeAdapter('gemini-local'),
+      makeAdapter('codex-local'),
+    ]);
+    const ws = store.createWorkspace({ name: 'BlindRepo', rootPath: repoDir });
+    const task = store.createTask(ws.id, 'Blind test');
+
+    // 1) Blind Dual Proposal (Claude x Gemini) + Auto-Synthesis:
+    //    2 ephemeral blind runs + 1 automatic Claude fusion run = 3 total completed runs
+    const blindRuns = await orchestrator.startBlindProposal({
+      workspaceId: ws.id,
+      taskId: task.id,
+      prompt: '设计一个高性能缓存层',
+    });
+    expect(blindRuns.map((r) => r.provider)).toEqual(['claude-vps', 'gemini-local']);
+    await waitUntil(() => store.listRuns(task.id).filter((r) => r.status === 'completed').length === 3);
+    // First 2 blind runs must be ephemeral (`noSessionPersistence: true`), 3rd is Claude's fused synthesis
+    expect(seenBlind.slice(0, 2).every((x) => x.noPersist === true)).toBe(true);
+    expect(seenBlind[2].provider).toBe('claude-vps');
+    expect(seenBlind[2].prompt).toContain('自动汇总融合');
+    expect(seenBlind[2].prompt).toContain('[gemini-local] independent answer');
+    expect(store.getTask(task.id)?.providerSessions['claude-vps']).toBe('sid-claude-vps');
+    expect(store.getTask(task.id)?.providerSessions['gemini-local']).toBeUndefined();
+
+    // 2) Isolated Side-Ask: streams deltas, ephemeral, zero SQLite runs added
+    const deltas: string[] = [];
+    const sideRes = await orchestrator.sideAsk(
+      {
+        workspaceId: ws.id,
+        taskId: task.id,
+        provider: 'gemini-local',
+        selectedText: 'L = ||Ax - y||_2^2 + lambda ||x||_1',
+        sourceProvider: 'claude-vps',
+        question: '这里 lambda 太大有什么影响？',
+      },
+      {
+        signal: new AbortController().signal,
+        onDelta: (d) => deltas.push(d),
+      },
+    );
+    expect(sideRes.text).toContain('[gemini-local] independent answer');
+    expect(deltas.join('')).toContain('[gemini-local] independent answer');
+    expect(store.listRuns(task.id).length).toBe(3);
   });
 });
 

@@ -1,10 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, ChevronDown, ChevronRight, Loader2, Wrench } from 'lucide-react';
+import { describeToolAction } from '../lib/liveActivity';
 import type { ToolCallView } from './TimelinePanel';
 
 interface LiveWorkProcessProps {
   thinking: string;
   tools: ToolCallView[];
+  liveStatus?: string;
   isRunning: boolean;
   startedAt: string;
   finishedAt?: string;
@@ -43,6 +45,7 @@ function formatGroupLabel(groupKey: string, count: number): string {
 export const LiveWorkProcess: React.FC<LiveWorkProcessProps> = ({
   thinking,
   tools,
+  liveStatus,
   isRunning,
   startedAt,
   finishedAt,
@@ -104,12 +107,27 @@ export const LiveWorkProcess: React.FC<LiveWorkProcessProps> = ({
   }, [tools]);
 
   const activeTool = tools.find((t) => !t.finished);
-  const hasContent = Boolean(thinking.trim() || tools.length > 0 || isRunning);
+  const hasContent = Boolean(thinking.trim() || tools.length > 0 || liveStatus || isRunning);
   if (!hasContent) return null;
 
+  const liveActivityText = activeTool
+    ? describeToolAction(activeTool)
+    : liveStatus
+      ? liveStatus
+      : thinking.trim()
+        ? '深度思考中...'
+        : '正在准备执行...';
+
+  const finishedToolCount = tools.filter((t) => t.finished).length;
   const summaryParts: string[] = [];
   if (isRunning) {
-    summaryParts.push('Thinking and working...');
+    if (expanded) {
+      summaryParts.push(
+        tools.length > 0 ? `正在执行 · 工具调用 ${finishedToolCount}/${tools.length}` : '实时工作进程',
+      );
+    } else {
+      summaryParts.push(liveActivityText);
+    }
   } else {
     summaryParts.push(elapsedSec > 0 ? `Thought & worked for ${formatDuration(elapsedSec)}` : 'Completed work process');
     if (tools.length > 0) {
@@ -125,21 +143,21 @@ export const LiveWorkProcess: React.FC<LiveWorkProcessProps> = ({
         onClick={() => setExpanded((v) => !v)}
         className="group flex w-full items-center justify-between gap-2 rounded-lg py-0.5 text-left text-[11px] text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]"
       >
-        <span className="inline-flex items-center gap-1.5 font-medium">
+          <span className="inline-flex min-w-0 items-center gap-1.5 font-medium">
           {expanded ? (
-            <ChevronDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
           ) : (
-            <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
           )}
           {isRunning ? (
             <span
-              className="h-2 w-2 animate-pulse rounded-full"
+              className="h-2 w-2 shrink-0 animate-pulse rounded-full"
               style={{ background: accentColor, boxShadow: `0 0 8px ${accentColor}` }}
             />
           ) : (
-            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400/80" />
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400/80" />
           )}
-          <span>{summaryParts.join(' · ')}</span>
+          <span className="truncate">{summaryParts.join(' · ')}</span>
         </span>
         {isRunning && (
           <span className="font-mono text-[10px] text-[var(--text-muted)]">
@@ -154,22 +172,28 @@ export const LiveWorkProcess: React.FC<LiveWorkProcessProps> = ({
           {/* Grouped Tool Calls */}
           {toolGroups.map((grp) => {
             const grpOpen = Boolean(openGroups[grp.id]);
-            const runningInGrp = isRunning && grp.items.some((i) => !i.finished);
+            const activeInGrp = isRunning ? grp.items.find((i) => !i.finished) : undefined;
+            const runningInGrp = Boolean(activeInGrp);
             const allOk = grp.items.every((i) => i.finished && i.ok !== false);
             return (
               <div key={grp.id} className="space-y-1">
                 <button
                   type="button"
                   onClick={() => setOpenGroups((prev) => ({ ...prev, [grp.id]: !grpOpen }))}
-                  className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  className="inline-flex max-w-full items-center gap-1.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                 >
                   {grpOpen ? (
-                    <ChevronDown className="h-3 w-3 text-[var(--text-muted)]" />
+                    <ChevronDown className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
                   ) : (
-                    <ChevronRight className="h-3 w-3 text-[var(--text-muted)]" />
+                    <ChevronRight className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
                   )}
-                  <Wrench className="h-3 w-3 text-[var(--text-muted)]" />
-                  <span>{formatGroupLabel(grp.key, grp.items.length)}</span>
+                  <Wrench className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                  <span className="shrink-0">{formatGroupLabel(grp.key, grp.items.length)}</span>
+                  {activeInGrp && !grpOpen && (
+                    <span className="truncate text-[10px] text-[var(--text-muted)]">
+                      · {describeToolAction(activeInGrp)}
+                    </span>
+                  )}
                   {runningInGrp ? (
                     <Loader2 className="h-3 w-3 animate-spin text-[var(--accent)]" />
                   ) : allOk ? (
@@ -248,19 +272,15 @@ export const LiveWorkProcess: React.FC<LiveWorkProcessProps> = ({
 
           {/* Bottom Live Activity Status Line with Ticking Timer */}
           {isRunning && (
-            <div className="flex items-center gap-2 pt-0.5 text-[11px] text-[var(--text-secondary)]">
+            <div className="flex min-w-0 items-center gap-2 pt-0.5 text-[11px] text-[var(--text-secondary)]">
               <span
-                className="h-2 w-2 animate-pulse rounded-full"
+                className="h-2 w-2 shrink-0 animate-pulse rounded-full"
                 style={{ background: accentColor, boxShadow: `0 0 8px ${accentColor}` }}
               />
-              <span className="font-medium text-[var(--text-primary)]">
-                {activeTool
-                  ? `Running ${activeTool.toolName}...`
-                  : thinking.trim()
-                    ? 'Reasoning...'
-                    : 'Working...'}
+              <span className="min-w-0 truncate font-medium text-[var(--text-primary)]">
+                {liveActivityText}
               </span>
-              <span className="font-mono text-[10px] text-[var(--text-muted)]">
+              <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
                 {formatDuration(elapsedSec)}
               </span>
             </div>

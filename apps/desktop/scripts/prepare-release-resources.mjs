@@ -77,7 +77,7 @@ if (esbuild) {
 }
 
 // 2. Copy remote-relay.py & remote-session-host.py next to bundled cli.mjs (required for VPS Claude SSH+MCP bridge)
-for (const pyFile of ['remote-relay.py', 'remote-session-host.py']) {
+for (const pyFile of ['remote-relay.py', 'remote-session-host.py', 'remote-browser-host.py']) {
   fs.copyFileSync(
     path.join(coreDir, 'src', 'bridge', pyFile),
     path.join(outCoreDir, pyFile),

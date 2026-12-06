@@ -185,6 +185,12 @@ const ALL_TOOLS: McpToolDef[] = [
           default: false,
           description: 'Whether to attach the current working tree git diff.',
         },
+        blind: {
+          type: 'boolean',
+          default: false,
+          description:
+            'Set true for anti-anchoring blind proposal/review: pass ONLY the user original prompt & objective background (never your own draft or preference) so the peer generates a truly independent second opinion.',
+        },
       },
       required: ['peer', 'question'],
     },
@@ -653,6 +659,7 @@ export class LocalMcpBridgeHandler {
       question,
       files,
       includeGitDiff: Boolean(args.includeGitDiff),
+      blind: Boolean(args.blind),
     });
 
     const body = res.response.trim() || '(no response)';

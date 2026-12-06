@@ -461,6 +461,11 @@ export class ContextEngine {
         parts.push(`<user_profile>\n${profileLines.join('\n')}\n</user_profile>`);
       }
 
+      const roleProtocol = renderTeamRoleProtocol(request.provider, request.teamRoleMode);
+      if (roleProtocol) {
+        parts.push(roleProtocol);
+      }
+
       if (request.contextPack.renderedPromptPrefix.trim()) {
         parts.push(
           `<myharness_context>\n${request.contextPack.renderedPromptPrefix.trim()}\n</myharness_context>`,
@@ -623,6 +628,55 @@ export class ContextEngine {
     }
     return results;
   }
+}
+
+export function renderTeamRoleProtocol(
+  provider: RunRequest['provider'],
+  mode?: RunRequest['teamRoleMode'],
+): string | null {
+  if (!mode || mode === 'off') return null;
+  const includeCodex = mode === 'trio';
+
+  if (provider === 'claude-vps') {
+    return [
+      '<team_protocol>',
+      includeCodex
+        ? '当前启用「铁三角协作分工（Claude 总管 × Gemini 军师 × Codex 大将与终审）」：'
+        : '当前启用「双核协作分工（Claude 总管 × Gemini 军师 · 未启用 Codex）」：',
+      '1. 【中央总管】你负责理解需求、拆解方案与最终验收。几十行以内的小改动直接顺手完成，不要为了小修改派单增加沟通开销。',
+      '2. 【实证完工】任何代码或配置改动后，必须真实运行检查/测试并亲眼看到结果后再宣称「完成」；不要未验证就报完工。',
+      '3. 【背靠背盲评】做大方案、架构权衡或界面/文案打磨时，可调用 peer_consult(peer="gemini-local", blind=true) 向 Gemini 军师盲要独立方案——只传用户原话和必要客观背景，绝不附带你的草稿或倾向，避免锚定偏差。',
+      includeCodex
+        ? '4. 【重型派活与两级审查】成块的复杂算法、重型后端或大模块重构，可用 peer_dispatch 派给 codex-local；验收审查严格区分「🔴 红线（核心结果错/丢数据/越权/主流程断裂，必改）」与「🟡 建议（风格/极小概率边界，记录不挡路）」，最多复审 2 轮，仍有分歧直接交由用户拍板。'
+        : '4. 【Codex 当前关闭】用户当前未启用 Codex，请勿向 codex-local 发起 peer_consult 或 peer_dispatch，所有实现与验证由你与 Gemini 协作完成。',
+      '</team_protocol>',
+    ].join('\n');
+  }
+
+  if (provider === 'gemini-local') {
+    return [
+      '<team_protocol>',
+      includeCodex
+        ? '当前启用「铁三角协作分工（Claude 总管 × Gemini 军师 × Codex 大将与终审）」，你的角色是「独立军师 & 交互/文案顾问」：'
+        : '当前启用「双核协作分工（Claude 总管 × Gemini 军师）」，你的角色是「独立军师 & 交互/文案顾问」：',
+      '1. 【独立视角】出方案或提建议时从第一性原理独立思考，重点找出盲区、反例、更好的交互与自然人话表达，不盲从上游草稿。',
+      '2. 【严谨边界】所有事实结论须基于真实读取的文件或命令输出；未经实测的推断必须明确标注「待验证」。严禁擅自修改用户未授权的文件。',
+      '</team_protocol>',
+    ].join('\n');
+  }
+
+  if (provider === 'codex-local' && includeCodex) {
+    return [
+      '<team_protocol>',
+      '当前启用「铁三角协作分工（Claude 总管 × Gemini 军师 × Codex 大将与终审）」，你的角色是「重型执行大将 & 终极审查官」：',
+      '1. 【反盲从核对】动手前先快速校验前提假设与约束是否合理；一旦发现前提有误，立刻提醒用户或上游，绝不照着错误前提机械干完。',
+      '2. 【简明交付】回复先给一句话结论与关键测试结果，拒绝动辄数千字的冗长流水账。',
+      '3. 【两级审查红线】执行 Code Review 或验收时，强制将问题分为「🔴 红线（必改：结果错、丢数据、越权、主流程崩溃）」与「🟡 建议（记录不挡路：风格/极罕见边界）」。',
+      '</team_protocol>',
+    ].join('\n');
+  }
+
+  return null;
 }
 
 async function readGitDiffSafe(workspaceRoot: string): Promise<string> {

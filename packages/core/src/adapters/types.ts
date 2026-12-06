@@ -14,6 +14,8 @@ export interface PeerConsultRequest {
   question: string;
   files?: string[];
   includeGitDiff?: boolean;
+  /** When true, runs strictly as an anti-anchoring blind second opinion (only raw user goal + objective context). */
+  blind?: boolean;
 }
 
 export interface PeerConsultResult {

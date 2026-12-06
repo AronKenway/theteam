@@ -1,4 +1,5 @@
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
   ArrowUp,
@@ -7,12 +8,14 @@ import {
   CheckCircle2,
   Clock,
   Copy,
+  EyeOff,
   FileText,
   GitBranch,
   History,
   ImagePlus,
   Loader2,
   Maximize2,
+  MessageCircleQuestion,
   MessagesSquare,
   Minimize2,
   Pencil,
@@ -25,6 +28,7 @@ import {
   Trash2,
   Undo2,
   Upload,
+  Users,
   X,
   Zap,
 } from 'lucide-react';
@@ -44,7 +48,7 @@ import type {
   SkillItem,
   UserProfile,
 } from '@theteam/shared';
-import { dispatchNeedsConfirmation, parseDispatchMessage } from '@theteam/shared';
+import { BLIND_PROPOSAL_PREFIX, dispatchNeedsConfirmation, parseDispatchMessage } from '@theteam/shared';
 import { daemonApi, getDaemonUrl } from '../lib/api';
 import { getProviderContextSpec } from '../lib/modelCatalog';
 import { AmbientAuraCanvas } from './AmbientAuraCanvas';
@@ -56,8 +60,17 @@ import { ModelPickerPopover } from './ModelPickerPopover';
 import { PixelMascots, type MascotFreshHint } from './PixelMascots';
 import { RichMarkdown } from './RichMarkdown';
 import type { PrismThemeId } from './SettingsModal';
+import { SideAskFloat, type SideAskTarget } from './SideAskFloat';
 import { SmoothCaretTextarea } from './SmoothCaretTextarea';
 import { StudioHomeCard } from './StudioHomeCard';
+
+export type CollabModeId =
+  | 'duo-blind'
+  | 'duo-claude'
+  | 'duo-gemini'
+  | 'roundtable-trio'
+  | 'roundtable-blind'
+  | 'free';
 
 export interface ToolCallView {
   callId: string;
@@ -77,6 +90,7 @@ export interface LiveRunView {
   approvals: Array<{ request: ApprovalRequest; decision?: ApprovalDecision }>;
   artifacts: ArtifactItem[];
   handoffUpdated: boolean;
+  liveStatus?: string;
   error?: string;
   queuePosition?: number;
 }
@@ -143,6 +157,12 @@ interface TimelinePanelProps {
   onLoadEarlierRuns: () => Promise<void>;
   onParallelReview: () => Promise<void>;
   onOpenRoundtable: (draftTopic: string) => void;
+  collabMode: CollabModeId;
+  onChangeCollabMode: (mode: CollabModeId) => void;
+  onStartBlindProposal: (
+    prompt: string,
+    attachments?: AttachmentItem[],
+  ) => Promise<void>;
   onResolveApproval: (approvalId: string, decision: ApprovalDecision) => Promise<void>;
   onOpenArtifact: (artifact: ArtifactItem) => void;
   onDropToArtifacts?: (paths: string[]) => Promise<void>;
@@ -360,27 +380,41 @@ const RunBubbleRow = memo(function RunBubbleRow({
   const msg = run.record.userMessage;
   const dispatchInfo = parseDispatchMessage(msg);
   const isRoundtable = msg.startsWith('[多模型圆桌协商');
-  const isPeerConsult = msg.startsWith('[跨模型实时协商');
+  const isPeerConsult = msg.startsWith('[跨模型实时协商') || msg.startsWith('[背靠背盲评求助');
+  const isBlindProposal = msg.startsWith(BLIND_PROPOSAL_PREFIX);
+  const isBlindFusion = msg.startsWith(`${BLIND_PROPOSAL_PREFIX} · 自动汇总融合]`);
   const systemBanner = dispatchInfo
     ? `模型派发 · 来自 ${dispatchInfo.fromDisplay}`
-    : isRoundtable
-      ? msg.split('\n')[0].replace(/^\[|\]$/g, '')
-      : isPeerConsult
-        ? msg.split('\n')[0].replace(/^\[|\]$/g, '')
-        : null;
+    : isBlindFusion
+      ? '背靠背盲出 · 自动汇总融合'
+      : isBlindProposal
+        ? '背靠背盲出方案 · 彼此隔离'
+        : isRoundtable
+          ? msg.split('\n')[0].replace(/^\[|\]$/g, '')
+          : isPeerConsult
+            ? msg.split('\n')[0].replace(/^\[|\]$/g, '')
+            : null;
   const peerQuestionPreview = dispatchInfo
     ? dispatchInfo.instruction.replace(/\s+/g, ' ').trim()
-    : isPeerConsult
-      ? msg.split('\n').slice(1).join(' ').replace(/\s+/g, ' ').trim()
-      : isRoundtable
+    : isBlindProposal
+      ? msg.split('\n')[1]?.trim() || msg.split('\n').slice(1).join(' ').replace(/\s+/g, ' ').trim()
+      : isPeerConsult
         ? msg.split('\n').slice(1).join(' ').replace(/\s+/g, ' ').trim()
-        : null;
+        : isRoundtable
+          ? msg.split('\n').slice(1).join(' ').replace(/\s+/g, ' ').trim()
+          : null;
   const fullSystemPromptBody = dispatchInfo
     ? dispatchInfo.instruction
-    : isPeerConsult || isRoundtable
+    : isPeerConsult || isRoundtable || isBlindProposal
       ? msg.split('\n').slice(1).join('\n').trim()
       : null;
-  const expandLabel = dispatchInfo ? '派发指令' : isPeerConsult ? '协商内容' : '圆桌议题';
+  const expandLabel = dispatchInfo
+    ? '派发指令'
+    : isBlindProposal
+      ? '原始需求'
+      : isPeerConsult
+        ? '协商内容'
+        : '圆桌议题';
 
   const submitInlineEdit = async () => {
     const clean = editDraft.trim();
@@ -697,6 +731,7 @@ const RunBubbleRow = memo(function RunBubbleRow({
             <LiveWorkProcess
               thinking={run.thinking}
               tools={run.tools}
+              liveStatus={run.liveStatus}
               isRunning={isRunning}
               startedAt={run.record.startedAt}
               finishedAt={run.record.finishedAt}
@@ -779,8 +814,12 @@ const RunBubbleRow = memo(function RunBubbleRow({
               </div>
             )}
 
-            {/* Bubble Text Content (Markdown + KaTeX + Mermaid) */}
-            {run.text ? <RichMarkdown content={run.text} /> : null}
+            {/* Bubble Text Content (Markdown + KaTeX + Mermaid) — tagged for Side-Ask text selection */}
+            {run.text ? (
+              <div data-side-ask-provider={run.record.provider}>
+                <RichMarkdown content={run.text} />
+              </div>
+            ) : null}
 
             {/* Error */}
             {(run.error || run.record.errorMessage) && (
@@ -1007,6 +1046,9 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   onLoadEarlierRuns,
   onParallelReview,
   onOpenRoundtable,
+  collabMode,
+  onChangeCollabMode,
+  onStartBlindProposal,
   onResolveApproval,
   onOpenArtifact,
   onDropToArtifacts,
@@ -1092,6 +1134,16 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   const [vialOpen, setVialOpen] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [mcpOpen, setMcpOpen] = useState(false);
+  const [roleMenuOpen, setRoleMenuOpen] = useState(false);
+
+  // Selection-triggered Side-Ask floating pill & micro-thread panel
+  const [selectionPill, setSelectionPill] = useState<{
+    x: number;
+    y: number;
+    text: string;
+    sourceProvider?: ProviderId;
+  } | null>(null);
+  const [sideAskTarget, setSideAskTarget] = useState<SideAskTarget | null>(null);
   const [daemonBase, setDaemonBase] = useState('http://127.0.0.1:47821');
   const [lightboxImg, setLightboxImg] = useState<{ url: string; name: string } | null>(null);
   const [artifactMenu, setArtifactMenu] = useState<ArtifactMenuState | null>(null);
@@ -1655,12 +1707,18 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     setAttachments([]);
     setUploadError(null);
     try {
-      await onSend(
-        cleaned,
-        chosenProviders,
-        pendingAtts.length > 0 ? pendingAtts : undefined,
-        skillNames.length > 0 ? skillNames : undefined,
-      );
+      const isBlindSend =
+        targets.length === 0 && (collabMode === 'duo-blind' || collabMode === 'roundtable-blind');
+      if (isBlindSend) {
+        await onStartBlindProposal(cleaned, pendingAtts.length > 0 ? pendingAtts : undefined);
+      } else {
+        await onSend(
+          cleaned,
+          chosenProviders,
+          pendingAtts.length > 0 ? pendingAtts : undefined,
+          skillNames.length > 0 ? skillNames : undefined,
+        );
+      }
     } finally {
       setSending(false);
     }
@@ -1725,7 +1783,49 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       <AmbientAuraCanvas theme={theme} isBusy={isStreaming} enabled={showAura} />
 
       {/* WeChat-Style Multi-Model Group Chat Stream (Dynamically Paginated for Low Memory) */}
-      <div ref={scrollContainerRef} className="relative z-10 flex-1 overflow-y-auto overflow-x-hidden px-5 py-6 lg:px-8 xl:px-10">
+      <div
+        ref={scrollContainerRef}
+        onScroll={() => {
+          if (selectionPill) setSelectionPill(null);
+        }}
+        onMouseDown={() => {
+          if (selectionPill) setSelectionPill(null);
+        }}
+        onMouseUp={() => {
+          window.setTimeout(() => {
+            const sel = window.getSelection();
+            if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+              setSelectionPill(null);
+              return;
+            }
+            const text = sel.toString().trim();
+            if (text.length < 2 || text.length > 6000) {
+              setSelectionPill(null);
+              return;
+            }
+            const anchorEl =
+              sel.anchorNode instanceof HTMLElement ? sel.anchorNode : sel.anchorNode?.parentElement ?? null;
+            const bubbleEl = anchorEl?.closest('[data-side-ask-provider]') as HTMLElement | null;
+            if (!bubbleEl) {
+              setSelectionPill(null);
+              return;
+            }
+            const rect = sel.getRangeAt(0).getBoundingClientRect();
+            if (rect.width === 0 && rect.height === 0) {
+              setSelectionPill(null);
+              return;
+            }
+            const srcPid = bubbleEl.getAttribute('data-side-ask-provider') as ProviderId | null;
+            setSelectionPill({
+              x: Math.max(76, Math.min(window.innerWidth - 76, rect.left + rect.width / 2)),
+              y: Math.max(12, rect.top - 38),
+              text,
+              sourceProvider: srcPid ?? undefined,
+            });
+          }, 10);
+        }}
+        className="relative z-10 flex-1 overflow-y-auto overflow-x-hidden px-5 py-6 lg:px-8 xl:px-10"
+      >
         <div className="mx-auto w-full max-w-[78rem] space-y-5">
           {runs.length === 0 ? (
             researchNodePreview ? (
@@ -1885,6 +1985,133 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             isBusy={isStreaming}
             onOpenInspector={onOpenContext}
           />
+
+          {/* Unified 2-Level Collaboration Mode Selector (双核协作 / 圆桌会议 / 自由协作) */}
+          {roleMenuOpen && (
+            <>
+              <div className="fixed inset-0 z-30" onClick={() => setRoleMenuOpen(false)} />
+              <div className="prism-popover animate-prism-pop absolute bottom-full left-36 z-40 mb-2 w-[340px] space-y-2.5 rounded-2xl p-3 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
+                    <Users className="h-3.5 w-3.5 text-[#5CC6FC]" />
+                    协作模式（切换后正常发送生效）
+                  </span>
+                </div>
+
+                {/* Group 1: 双核协作 (Claude x Gemini, no Codex) */}
+                <div className="space-y-1.5 rounded-xl border border-emerald-500/25 bg-emerald-500/6 p-2">
+                  <div className="flex items-center justify-between px-1 text-[11px] font-semibold text-emerald-300">
+                    <span>双核协作 · Claude × Gemini</span>
+                    <span className="font-mono text-[9px] text-emerald-400/80">不含 Codex</span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1">
+                    {(
+                      [
+                        { id: 'duo-blind' as CollabModeId, label: '盲出融合', tip: '双方背靠背独立出方案 → Claude 自动汇总融合' },
+                        { id: 'duo-claude' as CollabModeId, label: 'Claude 主导', tip: 'Claude 总管直接干活，拿不准时盲问 Gemini' },
+                        { id: 'duo-gemini' as CollabModeId, label: 'Gemini 主导', tip: 'Gemini 军师先出思路与文案，需要落地再交 Claude' },
+                      ] as const
+                    ).map((sub) => {
+                      const active = collabMode === sub.id;
+                      return (
+                        <button
+                          key={sub.id}
+                          type="button"
+                          title={sub.tip}
+                          onClick={() => {
+                            onChangeCollabMode(sub.id);
+                            setRoleMenuOpen(false);
+                          }}
+                          className={`rounded-lg border px-2 py-1.5 text-center text-[11px] font-medium transition ${
+                            active
+                              ? 'border-emerald-400 bg-emerald-500/20 text-[var(--text-primary)]'
+                              : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          {sub.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="px-1 text-[10px] leading-relaxed text-[var(--text-muted)]">
+                    {collabMode === 'duo-blind'
+                      ? '发送后 Claude & Gemini 彼此隔离独立作答，完成后自动由 Claude 对比融合成最终方案。'
+                      : collabMode === 'duo-gemini'
+                        ? '发给 Gemini 先出独立视角、交互与文案；需要修改代码与验证时切回 Claude。'
+                        : '发给 Claude 总管直接统筹并实证完工，大方案时按需盲问 Gemini 军师。'}
+                  </div>
+                </div>
+
+                {/* Group 2: 圆桌会议 (铁三角 · 含 Codex) */}
+                <div className="space-y-1.5 rounded-xl border border-[#9B72CB]/30 bg-[#9B72CB]/8 p-2">
+                  <div className="flex items-center justify-between px-1 text-[11px] font-semibold text-[#C4A6EC]">
+                    <span>圆桌会议 · 铁三角</span>
+                    <span className="font-mono text-[9px] text-[#C4A6EC]/80">含 Codex</span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1">
+                    {(
+                      [
+                        { id: 'roundtable-trio' as CollabModeId, label: '铁三角分工', tip: 'Claude 总管 + Gemini 军师 + Codex 大将与两级终审' },
+                        { id: 'roundtable-blind' as CollabModeId, label: '三方盲出', tip: '三家背靠背盲出方案 → Claude 自动汇总融合' },
+                      ] as const
+                    ).map((sub) => {
+                      const active = collabMode === sub.id;
+                      return (
+                        <button
+                          key={sub.id}
+                          type="button"
+                          title={sub.tip}
+                          onClick={() => {
+                            onChangeCollabMode(sub.id);
+                            setRoleMenuOpen(false);
+                          }}
+                          className={`rounded-lg border px-2 py-1.5 text-center text-[11px] font-medium transition ${
+                            active
+                              ? 'border-[#9B72CB] bg-[#9B72CB]/25 text-[var(--text-primary)]'
+                              : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          {sub.label}
+                        </button>
+                      );
+                    })}
+                    <button
+                      type="button"
+                      title="打开多轮交叉辩论圆桌弹窗（2~3 轮互怼 + 主持终局收敛）"
+                      onClick={() => {
+                        setRoleMenuOpen(false);
+                        onOpenRoundtable(input);
+                      }}
+                      className="inline-flex items-center justify-center gap-1 rounded-lg border border-dashed border-[#9B72CB]/50 bg-[var(--bg-canvas)]/45 px-2 py-1.5 text-[11px] font-medium text-[#C4A6EC] transition hover:bg-[#9B72CB]/20"
+                    >
+                      <MessagesSquare className="h-3 w-3" />
+                      多轮辩论…
+                    </button>
+                  </div>
+                </div>
+
+                {/* Group 3: 自由协作 */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    onChangeCollabMode('free');
+                    setRoleMenuOpen(false);
+                  }}
+                  className={`flex w-full items-center justify-between rounded-xl border px-3 py-2 text-left transition ${
+                    collabMode === 'free'
+                      ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]'
+                  }`}
+                >
+                  <div>
+                    <div className="font-medium text-[var(--text-primary)]">自由协作（关闭预设分工）</div>
+                    <div className="text-[10px] text-[var(--text-muted)]">不注入角色协议，完全按你 @ 指定模型对话</div>
+                  </div>
+                  {collabMode === 'free' && <Check className="h-3.5 w-3.5 text-[var(--accent)]" />}
+                </button>
+              </div>
+            </>
+          )}
 
           {/* Quick On-Demand MCP Toggle Popover */}
           {mcpOpen && (
@@ -2334,7 +2561,13 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                   void attachBrowserFiles(files);
                 }
               }}
-              placeholder={`在群里给 @${activeMember.shortName} 发消息（输入 @ 可点名多人，输入 / 调用 Skill，支持拖拽与 Ctrl+V 截图）...`}
+              placeholder={
+                collabMode === 'duo-blind'
+                  ? '双核盲出融合：输入需求按 Enter 发送，Claude & Gemini 背靠背独立出方案并自动汇总融合（输入 @ 可临时单聊）...'
+                  : collabMode === 'roundtable-blind'
+                    ? '圆桌会议 · 三方盲出融合：输入需求按 Enter 发送，三家背靠背独立出方案并自动汇总融合（输入 @ 可临时单聊）...'
+                    : `在群里给 @${activeMember.shortName} 发消息（输入 @ 可点名多人，输入 / 调用 Skill，支持拖拽与 Ctrl+V 截图）...`
+              }
               autoGrow={{ minHeight: COMPOSER_MIN_HEIGHT, maxHeight: COMPOSER_AUTO_MAX_HEIGHT }}
               style={
                 effectiveComposerHeight !== null
@@ -2405,11 +2638,43 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
 
                 <button
                   type="button"
-                  onClick={() => onOpenRoundtable(input)}
-                  className="inline-flex h-7 items-center gap-1 rounded-full border border-[#9B72CB]/40 bg-[#9B72CB]/12 px-2.5 text-[11px] font-medium text-[#C4A6EC] hover:bg-[#9B72CB]/20"
+                  onClick={() => {
+                    setPickerOpen(false);
+                    setVialOpen(false);
+                    setMcpOpen(false);
+                    setRoleMenuOpen((v) => !v);
+                  }}
+                  title="切换协作模式：双核协作（盲出融合 / Claude 主导 / Gemini 主导）、圆桌会议（铁三角 / 三方盲出 / 多轮辩论）或自由协作"
+                  className={`inline-flex h-7 items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium transition ${
+                    collabMode.startsWith('roundtable')
+                      ? 'border-[#9B72CB]/45 bg-[#9B72CB]/14 text-[#C4A6EC]'
+                      : collabMode === 'duo-blind'
+                        ? 'border-sky-500/45 bg-sky-500/14 text-sky-300'
+                        : collabMode.startsWith('duo')
+                          ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-300'
+                          : 'border-[var(--border-subtle)] text-[var(--text-muted)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
+                  }`}
                 >
-                  <MessagesSquare className="h-3 w-3" />
-                  <span>全员圆桌</span>
+                  {collabMode === 'duo-blind' || collabMode === 'roundtable-blind' ? (
+                    <EyeOff className="h-3 w-3" />
+                  ) : collabMode.startsWith('roundtable') ? (
+                    <MessagesSquare className="h-3 w-3" />
+                  ) : (
+                    <Users className="h-3 w-3" />
+                  )}
+                  <span>
+                    {collabMode === 'duo-blind'
+                      ? '双核 · 盲出融合'
+                      : collabMode === 'duo-claude'
+                        ? '双核 · Claude主导'
+                        : collabMode === 'duo-gemini'
+                          ? '双核 · Gemini主导'
+                          : collabMode === 'roundtable-trio'
+                            ? '圆桌会议 · 铁三角'
+                            : collabMode === 'roundtable-blind'
+                              ? '圆桌会议 · 三方盲出'
+                              : '自由协作'}
+                  </span>
                 </button>
 
                 <button
@@ -2417,6 +2682,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                   onClick={() => {
                     setPickerOpen(false);
                     setVialOpen(false);
+                    setRoleMenuOpen(false);
                     setMcpOpen((v) => !v);
                   }}
                   title="按需启停外部 MCP 服务（默认关闭重型 MCP 加速启动）"
@@ -2428,18 +2694,6 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                 >
                   <Plug className="h-3 w-3" />
                   <span>{enabledMcpCount > 0 ? `MCP · ${enabledMcpCount}` : 'MCP'}</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={onToggleRequireHandoff}
-                  className={`h-7 rounded-full border px-2 font-mono text-[10px] transition ${
-                    requireHandoff
-                      ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-400'
-                      : 'border-[var(--border-subtle)] text-[var(--text-muted)]'
-                  }`}
-                >
-                  Handoff
                 </button>
               </div>
 
@@ -2542,6 +2796,44 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           </div>
         </div>
       )}
+
+      {/* Floating Side-Ask Selection Trigger Pill */}
+      {selectionPill &&
+        createPortal(
+          <button
+            type="button"
+            style={{
+              left: selectionPill.x,
+              top: selectionPill.y,
+              transform: 'translateX(-50%)',
+            }}
+            onMouseDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setSideAskTarget({
+                selectedText: selectionPill.text,
+                sourceProvider: selectionPill.sourceProvider,
+              });
+              setSelectionPill(null);
+            }}
+            className="animate-prism-pop fixed z-[70] inline-flex items-center gap-1.5 rounded-full border border-[var(--accent)]/60 bg-[var(--bg-elevated)] px-3 py-1 text-[11px] font-semibold text-[var(--text-primary)] shadow-[0_10px_30px_-6px_rgba(0,0,0,0.65)] backdrop-blur-md transition hover:bg-[var(--accent-solid)] hover:text-white"
+          >
+            <MessageCircleQuestion className="h-3.5 w-3.5" />
+            <span>侧边问</span>
+          </button>,
+          document.body,
+        )}
+
+      {/* Ephemeral Side-Ask Floating Micro-Thread */}
+      <SideAskFloat
+        workspaceId={workspaceId}
+        taskId={taskId}
+        target={sideAskTarget}
+        defaultProvider="gemini-local"
+        memberConfigs={memberConfigs}
+        includeCodex={collabMode.startsWith('roundtable')}
+        onClose={() => setSideAskTarget(null)}
+      />
 
       <ArtifactContextMenu
         menu={artifactMenu}

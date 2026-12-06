@@ -19,6 +19,35 @@ const DISABLED_VPS_TOOLS = 'Bash,Read,Edit,Write,Glob,Grep,NotebookEdit,TodoWrit
 const READONLY_DISABLED_MCP_TOOLS =
   'mcp__myharness__workspace_write,mcp__myharness__workspace_edit,mcp__myharness__workspace_shell';
 
+function formatCompactContextTokens(tokens: number): string {
+  if (tokens >= 1000) {
+    return `${(tokens / 1000).toFixed(tokens >= 100_000 ? 0 : 1)}k`;
+  }
+  return String(tokens);
+}
+
+function formatClaudeToolPrepLabel(rawName: string): string {
+  const short = rawName.startsWith('mcp__myharness__')
+    ? rawName.slice('mcp__myharness__'.length)
+    : rawName;
+  const map: Record<string, string> = {
+    workspace_read: '读取工作区文件',
+    workspace_write: '写入工作区文件',
+    workspace_edit: '编辑工作区文件',
+    workspace_shell: '执行本地命令',
+    workspace_search: '搜索工作区代码',
+    workspace_list: '浏览目录结构',
+    workspace_tree: '查看工作区目录树',
+    peer_consult: '协同询问其他模型',
+    peer_dispatch: '派发任务给其他模型',
+    peer_run_status: '查询协作者进度',
+    WebSearch: '联网搜索',
+    WebFetch: '抓取网页内容',
+    ToolSearch: '检索可用工具',
+  };
+  return map[short] ?? short;
+}
+
 export interface ClaudeStreamState {
   sessionId?: string;
   finalText: string;
@@ -102,16 +131,19 @@ export function normalizeClaudeEvent(
       });
     }
     emit({ type: 'run.started', runId, provider: 'claude-vps', sessionId: sid, ts: now });
+    emit({ type: 'status.updated', runId, status: '已连接 VPS Claude，正在发送上下文...', ts: now });
     return;
   }
 
   if (type === 'user') {
     const msg = (raw.message ?? {}) as Record<string, unknown>;
     const content = Array.isArray(msg.content) ? msg.content : [];
+    let sawToolResult = false;
     for (const block of content) {
       if (!block || typeof block !== 'object') continue;
       const b = block as Record<string, unknown>;
       if (b.type === 'tool_result' && typeof b.tool_use_id === 'string') {
+        sawToolResult = true;
         const startedAt = state.pendingBuiltinTools.get(b.tool_use_id);
         if (startedAt !== undefined) {
           state.pendingBuiltinTools.delete(b.tool_use_id);
@@ -127,6 +159,9 @@ export function normalizeClaudeEvent(
           });
         }
       }
+    }
+    if (sawToolResult) {
+      emit({ type: 'status.updated', runId, status: '工具执行完成，正在分析结果...', ts: now });
     }
     return;
   }
@@ -146,17 +181,42 @@ export function normalizeClaudeEvent(
       if (stepCtx > 0) {
         state.contextTokens = stepCtx;
         emit({ type: 'usage.updated', runId, contextTokens: stepCtx, ts: now });
+        emit({
+          type: 'status.updated',
+          runId,
+          status: `已载入 ${formatCompactContextTokens(stepCtx)} 上下文，等待模型响应...`,
+          ts: now,
+        });
+      } else {
+        emit({ type: 'status.updated', runId, status: '模型正在处理请求...', ts: now });
       }
       return;
     }
     if (ev.type === 'content_block_start') {
       const cb = (ev.content_block ?? {}) as Record<string, unknown>;
-      if (cb.type === 'text' && state.finalText.length > 0 && !state.finalText.endsWith('\n')) {
-        state.finalText += '\n\n';
-        emit({ type: 'text.delta', runId, delta: '\n\n', ts: now });
+      if (cb.type === 'thinking') {
+        emit({
+          type: 'status.updated',
+          runId,
+          status: '模型深度思考中（服务端隐式推理）...',
+          ts: now,
+        });
+      }
+      if (cb.type === 'text') {
+        emit({ type: 'status.updated', runId, status: '正在生成回复...', ts: now });
+        if (state.finalText.length > 0 && !state.finalText.endsWith('\n')) {
+          state.finalText += '\n\n';
+          emit({ type: 'text.delta', runId, delta: '\n\n', ts: now });
+        }
       }
       if (cb.type === 'tool_use' && typeof cb.name === 'string') {
         const name = cb.name;
+        emit({
+          type: 'status.updated',
+          runId,
+          status: `正在构造工具调用：${formatClaudeToolPrepLabel(name)}...`,
+          ts: now,
+        });
         // Skip MCP tools already emitted by LocalMcpBridgeHandler to avoid duplicate tool cards
         if (!name.startsWith('mcp__myharness__')) {
           const callId = String(cb.id ?? `claude-tool-${now}`);
@@ -452,7 +512,9 @@ export function buildRemoteClaudeLaunch(params: {
 
   const args: string[] = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'];
 
-  if (request.sessionStrategy === 'resume' && previousSessionId) {
+  if (request.noSessionPersistence) {
+    args.push('--no-session-persistence');
+  } else if (request.sessionStrategy === 'resume' && previousSessionId) {
     args.push('--resume', previousSessionId);
   } else {
     args.push('--session-id', randomUUID());
@@ -730,7 +792,16 @@ export class VpsClaudeAdapter implements WorkerAdapter {
         }
 
         const isReattach = hostCtrlPort !== null;
-        const isFallbackResume = !isReattach && attempt > 1 && Boolean(state.sessionId);
+        const isFallbackResume =
+          !isReattach && attempt > 1 && Boolean(state.sessionId) && !request.noSessionPersistence;
+        if (attempt === 1) {
+          ctx.emit({
+            type: 'status.updated',
+            runId: request.runId,
+            status: '正在建立 VPS SSH 隧道并启动 Claude...',
+            ts: Date.now(),
+          });
+        }
         const attemptRemotePort = attempt === 1 ? bridge.remotePort : pickRemoteForwardPort();
         const attemptStderr: string[] = [];
 

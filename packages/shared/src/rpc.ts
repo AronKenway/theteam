@@ -7,6 +7,7 @@ import type {
   ReasoningEffort,
   SessionStrategy,
   StorageMode,
+  TeamRoleMode,
   VpsProfile,
 } from './types.js';
 
@@ -42,6 +43,34 @@ export interface StartRunInput {
   contextOverrides?: Array<Partial<ContextItem> & { id: string }>;
   extraFilePaths?: string[];
   requireStructuredHandoff?: boolean;
+  teamRoleMode?: TeamRoleMode;
+}
+
+export interface BlindProposalInput {
+  workspaceId: string;
+  taskId: string;
+  prompt: string;
+  /** Providers to run strictly in parallel & blind to each other (default: ['claude-vps', 'gemini-local']). */
+  providers?: ProviderId[];
+  models?: Partial<Record<ProviderId, string>>;
+  efforts?: Partial<Record<ProviderId, ReasoningEffort>>;
+  includeGitDiff?: boolean;
+  attachments?: AttachmentItem[];
+  /** When true (default), automatically triggers a synthesizer run (Claude) to compare & fuse the blind proposals. */
+  autoSynthesize?: boolean;
+  synthesizer?: ProviderId;
+}
+
+export interface SideAskInput {
+  workspaceId: string;
+  taskId?: string;
+  provider: ProviderId;
+  model?: string;
+  effort?: ReasoningEffort;
+  selectedText: string;
+  sourceProvider?: ProviderId;
+  question: string;
+  history?: Array<{ role: 'user' | 'assistant'; content: string }>;
 }
 
 export interface ParallelReviewInput {
@@ -113,6 +142,8 @@ export interface UpdateResearchNodeInput {
 
 export const HANDOFF_START_MARKER = '<!-- MYHARNESS_HANDOFF_START -->';
 export const HANDOFF_END_MARKER = '<!-- MYHARNESS_HANDOFF_END -->';
+
+export const BLIND_PROPOSAL_PREFIX = '[背靠背盲出方案';
 
 // ---- Cross-model dispatch (peer_dispatch) ----
 // A dispatched run is a normal run whose userMessage starts with a dispatch header, so it shows up

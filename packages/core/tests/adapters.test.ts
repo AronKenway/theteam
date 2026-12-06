@@ -193,6 +193,87 @@ describe('Adapter Event Normalizers', () => {
     }
   });
 
+  it('emits real-time status.updated phase events for Claude VPS and supports --no-session-persistence', () => {
+    const events: NormalizedEvent[] = [];
+    const state = createClaudeStreamState();
+    const emit = (e: NormalizedEvent) => events.push(e);
+
+    normalizeClaudeEvent({ type: 'system', subtype: 'init', session_id: 'cld_10' }, 'r-phase', state, emit);
+    normalizeClaudeEvent(
+      {
+        type: 'stream_event',
+        event: {
+          type: 'message_start',
+          message: { usage: { input_tokens: 1200, cache_read_input_tokens: 65400 } },
+        },
+      },
+      'r-phase',
+      state,
+      emit,
+    );
+    normalizeClaudeEvent(
+      { type: 'stream_event', event: { type: 'content_block_start', content_block: { type: 'thinking', thinking: '' } } },
+      'r-phase',
+      state,
+      emit,
+    );
+    normalizeClaudeEvent(
+      {
+        type: 'stream_event',
+        event: {
+          type: 'content_block_start',
+          content_block: { type: 'tool_use', id: 'tu1', name: 'mcp__myharness__workspace_read' },
+        },
+      },
+      'r-phase',
+      state,
+      emit,
+    );
+
+    const statuses = events
+      .filter((e): e is Extract<NormalizedEvent, { type: 'status.updated' }> => e.type === 'status.updated')
+      .map((e) => e.status);
+    expect(statuses).toEqual([
+      '已连接 VPS Claude，正在发送上下文...',
+      '已载入 66.6k 上下文，等待模型响应...',
+      '模型深度思考中（服务端隐式推理）...',
+      '正在构造工具调用：读取工作区文件...',
+    ]);
+
+    const launch = buildRemoteClaudeLaunch({
+      profile: {
+        id: 'v1',
+        name: 'vps',
+        host: '1.2.3.4',
+        port: 22,
+        username: 'root',
+        authMethod: 'key',
+      },
+      request: {
+        runId: 'r-eph',
+        workspaceId: 'w1',
+        taskId: 't1',
+        provider: 'claude-vps',
+        permission: 'read-only',
+        sessionStrategy: 'fresh',
+        noSessionPersistence: true,
+        userMessage: 'quick sync',
+        contextPack: { taskId: 't1', items: [], totalEstimatedTokens: 0, renderedPromptPrefix: '' },
+        requireStructuredHandoff: false,
+      },
+      remotePort: 45000,
+      token: 'tok',
+      relaySource: '',
+      hostSource: '',
+      prompt: 'hi',
+      systemAppend: '',
+    });
+    const parsed = JSON.parse(launch.stdinJson) as { args: string[] };
+    expect(parsed.args).toContain('--no-session-persistence');
+    expect(parsed.args).not.toContain('--session-id');
+    expect(parsed.args).not.toContain('--resume');
+  });
+
   it('disables unrequested local Codex MCP servers by default and enables them on demand', () => {
     const configNames = ['node_repl', 'matlab', 'solidworks'];
     expect(computeCodexDisabledMcpNames(configNames, [])).toEqual(['node_repl', 'matlab', 'solidworks']);

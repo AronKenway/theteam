@@ -45,6 +45,7 @@ import {
   getSupportedEfforts,
 } from '../lib/modelCatalog';
 import { AgentAvatar, GROUP_MEMBERS, USER_AVATAR_PRESETS, type MemberConfig } from './MemberAvatars';
+import { VpsSetupPanel } from './VpsSetupPanel';
 
 export type PrismThemeId = 'obsidian' | 'warm-dark' | 'daylight' | 'alabaster';
 export type SettingsTabId = 'appearance' | 'profile' | 'models' | 'mcp' | 'skills';
@@ -91,6 +92,8 @@ interface SettingsModalProps {
   onSaveUserProfile: (patch: Partial<UserProfile>) => Promise<UserProfile>;
   onToggleStorageMode?: () => Promise<void>;
   onBindVps?: (vpsProfileId: string) => Promise<void>;
+  onOpenVpsBrowser?: (profile: VpsProfile) => Promise<void>;
+  onStartClaudeLogin?: (profile: VpsProfile) => Promise<void>;
   onRefresh: () => Promise<void>;
 }
 
@@ -168,6 +171,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onSaveUserProfile,
   onToggleStorageMode,
   onBindVps,
+  onOpenVpsBrowser,
+  onStartClaudeLogin,
   onRefresh,
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTabId>('appearance');
@@ -248,7 +253,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [username, setUsername] = useState('root');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
-  const [runAsUser, setRunAsUser] = useState('claudeweb');
+  const [runAsUser, setRunAsUser] = useState('');
   const [claudeBinPath, setClaudeBinPath] = useState('claude');
   const [saving, setSaving] = useState(false);
   const [rotatingKeyId, setRotatingKeyId] = useState<string | null>(null);
@@ -380,7 +385,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setUsername('root');
     setPassword('');
     setShowPassword(false);
-    setRunAsUser('claudeweb');
+    setRunAsUser('');
     setClaudeBinPath('claude');
     setError(null);
   };
@@ -649,12 +654,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                   </div>
                   <div className="space-y-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4">
-                    {/* Font Size */}
+                    {/* Font Size & Global UI Scale */}
                     <div className="space-y-2">
-                      <div className="text-[11px] font-medium text-[var(--text-secondary)]">字号大小</div>
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                          全局界面与字号缩放（联动侧边栏与正文）
+                        </span>
+                        <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                          {Math.round((chatFontSize / 15) * 100)}% · Ctrl +/-/0
+                        </span>
+                      </div>
                       <div className="flex flex-wrap items-center gap-2">
                         {FONT_SIZE_PRESETS.map((p) => {
                           const active = chatFontSize === p.px;
+                          const pct = Math.round((p.px / 15) * 100);
                           return (
                             <button
                               key={p.px}
@@ -666,7 +679,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                   : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 text-[var(--text-secondary)] hover:border-[var(--border-strong)]'
                               }`}
                             >
-                              {p.label} ({p.px}px)
+                              {p.label} ({pct}%)
                             </button>
                           );
                         })}
@@ -1326,77 +1339,88 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       {profiles.map((p) => (
                         <div
                           key={p.id}
-                          className={`flex items-center justify-between rounded-xl border px-4 py-3 text-xs transition ${
+                          className={`rounded-xl border px-4 py-3 text-xs transition ${
                             editingId === p.id
                               ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
                               : 'border-[var(--border-subtle)] bg-[var(--bg-card)]'
                           }`}
                         >
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-2">
-                              <span className="font-semibold">{p.name}</span>
-                              {p.authMethod === 'key' && p.privateKeyPath ? (
-                                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-400">
-                                  <KeyRound className="h-2.5 w-2.5" />
-                                  Ed25519 密钥免密
-                                </span>
-                              ) : p.hasPassword ? (
-                                <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-400">
-                                  <KeyRound className="h-2.5 w-2.5" />
-                                  密码认证（可一键升级密钥）
-                                </span>
-                              ) : (
-                                <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] text-amber-400">
-                                  未设置凭据
-                                </span>
+                          <div className="flex items-center justify-between">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-2">
+                                <span className="font-semibold">{p.name}</span>
+                                {p.authMethod === 'key' && p.privateKeyPath ? (
+                                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-400">
+                                    <KeyRound className="h-2.5 w-2.5" />
+                                    Ed25519 密钥免密
+                                  </span>
+                                ) : p.hasPassword ? (
+                                  <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-400">
+                                    <KeyRound className="h-2.5 w-2.5" />
+                                    密码认证（可一键升级密钥）
+                                  </span>
+                                ) : (
+                                  <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] text-amber-400">
+                                    未设置凭据
+                                  </span>
+                                )}
+                              </div>
+                              <div className="mt-0.5 truncate font-mono text-[var(--text-secondary)]">
+                                {p.username}@{p.host}:{p.port}
+                                {p.runAsUser ? ` · runAs: ${p.runAsUser}` : ''}
+                              </div>
+                            </div>
+                            <div className="ml-2 flex shrink-0 items-center gap-1">
+                              {p.hasPassword && (
+                                <button
+                                  type="button"
+                                  disabled={rotatingKeyId === p.id}
+                                  onClick={() => void handleRotateVpsKey(p.id)}
+                                  title={
+                                    p.authMethod === 'key'
+                                      ? '重新生成本机 Ed25519 密钥并替换 VPS 上的旧公钥'
+                                      : '自动生成本机 Ed25519 密钥并写入 VPS authorized_keys，升级为极速免密登录'
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-300 transition hover:bg-emerald-500/20 disabled:opacity-50"
+                                >
+                                  <KeyRound className="h-3 w-3" />
+                                  {rotatingKeyId === p.id
+                                    ? '升级中...'
+                                    : p.authMethod === 'key'
+                                      ? '轮换密钥'
+                                      : '升级密钥'}
+                                </button>
                               )}
-                            </div>
-                            <div className="mt-0.5 truncate font-mono text-[var(--text-secondary)]">
-                              {p.username}@{p.host}:{p.port}
-                              {p.runAsUser ? ` · runAs: ${p.runAsUser}` : ''}
-                            </div>
-                          </div>
-                          <div className="ml-2 flex shrink-0 items-center gap-1">
-                            {p.hasPassword && (
                               <button
                                 type="button"
-                                disabled={rotatingKeyId === p.id}
-                                onClick={() => void handleRotateVpsKey(p.id)}
-                                title={
-                                  p.authMethod === 'key'
-                                    ? '重新生成本机 Ed25519 密钥并替换 VPS 上的旧公钥'
-                                    : '自动生成本机 Ed25519 密钥并写入 VPS authorized_keys，升级为极速免密登录'
-                                }
-                                className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-300 transition hover:bg-emerald-500/20 disabled:opacity-50"
+                                onClick={() => startEditVps(p)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-hover)] px-2.5 py-1 text-[11px] hover:border-[var(--border-strong)]"
                               >
-                                <KeyRound className="h-3 w-3" />
-                                {rotatingKeyId === p.id
-                                  ? '升级中...'
-                                  : p.authMethod === 'key'
-                                    ? '轮换密钥'
-                                    : '升级密钥'}
+                                <Pencil className="h-3 w-3" />
+                                编辑
                               </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => startEditVps(p)}
-                              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-hover)] px-2.5 py-1 text-[11px] hover:border-[var(--border-strong)]"
-                            >
-                              <Pencil className="h-3 w-3" />
-                              编辑
-                            </button>
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                if (editingId === p.id) resetVpsForm();
-                                await daemonApi.deleteVpsProfile(p.id);
-                                await onRefresh();
-                              }}
-                              className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400"
-                            >
-                              <Trash2 className="h-4 w-4" />
-                            </button>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  if (editingId === p.id) resetVpsForm();
+                                  await daemonApi.deleteVpsProfile(p.id);
+                                  await onRefresh();
+                                }}
+                                className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400"
+                              >
+                                <Trash2 className="h-4 w-4" />
+                              </button>
+                            </div>
                           </div>
+
+                          {onOpenVpsBrowser && onStartClaudeLogin && (
+                            <VpsSetupPanel
+                              profile={p}
+                              onRefreshProfiles={onRefresh}
+                              onOpenVpsBrowser={onOpenVpsBrowser}
+                              onStartClaudeLogin={onStartClaudeLogin}
+                            />
+                          )}
                         </div>
                       ))}
                     </div>
@@ -1479,11 +1503,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         </div>
                       </label>
                       <label className="block">
-                        <span className="mb-1 block text-[var(--text-secondary)]">复用用户 (runAsUser)</span>
+                        <span className="mb-1 block text-[var(--text-secondary)]">运行用户 (runAsUser，留空自动识别)</span>
                         <input
                           value={runAsUser}
                           onChange={(e) => setRunAsUser(e.target.value)}
-                          placeholder="claudeweb"
+                          placeholder="留空自动复用或新建 theteam"
                           className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 py-1.5 font-mono outline-none focus:border-[var(--accent)]"
                         />
                       </label>

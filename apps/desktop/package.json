@@ -1,6 +1,6 @@
 {
   "name": "@theteam/desktop",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "private": true,
   "type": "module",
   "scripts": {
@@ -12,8 +12,9 @@
     "test": "vitest run --passWithNoTests"
   },
   "dependencies": {
-    "@theteam/shared": "workspace:*",
+    "@novnc/novnc": "^1.7.0",
     "@tauri-apps/api": "^2.5.0",
+    "@theteam/shared": "workspace:*",
     "katex": "^0.16.21",
     "lucide-react": "^0.487.0",
     "mermaid": "^11.6.0",

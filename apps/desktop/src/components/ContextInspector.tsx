@@ -26,6 +26,8 @@ interface ContextInspectorProps {
   onAddFile: (virtPath: string) => void;
   onRemoveFile: (virtPath: string) => void;
   onToggleGitDiff: () => void;
+  requireHandoff?: boolean;
+  onToggleRequireHandoff?: () => void;
   onRefreshPack: () => Promise<void>;
   onRedistillHandoff: () => Promise<void>;
 }
@@ -43,6 +45,8 @@ export const ContextInspector: React.FC<ContextInspectorProps> = ({
   onAddFile,
   onRemoveFile,
   onToggleGitDiff,
+  requireHandoff = true,
+  onToggleRequireHandoff,
   onRefreshPack,
   onRedistillHandoff,
 }) => {
@@ -303,6 +307,27 @@ export const ContextInspector: React.FC<ContextInspectorProps> = ({
                     Working Tree Git Diff（干净）
                   </span>
                   <span className="font-mono text-[10px]">{includeGitDiff ? 'ON' : 'OFF'}</span>
+                </button>
+              )}
+
+              {onToggleRequireHandoff && (
+                <button
+                  type="button"
+                  onClick={onToggleRequireHandoff}
+                  title="开启后，每轮末尾自动提炼结构化交接摘要写入 handoff.md，方便切换模型或 Fresh 轻装续接"
+                  className="flex w-full items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/70 px-3 py-2 text-xs text-[var(--text-secondary)] transition hover:border-[var(--border-strong)]"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    {requireHandoff ? (
+                      <CheckSquare className="h-4 w-4 shrink-0 text-emerald-400" />
+                    ) : (
+                      <Square className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
+                    )}
+                    <span>每轮自动更新交接摘要 (Handoff)</span>
+                  </span>
+                  <span className={`font-mono text-[10px] ${requireHandoff ? 'text-emerald-400' : 'text-[var(--text-muted)]'}`}>
+                    {requireHandoff ? 'ON' : 'OFF'}
+                  </span>
                 </button>
               )}
             </div>

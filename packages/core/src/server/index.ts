@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type {
   AttachmentItem,
+  BlindProposalInput,
   CreateTaskInput,
   CreateResearchNodeInput,
   CreateWorkspaceInput,
@@ -18,9 +19,11 @@ import type {
   ResolveApprovalInput,
   RoundtableInput,
   SaveVpsProfileInput,
+  SideAskInput,
   StartRunInput,
   UpdateTaskDocsInput,
   UpdateWorkspaceInput,
+  VpsProvisionOptions,
 } from '@theteam/shared';
 
 const execFileAsync = promisify(execFile);
@@ -35,6 +38,14 @@ import {
 import { normalizeStoredQuota, readAgyLocalQuota, readCodexLocalQuota } from '../runtime/quota-reader.js';
 import { sharedCodexAppServer } from '../adapters/codex-app-server.js';
 import { provisionManagedSshKey } from '../bridge/ssh-key-manager.js';
+import {
+  getLatestVpsProvisionForProfile,
+  getVpsProvisionProgress,
+  inspectVps,
+  startVpsProvisionJob,
+} from '../bridge/vps-provisioner.js';
+import { VpsBrowserManager } from '../bridge/vps-browser.js';
+import { VpsClaudeLoginManager } from '../bridge/vps-claude-login.js';
 import {
   checkForAppUpdate,
   getAppUpdateProgress,
@@ -60,6 +71,8 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
   const host = options.host ?? '127.0.0.1';
   const port = options.port ?? Number(process.env.THETEAM_PORT ?? process.env.MYHARNESS_PORT ?? 47821);
   const orchestrator = options.orchestrator ?? new HarnessOrchestrator();
+  const vpsBrowserManager = new VpsBrowserManager();
+  const vpsClaudeLoginManager = new VpsClaudeLoginManager();
   const wsClients = new Set<WebSocket>();
   let localMcpsAutoSeeded = false;
 
@@ -303,6 +316,142 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
       if (method === 'DELETE' && vpsDeleteMatch) {
         orchestrator.store.deleteVpsProfile(decodeURIComponent(vpsDeleteMatch[1]));
         return sendJson(res, 200, { ok: true });
+      }
+
+      // VPS Smart Inspection (read-only) & Idempotent One-Click Provisioning
+      const vpsInspectMatch = pathname.match(/^\/api\/vps-profiles\/([^/]+)\/inspect$/);
+      if (method === 'POST' && vpsInspectMatch) {
+        const id = decodeURIComponent(vpsInspectMatch[1]);
+        const profile = orchestrator.store.getVpsProfile(id);
+        if (!profile) return sendJson(res, 404, { error: 'VPS profile not found' });
+        const password = orchestrator.store.getVpsProfilePassword(id);
+        const inspection = await inspectVps(profile, password);
+        return sendJson(res, 200, { inspection });
+      }
+
+      const vpsProvisionMatch = pathname.match(/^\/api\/vps-profiles\/([^/]+)\/provision$/);
+      if (method === 'POST' && vpsProvisionMatch) {
+        const id = decodeURIComponent(vpsProvisionMatch[1]);
+        const profile = orchestrator.store.getVpsProfile(id);
+        if (!profile) return sendJson(res, 404, { error: 'VPS profile not found' });
+        const password = orchestrator.store.getVpsProfilePassword(id);
+        const body = await readJsonBody<VpsProvisionOptions>(req);
+        const progress = startVpsProvisionJob({
+          profile,
+          password,
+          options: body,
+          onAdoptRunAsUser: (runAsUser) => {
+            orchestrator.store.saveVpsProfile({
+              id: profile.id,
+              name: profile.name,
+              host: profile.host,
+              port: profile.port,
+              username: profile.username,
+              authMethod: profile.authMethod,
+              privateKeyPath: profile.privateKeyPath,
+              runAsUser,
+              claudeBinPath: profile.claudeBinPath,
+            });
+          },
+        });
+        return sendJson(res, 202, { progress });
+      }
+
+      const vpsProvisionStatusMatch = pathname.match(/^\/api\/vps-provision\/([^/]+)$/);
+      if (method === 'GET' && vpsProvisionStatusMatch) {
+        const jobId = decodeURIComponent(vpsProvisionStatusMatch[1]);
+        const progress = getVpsProvisionProgress(jobId);
+        if (!progress) return sendJson(res, 404, { error: 'Provision job not found' });
+        return sendJson(res, 200, { progress });
+      }
+
+      const vpsProvisionLatestMatch = pathname.match(/^\/api\/vps-profiles\/([^/]+)\/provision-latest$/);
+      if (method === 'GET' && vpsProvisionLatestMatch) {
+        const id = decodeURIComponent(vpsProvisionLatestMatch[1]);
+        return sendJson(res, 200, { progress: getLatestVpsProvisionForProfile(id) });
+      }
+
+      // Built-in VPS Remote Browser (human-only, SSH-tunneled Xtigervnc + Chrome/Chromium)
+      if (method === 'GET' && pathname === '/api/vps-browser/sessions') {
+        return sendJson(res, 200, { sessions: vpsBrowserManager.listSessions() });
+      }
+
+      if (method === 'POST' && pathname === '/api/vps-browser/start') {
+        const body = await readJsonBody<{
+          vpsProfileId: string;
+          url?: string;
+          width?: number;
+          height?: number;
+          restart?: boolean;
+        }>(req);
+        const profile = body.vpsProfileId ? orchestrator.store.getVpsProfile(body.vpsProfileId) : null;
+        if (!profile) return sendJson(res, 404, { error: 'VPS profile not found' });
+        const password = orchestrator.store.getVpsProfilePassword(profile.id);
+        const session = await vpsBrowserManager.startOrReuseSession({
+          profile,
+          password,
+          url: body.url,
+          width: body.width,
+          height: body.height,
+          restart: body.restart,
+        });
+        return sendJson(res, 200, { session });
+      }
+
+      const vpsBrowserUrlMatch = pathname.match(/^\/api\/vps-browser\/([^/]+)\/open-url$/);
+      if (method === 'POST' && vpsBrowserUrlMatch) {
+        const sid = decodeURIComponent(vpsBrowserUrlMatch[1]);
+        const body = await readJsonBody<{ url?: string }>(req);
+        const ok = body.url ? vpsBrowserManager.openUrl(sid, body.url) : false;
+        return sendJson(res, ok ? 200 : 404, { ok });
+      }
+
+      const vpsBrowserCloseMatch = pathname.match(/^\/api\/vps-browser\/([^/]+)\/close$/);
+      if (method === 'POST' && vpsBrowserCloseMatch) {
+        const sid = decodeURIComponent(vpsBrowserCloseMatch[1]);
+        return sendJson(res, 200, { ok: vpsBrowserManager.closeSession(sid) });
+      }
+
+      // One-Click Claude OAuth Login on VPS (auto-opens OAuth link inside built-in VPS browser)
+      const vpsLoginStartMatch = pathname.match(/^\/api\/vps-profiles\/([^/]+)\/claude-login\/start$/);
+      if (method === 'POST' && vpsLoginStartMatch) {
+        const id = decodeURIComponent(vpsLoginStartMatch[1]);
+        const profile = orchestrator.store.getVpsProfile(id);
+        if (!profile) return sendJson(res, 404, { error: 'VPS profile not found' });
+        const password = orchestrator.store.getVpsProfilePassword(id);
+        const login = vpsClaudeLoginManager.startLogin({
+          profile,
+          password,
+          onAuthUrl: (authUrl) => {
+            const existing = vpsBrowserManager.getSessionForProfile(profile.id);
+            if (existing && existing.status === 'ready') {
+              vpsBrowserManager.openUrl(existing.sessionId, authUrl);
+            }
+          },
+        });
+        return sendJson(res, 202, { login });
+      }
+
+      const vpsLoginStatusMatch = pathname.match(/^\/api\/vps-claude-login\/([^/]+)$/);
+      if (method === 'GET' && vpsLoginStatusMatch) {
+        const loginId = decodeURIComponent(vpsLoginStatusMatch[1]);
+        const login = vpsClaudeLoginManager.getState(loginId);
+        if (!login) return sendJson(res, 404, { error: 'Login session not found' });
+        return sendJson(res, 200, { login });
+      }
+
+      const vpsLoginCodeMatch = pathname.match(/^\/api\/vps-claude-login\/([^/]+)\/code$/);
+      if (method === 'POST' && vpsLoginCodeMatch) {
+        const loginId = decodeURIComponent(vpsLoginCodeMatch[1]);
+        const body = await readJsonBody<{ code?: string }>(req);
+        const ok = body.code ? vpsClaudeLoginManager.submitCode(loginId, body.code) : false;
+        return sendJson(res, ok ? 200 : 400, { ok });
+      }
+
+      const vpsLoginCancelMatch = pathname.match(/^\/api\/vps-claude-login\/([^/]+)\/cancel$/);
+      if (method === 'POST' && vpsLoginCancelMatch) {
+        const loginId = decodeURIComponent(vpsLoginCancelMatch[1]);
+        return sendJson(res, 200, { ok: vpsClaudeLoginManager.cancelLogin(loginId) });
       }
 
       // Read-only ClaudeWeb VPS Session Listing & Local Import
@@ -840,6 +989,47 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         return sendJson(res, 202, result);
       }
 
+      // Anti-Anchoring Blind Dual/Multi Proposal
+      if (method === 'POST' && pathname === '/api/runs/blind-proposal') {
+        const body = await readJsonBody<BlindProposalInput>(req);
+        const runs = await orchestrator.startBlindProposal(body);
+        return sendJson(res, 202, { runs });
+      }
+
+      // Ephemeral Isolated Side-Ask (SSE streaming, zero main-lane lock, zero session pollution)
+      if (method === 'POST' && pathname === '/api/side-ask') {
+        const body = await readJsonBody<SideAskInput>(req);
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+        });
+        const ac = new AbortController();
+        res.on('close', () => {
+          if (!res.writableEnded) ac.abort();
+        });
+        const writeSse = (payload: Record<string, unknown>) => {
+          if (!res.writableEnded) {
+            res.write(`data: ${JSON.stringify(payload)}\n\n`);
+          }
+        };
+        try {
+          const out = await orchestrator.sideAsk(body, {
+            signal: ac.signal,
+            onDelta: (delta) => writeSse({ type: 'delta', delta }),
+            onStatus: (status) => writeSse({ type: 'status', status }),
+          });
+          writeSse({ type: 'done', text: out.text });
+        } catch (err) {
+          if (!ac.signal.aborted) {
+            writeSse({ type: 'error', message: err instanceof Error ? err.message : String(err) });
+          }
+        } finally {
+          if (!res.writableEnded) res.end();
+        }
+        return;
+      }
+
       const runEventsMatch = pathname.match(/^\/api\/runs\/([^/]+)\/events$/);
       if (method === 'GET' && runEventsMatch) {
         const events = orchestrator.store.listRunEvents(decodeURIComponent(runEventsMatch[1]));
@@ -905,10 +1095,35 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
     }
   });
 
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  const wss = new WebSocketServer({ noServer: true });
+  const wssBrowser = new WebSocketServer({ noServer: true });
+
   wss.on('connection', (socket) => {
     wsClients.add(socket);
     socket.on('close', () => wsClients.delete(socket));
+  });
+
+  server.on('upgrade', (req, socket, head) => {
+    try {
+      const reqUrl = new URL(req.url || '/', `http://${host}`);
+      if (reqUrl.pathname === '/ws') {
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          wss.emit('connection', ws, req);
+        });
+        return;
+      }
+      const browserMatch = reqUrl.pathname.match(/^\/ws\/vps-browser\/([^/]+)$/);
+      if (browserMatch) {
+        const sessionId = decodeURIComponent(browserMatch[1]);
+        wssBrowser.handleUpgrade(req, socket, head, (ws) => {
+          vpsBrowserManager.attachWebSocket(sessionId, ws);
+        });
+        return;
+      }
+    } catch {
+      // fall through and destroy invalid upgrade
+    }
+    socket.destroy();
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -927,8 +1142,11 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
     close: async () => {
       orchestrator.off('event', onEvent);
       orchestrator.off('research', onResearch);
+      vpsClaudeLoginManager.closeAll();
+      vpsBrowserManager.closeAll();
       for (const client of wsClients) client.close();
       wsClients.clear();
+      await new Promise<void>((resolve) => wssBrowser.close(() => resolve()));
       await new Promise<void>((resolve) => wss.close(() => resolve()));
       await new Promise<void>((resolve) => server.close(() => resolve()));
       orchestrator.store.close();

@@ -59,4 +59,36 @@ describe('PATH-independent CLI Binary Discovery', () => {
 
     expect(resolveCliBinary('codex', env, 'win32')).toBe(customCodex);
   });
+
+  it('unwraps Windows npm codex.cmd directly to the native codex.exe to prevent flashing console windows', () => {
+    const fakeHome = makeTempDir();
+    const fakeRoaming = path.join(fakeHome, 'AppData', 'Roaming');
+    const npmDir = path.join(fakeRoaming, 'npm');
+    const codexCmd = path.join(npmDir, 'codex.cmd');
+    const nativeExe = path.join(
+      npmDir,
+      'node_modules',
+      '@openai',
+      'codex',
+      'node_modules',
+      '@openai',
+      'codex-win32-x64',
+      'vendor',
+      'x86_64-pc-windows-msvc',
+      'bin',
+      'codex.exe',
+    );
+
+    fs.mkdirSync(path.dirname(nativeExe), { recursive: true });
+    fs.writeFileSync(codexCmd, '@echo off', 'utf8');
+    fs.writeFileSync(nativeExe, 'stub', 'utf8');
+
+    const env: NodeJS.ProcessEnv = {
+      PATH: npmDir,
+      USERPROFILE: fakeHome,
+      APPDATA: fakeRoaming,
+    };
+
+    expect(resolveCliBinary('codex', env, 'win32')).toBe(nativeExe);
+  });
 });

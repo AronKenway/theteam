@@ -363,6 +363,12 @@ fn open_url_in_default_browser(url: &str) {
     }
 }
 
+#[tauri::command]
+fn set_webview_zoom(window: tauri::WebviewWindow, scale: f64) -> Result<(), String> {
+    let clamped = scale.clamp(0.8, 1.45);
+    window.set_zoom(clamped).map_err(|e| e.to_string())
+}
+
 pub fn run() {
     let port: u16 = std::env::var("MYHARNESS_PORT")
         .ok()
@@ -396,7 +402,8 @@ pub fn run() {
             open_external_path,
             reveal_in_explorer,
             pick_folder,
-            exit_app
+            exit_app,
+            set_webview_zoom
         ])
         .build(tauri::generate_context!())
         .expect("error while building MyHarness desktop app");

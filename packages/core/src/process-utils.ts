@@ -127,6 +127,52 @@ function searchInPathEnv(
 }
 
 /**
+ * On Windows, npm's `codex.cmd` launches `@openai/codex/bin/codex.js`, which spawns
+ * the native `codex.exe` WITHOUT `windowsHide: true` — causing a visible black CMD
+ * window to flash on every health probe / quota refresh / app-server startup.
+ * Resolving directly to the bundled native `codex.exe` eliminates the flash completely
+ * and avoids the intermediate `cmd.exe` + `node.exe` wrapper layers.
+ */
+function unwrapWindowsCodexNativeExe(resolvedPath: string): string {
+  if (!/(?:^|[\\/])codex\.(?:cmd|bat)$/i.test(resolvedPath)) {
+    return resolvedPath;
+  }
+  const shimDir = path.dirname(resolvedPath);
+  const archSpecs: Array<{ pkg: string; triple: string }> =
+    process.arch === 'arm64'
+      ? [
+          { pkg: 'codex-win32-arm64', triple: 'aarch64-pc-windows-msvc' },
+          { pkg: 'codex-win32-x64', triple: 'x86_64-pc-windows-msvc' },
+        ]
+      : [
+          { pkg: 'codex-win32-x64', triple: 'x86_64-pc-windows-msvc' },
+          { pkg: 'codex-win32-arm64', triple: 'aarch64-pc-windows-msvc' },
+        ];
+
+  const candidates: string[] = [];
+  for (const { pkg, triple } of archSpecs) {
+    for (const sub of ['bin', 'codex']) {
+      candidates.push(
+        path.join(shimDir, 'node_modules', '@openai', 'codex', 'node_modules', '@openai', pkg, 'vendor', triple, sub, 'codex.exe'),
+        path.join(shimDir, 'node_modules', '@openai', pkg, 'vendor', triple, sub, 'codex.exe'),
+        path.join(shimDir, 'node_modules', '@openai', 'codex', 'vendor', triple, sub, 'codex.exe'),
+      );
+    }
+  }
+
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return candidate;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return resolvedPath;
+}
+
+/**
  * Resolves a CLI binary (`codex`, `agy`, `gemini`, or an explicit path) by checking:
  * 1. Explicit env override (`THETEAM_CODEX_BIN` / `THETEAM_AGY_BIN` / `THETEAM_GEMINI_BIN`)
  * 2. Current PATH directories (preferring `.exe` over `.cmd` on Windows)
@@ -142,27 +188,27 @@ export function resolveCliBinary(
 
   // Already an explicit path (absolute or relative with separator)
   if (trimmed.includes('/') || trimmed.includes('\\')) {
-    return trimmed;
+    return platform === 'win32' ? unwrapWindowsCodexNativeExe(trimmed) : trimmed;
   }
 
   const baseName = trimmed.replace(/\.(?:exe|cmd|bat)$/i, '').toLowerCase();
   if (isKnownCliName(baseName)) {
     const override = env[ENV_OVERRIDE_KEY[baseName]]?.trim();
     if (override && fs.existsSync(override)) {
-      return override;
+      return platform === 'win32' && baseName === 'codex' ? unwrapWindowsCodexNativeExe(override) : override;
     }
   }
 
   const fromPath = searchInPathEnv(baseName, env, platform);
   if (fromPath) {
-    return fromPath;
+    return platform === 'win32' && baseName === 'codex' ? unwrapWindowsCodexNativeExe(fromPath) : fromPath;
   }
 
   if (isKnownCliName(baseName)) {
     for (const candidate of getKnownCliCandidatePaths(baseName, env, platform)) {
       try {
         if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-          return candidate;
+          return platform === 'win32' && baseName === 'codex' ? unwrapWindowsCodexNativeExe(candidate) : candidate;
         }
       } catch {
         // ignore

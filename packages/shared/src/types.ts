@@ -4,6 +4,8 @@ export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ult
 
 export type PermissionTier = 'read-only' | 'guided' | 'full-auto';
 
+export type TeamRoleMode = 'off' | 'duo' | 'trio';
+
 export interface QuotaResetCredit {
   id: string;
   resetType: string;
@@ -188,6 +190,13 @@ export interface RunRequest {
   skillInstructions?: Array<{ name: string; content: string }>;
   contextPack: ContextPack;
   requireStructuredHandoff: boolean;
+  /** Optional multi-model role division preset ('off' | 'duo' Claude×Gemini | 'trio' Claude×Gemini×Codex). */
+  teamRoleMode?: TeamRoleMode;
+  /**
+   * When true, tells adapters that support ephemeral mode (e.g. Claude CLI `--no-session-persistence`)
+   * not to persist a session transcript on disk (for one-off background syncs, peer consults, roundtables, etc.).
+   */
+  noSessionPersistence?: boolean;
   /**
    * Set when another model dispatched this run via peer_dispatch. Unless `confirmed`, the executor
    * must first check the order against `userIntent` and ask the user instead of acting if it deviates.
@@ -332,6 +341,7 @@ export type NormalizedEvent =
   | { type: 'run.cancelled'; runId: string; ts: number }
   | { type: 'text.delta'; runId: string; delta: string; ts: number }
   | { type: 'thinking.delta'; runId: string; delta: string; ts: number }
+  | { type: 'status.updated'; runId: string; status: string; ts: number }
   | { type: 'tool.started'; runId: string; callId: string; toolName: string; inputSummary: string; ts: number }
   | { type: 'tool.finished'; runId: string; callId: string; ok: boolean; outputSummary: string; durationMs: number; ts: number }
   | { type: 'approval.required'; runId: string; request: ApprovalRequest; ts: number }
@@ -368,4 +378,96 @@ export interface UserProfile {
   /** Optional locally uploaded avatar encoded as a compact data URL (never sent to models). */
   avatarDataUrl?: string;
   updatedAt?: string;
+}
+
+export interface VpsExistingClaudeUser {
+  username: string;
+  claudeBin: string;
+  claudeVersion?: string;
+  loggedIn: boolean;
+}
+
+export interface VpsInspectionResult {
+  ok: boolean;
+  osName: string;
+  osId: string;
+  osVersion: string;
+  arch: string;
+  supported: boolean;
+  sshUser: string;
+  isRoot: boolean;
+  memTotalMb: number;
+  swapTotalMb: number;
+  recommendedRunAsUser: string;
+  existingClaudeUsers: VpsExistingClaudeUser[];
+  checks: {
+    runAsUserExists: boolean;
+    python3: { ok: boolean; path?: string };
+    allowTcpForwarding: { ok: boolean; detail: string };
+    swap: { ok: boolean; totalMb: number; needed: boolean };
+    claudeCli: { ok: boolean; path?: string; version?: string; loggedIn: boolean; runAsUser: string };
+    browser: {
+      ok: boolean;
+      vncPath?: string;
+      openboxPath?: string;
+      browserPath?: string;
+      xclipPath?: string;
+      hasCjkFont: boolean;
+      missingItems: string[];
+    };
+  };
+  error?: string;
+}
+
+export interface VpsProvisionStep {
+  id: string;
+  label: string;
+  status: 'pending' | 'running' | 'done' | 'skipped' | 'error';
+  detail?: string;
+}
+
+export interface VpsProvisionOptions {
+  installBase?: boolean;
+  installBrowser?: boolean;
+  runAsUser?: string;
+}
+
+export interface VpsProvisionProgress {
+  jobId: string;
+  vpsProfileId: string;
+  status: 'running' | 'completed' | 'error';
+  currentStep: string;
+  steps: VpsProvisionStep[];
+  logs: string[];
+  recommendedRunAsUser?: string;
+  error?: string;
+  startedAt: string;
+  finishedAt?: string;
+}
+
+export interface VpsBrowserSessionInfo {
+  sessionId: string;
+  vpsProfileId: string;
+  runAsUser: string;
+  status: 'starting' | 'ready' | 'closed' | 'error';
+  wsPath: string;
+  vncPassword: string;
+  width: number;
+  height: number;
+  initialUrl?: string;
+  error?: string;
+  startedAt: string;
+}
+
+export interface VpsClaudeLoginState {
+  loginId: string;
+  vpsProfileId: string;
+  runAsUser: string;
+  status: 'starting' | 'awaiting_browser' | 'completed' | 'error' | 'cancelled';
+  authUrl?: string;
+  needsCodeInput?: boolean;
+  message: string;
+  logs: string[];
+  startedAt: string;
+  finishedAt?: string;
 }

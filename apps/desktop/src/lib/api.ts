@@ -3,6 +3,7 @@ import type {
   ApprovalRequest,
   ArtifactItem,
   AttachmentItem,
+  BlindProposalInput,
   ConsumeResetCreditOutcome,
   ContextItem,
   ContextPack,
@@ -26,13 +27,19 @@ import type {
   RoundtableInput,
   RunRecord,
   SaveVpsProfileInput,
+  SideAskInput,
   SkillItem,
   StartRunInput,
   TaskState,
   UpdateTaskDocsInput,
   UpdateWorkspaceInput,
+  VpsBrowserSessionInfo,
+  VpsClaudeLoginState,
   VpsClaudeSessionSummary,
+  VpsInspectionResult,
   VpsProfile,
+  VpsProvisionOptions,
+  VpsProvisionProgress,
   WorkspaceConfig,
 } from '@theteam/shared';
 
@@ -177,6 +184,24 @@ export interface AppUpdateProgress {
   error?: string;
 }
 
+export async function setWebviewZoom(scale: number): Promise<void> {
+  const clamped = Math.max(0.8, Math.min(1.45, scale));
+  const tauri = (
+    window as unknown as { __TAURI__?: { core?: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } } }
+  ).__TAURI__;
+  if (typeof window !== 'undefined' && tauri?.core?.invoke) {
+    try {
+      await tauri.core.invoke('set_webview_zoom', { scale: clamped });
+      return;
+    } catch {
+      // fallback below if outside Tauri
+    }
+  }
+  if (typeof document !== 'undefined') {
+    document.documentElement.style.fontSize = `${Math.round(16 * clamped * 100) / 100}px`;
+  }
+}
+
 export async function exitDesktopApp(): Promise<void> {
   const tauri = (
     window as unknown as { __TAURI__?: { core?: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } } }
@@ -227,6 +252,59 @@ export const daemonApi = {
     ),
   deleteVpsProfile: (id: string) =>
     apiFetch<{ ok: boolean }>(`/api/vps-profiles/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  inspectVpsProfile: (id: string) =>
+    apiFetch<{ inspection: VpsInspectionResult }>(`/api/vps-profiles/${encodeURIComponent(id)}/inspect`, {
+      method: 'POST',
+    }),
+  startVpsProvision: (id: string, options: VpsProvisionOptions) =>
+    apiFetch<{ progress: VpsProvisionProgress }>(`/api/vps-profiles/${encodeURIComponent(id)}/provision`, {
+      method: 'POST',
+      body: JSON.stringify(options),
+    }),
+  getVpsProvisionProgress: (jobId: string) =>
+    apiFetch<{ progress: VpsProvisionProgress }>(`/api/vps-provision/${encodeURIComponent(jobId)}`),
+  getLatestVpsProvision: (id: string) =>
+    apiFetch<{ progress: VpsProvisionProgress | null }>(`/api/vps-profiles/${encodeURIComponent(id)}/provision-latest`),
+
+  // Built-in VPS Remote Browser
+  listVpsBrowserSessions: () => apiFetch<{ sessions: VpsBrowserSessionInfo[] }>('/api/vps-browser/sessions'),
+  startVpsBrowser: (input: {
+    vpsProfileId: string;
+    url?: string;
+    width?: number;
+    height?: number;
+    restart?: boolean;
+  }) =>
+    apiFetch<{ session: VpsBrowserSessionInfo }>('/api/vps-browser/start', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  openVpsBrowserUrl: (sessionId: string, url: string) =>
+    apiFetch<{ ok: boolean }>(`/api/vps-browser/${encodeURIComponent(sessionId)}/open-url`, {
+      method: 'POST',
+      body: JSON.stringify({ url }),
+    }),
+  closeVpsBrowser: (sessionId: string) =>
+    apiFetch<{ ok: boolean }>(`/api/vps-browser/${encodeURIComponent(sessionId)}/close`, {
+      method: 'POST',
+    }),
+
+  // One-Click Claude OAuth Login on VPS
+  startVpsClaudeLogin: (id: string) =>
+    apiFetch<{ login: VpsClaudeLoginState }>(`/api/vps-profiles/${encodeURIComponent(id)}/claude-login/start`, {
+      method: 'POST',
+    }),
+  getVpsClaudeLoginState: (loginId: string) =>
+    apiFetch<{ login: VpsClaudeLoginState }>(`/api/vps-claude-login/${encodeURIComponent(loginId)}`),
+  submitVpsClaudeLoginCode: (loginId: string, code: string) =>
+    apiFetch<{ ok: boolean }>(`/api/vps-claude-login/${encodeURIComponent(loginId)}/code`, {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    }),
+  cancelVpsClaudeLogin: (loginId: string) =>
+    apiFetch<{ ok: boolean }>(`/api/vps-claude-login/${encodeURIComponent(loginId)}/cancel`, {
+      method: 'POST',
+    }),
 
   // ClaudeWeb Read-Only VPS Session Importer
   listVpsClaudeWebSessions: (workspaceId?: string, vpsProfileId?: string) => {
@@ -491,6 +569,64 @@ export const daemonApi = {
       method: 'POST',
       body: JSON.stringify(input),
     }),
+  startBlindProposal: (input: BlindProposalInput) =>
+    apiFetch<{ runs: RunRecord[] }>('/api/runs/blind-proposal', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  streamSideAsk: async (
+    input: SideAskInput,
+    handlers: {
+      signal?: AbortSignal;
+      onDelta?: (delta: string) => void;
+      onStatus?: (status: string) => void;
+    },
+  ): Promise<string> => {
+    const base = await getDaemonUrl();
+    const resp = await fetch(`${base}/api/side-ask`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+      signal: handlers.signal,
+    });
+    if (!resp.ok || !resp.body) {
+      throw new Error(`HTTP ${resp.status}`);
+    }
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    let full = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let idx: number;
+      while ((idx = buf.indexOf('\n\n')) !== -1) {
+        const frame = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 2);
+        if (!frame.startsWith('data:')) continue;
+        const raw = frame.slice(5).trim();
+        if (!raw) continue;
+        let ev: Record<string, unknown>;
+        try {
+          ev = JSON.parse(raw) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        if (ev.type === 'delta' && typeof ev.delta === 'string') {
+          full += ev.delta;
+          handlers.onDelta?.(ev.delta);
+        } else if (ev.type === 'status' && typeof ev.status === 'string') {
+          handlers.onStatus?.(ev.status);
+        } else if (ev.type === 'done' && typeof ev.text === 'string') {
+          full = ev.text || full;
+        } else if (ev.type === 'error') {
+          throw new Error(String(ev.message ?? '侧边问执行失败'));
+        }
+      }
+    }
+    return full;
+  },
   abortRun: (runId: string) =>
     apiFetch<{ aborted: boolean }>(`/api/runs/${encodeURIComponent(runId)}/abort`, { method: 'POST' }),
   promoteQueuedRun: (runId: string, interruptActive = true) =>
