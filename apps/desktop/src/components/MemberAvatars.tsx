@@ -1,7 +1,9 @@
 import React, { useState } from 'react';
-import { Check, ChevronDown, Gauge, Loader2, Lock, RefreshCw, RotateCcw, Sparkles, Ticket } from 'lucide-react';
+import { Check, ChevronDown, Download, Gauge, Loader2, Lock, RefreshCw, RotateCcw, Sparkles, Ticket } from 'lucide-react';
 import type {
   ConsumeResetCreditOutcome,
+  LocalCliInstallResult,
+  LocalCliInstallTarget,
   ProviderHealth,
   ProviderId,
   ProviderQuota,
@@ -255,6 +257,7 @@ interface HeaderQuotaAvatarBarProps {
     provider: ProviderId,
     creditId?: string,
   ) => Promise<{ outcome: ConsumeResetCreditOutcome; quota: ProviderQuota | null }>;
+  onInstallOrUpdateCli?: (target: LocalCliInstallTarget) => Promise<LocalCliInstallResult>;
 }
 
 const ORDERED_PROVIDERS: ProviderId[] = ['claude-vps', 'gemini-local', 'codex-local'];
@@ -273,6 +276,7 @@ export const HeaderQuotaAvatarBar: React.FC<HeaderQuotaAvatarBarProps> = ({
   onUpdateMemberConfig,
   onRefreshQuotas,
   onConsumeResetCredit,
+  onInstallOrUpdateCli,
 }) => {
   const [openPopover, setOpenPopover] = useState<ProviderId | null>(null);
   const [customMode, setCustomMode] = useState<Partial<Record<ProviderId, boolean>>>({});
@@ -282,6 +286,27 @@ export const HeaderQuotaAvatarBar: React.FC<HeaderQuotaAvatarBarProps> = ({
   const [creditFeedback, setCreditFeedback] = useState<
     Partial<Record<ProviderId, { tone: 'success' | 'warn' | 'error'; text: string }>>
   >({});
+  const [updatingCliTarget, setUpdatingCliTarget] = useState<LocalCliInstallTarget | null>(null);
+  const [cliFeedback, setCliFeedback] = useState<
+    Partial<Record<ProviderId, { ok: boolean; text: string }>>
+  >({});
+
+  const handleInstallOrUpdateCli = async (pid: ProviderId, target: LocalCliInstallTarget) => {
+    if (!onInstallOrUpdateCli || updatingCliTarget) return;
+    setUpdatingCliTarget(target);
+    setCliFeedback((prev) => ({ ...prev, [pid]: undefined }));
+    try {
+      const res = await onInstallOrUpdateCli(target);
+      setCliFeedback((prev) => ({ ...prev, [pid]: { ok: res.ok, text: res.message } }));
+    } catch (err) {
+      setCliFeedback((prev) => ({
+        ...prev,
+        [pid]: { ok: false, text: err instanceof Error ? err.message : '安装/更新失败' },
+      }));
+    } finally {
+      setUpdatingCliTarget(null);
+    }
+  };
 
   const closePopover = () => {
     setOpenPopover(null);
@@ -480,6 +505,73 @@ export const HeaderQuotaAvatarBar: React.FC<HeaderQuotaAvatarBarProps> = ({
                         {isSelected ? '当前对话中' : '@他发言'}
                       </button>
                     </div>
+
+                    {/* 1-Click Local CLI Install / Update for Gemini (agy) & Codex */}
+                    {onInstallOrUpdateCli && (pid === 'gemini-local' || pid === 'codex-local') && (() => {
+                      const cliTarget: LocalCliInstallTarget = pid === 'gemini-local' ? 'agy' : 'codex';
+                      const isMissing = !health?.available;
+                      const busy = updatingCliTarget === cliTarget;
+                      const fb = cliFeedback[pid];
+                      return (
+                        <div
+                          className={`mt-2.5 rounded-xl border px-3 py-2 ${
+                            isMissing
+                              ? 'border-amber-400/45 bg-amber-500/12'
+                              : 'border-[var(--border-subtle)] bg-[var(--bg-hover)]/60'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span
+                              className={`text-[10.5px] leading-snug ${
+                                isMissing ? 'text-amber-200' : 'text-[var(--text-muted)]'
+                              }`}
+                            >
+                              {isMissing
+                                ? pid === 'gemini-local'
+                                  ? '缺少 agy 命令行工具（桌面版不含 CLI）'
+                                  : '未检测到本地 Codex CLI'
+                                : pid === 'codex-local'
+                                  ? '模型报错时建议升级至最新 Codex CLI'
+                                  : '保持 Antigravity CLI (agy) 最新'}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={Boolean(updatingCliTarget)}
+                              onClick={() => void handleInstallOrUpdateCli(pid, cliTarget)}
+                              className={`inline-flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1 text-[10.5px] font-medium transition disabled:opacity-50 ${
+                                isMissing
+                                  ? 'bg-amber-500 text-black hover:bg-amber-400'
+                                  : 'border border-[var(--border-strong)] bg-[var(--bg-card)] text-[var(--text-primary)] hover:border-[var(--accent)]'
+                              }`}
+                            >
+                              {busy ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <Download className="h-3 w-3" />
+                              )}
+                              <span>
+                                {busy
+                                  ? isMissing
+                                    ? '安装中...'
+                                    : '更新中...'
+                                  : isMissing
+                                    ? `一键安装 ${cliTarget}`
+                                    : `更新 ${cliTarget}`}
+                              </span>
+                            </button>
+                          </div>
+                          {fb && (
+                            <div
+                              className={`mt-1.5 text-[10px] leading-relaxed ${
+                                fb.ok ? 'text-emerald-400' : 'text-rose-300'
+                              }`}
+                            >
+                              {fb.text}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
 
                     {/* Quota Details */}
                     <div className="mt-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-hover)] p-3">

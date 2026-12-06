@@ -2,7 +2,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { resolveCliBinary } from '../src/process-utils.js';
+import {
+  clearPreferredCliCaches,
+  collectAllCliCandidates,
+  compareSemver,
+  parseSemverTuple,
+  resolveCliBinary,
+} from '../src/process-utils.js';
 
 const tempDirs: string[] = [];
 
@@ -90,5 +96,45 @@ describe('PATH-independent CLI Binary Discovery', () => {
     };
 
     expect(resolveCliBinary('codex', env, 'win32')).toBe(nativeExe);
+  });
+
+  it('parses and compares CLI semver strings accurately so newer Codex binaries beat older npm versions', () => {
+    expect(parseSemverTuple('codex-cli 0.172.0')).toEqual([0, 172, 0]);
+    expect(parseSemverTuple('v0.104.2-alpha.1')).toEqual([0, 104, 2]);
+    expect(parseSemverTuple('unknown')).toBeNull();
+
+    expect(compareSemver('codex-cli 0.172.0', 'codex-cli 0.104.0')).toBeGreaterThan(0);
+    expect(compareSemver('0.98.0', '0.172.0')).toBeLessThan(0);
+    expect(compareSemver('1.5.25', '1.5.25')).toBe(0);
+    expect(compareSemver('0.172.0', undefined)).toBeGreaterThan(0);
+    expect(compareSemver(undefined, '0.172.0')).toBeLessThan(0);
+  });
+
+  it('collects multiple distinct Codex installation candidates across PATH and Codex Desktop', () => {
+    clearPreferredCliCaches();
+    const fakeHome = makeTempDir();
+    const fakeLocal = path.join(fakeHome, 'AppData', 'Local');
+    const fakeRoaming = path.join(fakeHome, 'AppData', 'Roaming');
+    const npmDir = path.join(fakeRoaming, 'npm');
+
+    const desktopCodex = path.join(fakeLocal, 'OpenAI', 'Codex', 'bin', 'codex.exe');
+    const npmCodex = path.join(npmDir, 'codex.cmd');
+    for (const f of [desktopCodex, npmCodex]) {
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, 'stub', 'utf8');
+    }
+
+    const env: NodeJS.ProcessEnv = {
+      PATH: npmDir,
+      USERPROFILE: fakeHome,
+      HOME: fakeHome,
+      LOCALAPPDATA: fakeLocal,
+      APPDATA: fakeRoaming,
+    };
+
+    const candidates = collectAllCliCandidates('codex', env, 'win32');
+    expect(candidates).toContain(npmCodex);
+    expect(candidates).toContain(desktopCodex);
+    expect(new Set(candidates.map((p) => p.toLowerCase())).size).toBe(candidates.length);
   });
 });

@@ -1,0 +1,1402 @@
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import zlib from 'node:zlib';
+import type {
+  ComputeDeployBundle,
+  ComputeGpuMetric,
+  ComputeJobLogsResult,
+  ComputeJobRecord,
+  ComputeNode,
+  ComputeNodeMetrics,
+  ComputePolicy,
+  ComputeRelayProvisionResult,
+  ComputeSyncPullResult,
+  ComputeSyncPushResult,
+  ProviderId,
+  RunComputeJobInput,
+  VpsProfile,
+} from '@theteam/shared';
+import { killProcessTree } from '../process-utils.js';
+import type { HarnessStore } from '../storage/workspace-store.js';
+import { buildSshBaseArgs, buildSshEnv } from './ssh-relay.js';
+
+const execFileAsync = promisify(execFile);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+function loadComputeAgentSource(): string {
+  const candidates = [
+    path.join(__dirname, 'compute-agent.py'),
+    path.join(__dirname, '../../src/bridge/compute-agent.py'),
+    path.join(__dirname, 'bridge/compute-agent.py'),
+    path.join(process.cwd(), 'packages/core/src/bridge/compute-agent.py'),
+  ];
+  for (const cand of candidates) {
+    if (fs.existsSync(cand)) {
+      return fs.readFileSync(cand, 'utf8');
+    }
+  }
+  throw new Error('Missing compute-agent.py asset in core bundle');
+}
+
+function pickFreeLocalPort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      if (!addr || typeof addr === 'string') {
+        srv.close(() => reject(new Error('Failed to allocate local port')));
+        return;
+      }
+      const { port } = addr;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+async function waitForLocalTcpPort(port: number, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const ok = await new Promise<boolean>((resolve) => {
+      const sock = net.createConnection({ host: '127.0.0.1', port });
+      const done = (v: boolean) => {
+        sock.removeAllListeners();
+        sock.destroy();
+        resolve(v);
+      };
+      sock.setTimeout(350);
+      sock.once('connect', () => done(true));
+      sock.once('error', () => done(false));
+      sock.once('timeout', () => done(false));
+    });
+    if (ok) return true;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  return false;
+}
+
+function runSshWithStdin(params: {
+  profile: VpsProfile;
+  password: string | null;
+  remoteCommand: string;
+  stdinText?: string;
+  timeoutMs: number;
+}): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  const sshArgs = buildSshBaseArgs(params.profile);
+  const sshEnv = buildSshEnv(params.profile, params.password);
+  return new Promise((resolve, reject) => {
+    const child = spawn('ssh', [...sshArgs, params.remoteCommand], {
+      env: sshEnv,
+      stdio: [params.stdinText !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let out = '';
+    let err = '';
+    const timer = setTimeout(() => {
+      killProcessTree(child);
+      reject(new Error(`VPS SSH 操作超时 (${Math.round(params.timeoutMs / 1000)}s)`));
+    }, params.timeoutMs);
+
+    if (params.stdinText !== undefined && child.stdin) {
+      child.stdin.write(params.stdinText, 'utf8');
+      child.stdin.end();
+    }
+    child.stdout?.on('data', (d: Buffer) => {
+      out += d.toString('utf8');
+    });
+    child.stderr?.on('data', (d: Buffer) => {
+      err += d.toString('utf8');
+    });
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ stdout: out, stderr: err, exitCode: code ?? 1 });
+    });
+  });
+}
+
+function httpJsonRequest<T>(params: {
+  host: string;
+  port: number;
+  method: 'GET' | 'POST';
+  urlPath: string;
+  token: string;
+  body?: unknown;
+  timeoutMs: number;
+}): Promise<{ status: number; data: T }> {
+  return new Promise((resolve, reject) => {
+    const payload = params.body !== undefined ? Buffer.from(JSON.stringify(params.body), 'utf8') : null;
+    const req = http.request(
+      {
+        hostname: params.host,
+        port: params.port,
+        path: params.urlPath,
+        method: params.method,
+        headers: {
+          Authorization: `Bearer ${params.token}`,
+          Accept: 'application/json',
+          ...(payload
+            ? {
+                'Content-Type': 'application/json; charset=utf-8',
+                'Content-Length': String(payload.length),
+              }
+            : {}),
+        },
+        timeout: params.timeoutMs,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          const status = res.statusCode ?? 0;
+          try {
+            const parsed = JSON.parse(text || '{}') as T;
+            resolve({ status, data: parsed });
+          } catch {
+            reject(new Error(`Agent 返回非 JSON 响应 (HTTP ${status}): ${text.slice(0, 200)}`));
+          }
+        });
+      },
+    );
+    req.on('timeout', () => {
+      req.destroy(new Error(`连接算力节点超时 (${params.timeoutMs}ms)`));
+    });
+    req.on('error', reject);
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+async function queryLocalNvidiaGpus(): Promise<ComputeGpuMetric[]> {
+  try {
+    const { stdout } = await execFileAsync(
+      'nvidia-smi',
+      [
+        '--query-gpu=index,name,memory.used,memory.total,utilization.gpu,temperature.gpu,driver_version',
+        '--format=csv,noheader,nounits',
+      ],
+      { timeout: 4000, windowsHide: true },
+    );
+    const gpus: ComputeGpuMetric[] = [];
+    for (const rawLine of stdout.split(/\r?\n/)) {
+      const parts = rawLine.split(',').map((s) => s.trim());
+      if (parts.length < 5) continue;
+      const index = Number(parts[0]);
+      const memoryUsedMiB = Math.round(Number(parts[2]));
+      const memoryTotalMiB = Math.round(Number(parts[3]));
+      const utilizationPct = Math.round(Number(parts[4]));
+      if (!Number.isFinite(index) || !Number.isFinite(memoryTotalMiB)) continue;
+      gpus.push({
+        index,
+        name: parts[1],
+        memoryUsedMiB,
+        memoryTotalMiB,
+        utilizationPct: Number.isFinite(utilizationPct) ? utilizationPct : 0,
+        temperatureC: parts[5] && Number.isFinite(Number(parts[5])) ? Math.round(Number(parts[5])) : undefined,
+        driverVersion: parts[6] || undefined,
+      });
+    }
+    return gpus;
+  } catch {
+    return [];
+  }
+}
+
+async function probeLocalRuntimes(): Promise<ComputeNodeMetrics['runtimes']> {
+  const runtimes: ComputeNodeMetrics['runtimes'] = {
+    node: `${process.version} (${process.execPath})`,
+  };
+  const whereBin = process.platform === 'win32' ? 'where.exe' : 'which';
+  const tryCmd = async (bin: string, args: string[]): Promise<string | undefined> => {
+    try {
+      const { stdout, stderr } = await execFileAsync(bin, args, { timeout: 2500, windowsHide: true });
+      return (stdout || stderr).trim().split(/\r?\n/)[0]?.trim() || undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const [pyVer, matlabPath] = await Promise.all([
+    tryCmd(process.platform === 'win32' ? 'python' : 'python3', ['--version']),
+    tryCmd(whereBin, ['matlab']),
+  ]);
+  if (pyVer) runtimes.python = pyVer;
+  if (matlabPath) runtimes.matlab = matlabPath;
+  return runtimes;
+}
+
+/**
+ * Generates an Ed25519 keypair in an ephemeral temp directory and returns PEM + pub line,
+ * leaving zero key files behind on disk (the private key is encrypted inside SQLite).
+ */
+async function generateEphemeralEd25519KeyPair(comment: string): Promise<{
+  privateKeyPem: string;
+  publicKeyLine: string;
+  fingerprint?: string;
+}> {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'theteam-compute-key-'));
+  const keyPath = path.join(tmpDir, 'id_ed25519');
+  const pubPath = `${keyPath}.pub`;
+  try {
+    const keygenBin = process.platform === 'win32' ? 'ssh-keygen.exe' : 'ssh-keygen';
+    await execFileAsync(keygenBin, ['-t', 'ed25519', '-N', '', '-C', comment, '-f', keyPath, '-q'], {
+      timeout: 15_000,
+      windowsHide: true,
+    });
+    const privateKeyPem = fs.readFileSync(keyPath, 'utf8');
+    const publicKeyLine = fs.readFileSync(pubPath, 'utf8').trim();
+    if (!publicKeyLine.startsWith('ssh-ed25519 ')) {
+      throw new Error('生成的 Ed25519 公钥格式无效');
+    }
+    let fingerprint: string | undefined;
+    try {
+      const { stdout } = await execFileAsync(keygenBin, ['-lf', pubPath], {
+        timeout: 5_000,
+        windowsHide: true,
+      });
+      fingerprint = stdout.trim().split(/\s+/)[1];
+    } catch {
+      // optional
+    }
+    return { privateKeyPem, publicKeyLine, fingerprint };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Builds an idempotent, strictly isolated VPS setup script that creates a nologin
+ * SSH-forwarding-only account (`theteam-tunnel`) completely separate from `claudeweb`.
+ * The authorized_keys entry restricts the compute host key to ONLY binding loopback
+ * `127.0.0.1:<relayPort>` — zero shell access, zero PTY, zero access to Claude files.
+ */
+export function buildVpsRelayProvisionScript(params: {
+  tunnelUser: string;
+  relayPort: number;
+  nodeId: string;
+}): string {
+  const safeUser = params.tunnelUser.replace(/[^a-zA-Z0-9_-]/g, '') || 'theteam-tunnel';
+  const safeTag = params.nodeId.replace(/[^a-zA-Z0-9_-]/g, '') || 'node';
+  const marker = `theteam-compute:${safeTag}`;
+  const port = Math.round(params.relayPort);
+
+  return [
+    'set -e',
+    'KEY=$(cat)',
+    '[ -n "$KEY" ] || { echo "EMPTY_KEY" >&2; exit 2; }',
+    `TUSER="${safeUser}"`,
+    'if ! id -u "$TUSER" >/dev/null 2>&1; then',
+    '  NOLOGIN=$(command -v nologin || echo /usr/sbin/nologin)',
+    '  [ -x "$NOLOGIN" ] || NOLOGIN=/bin/false',
+    '  if command -v useradd >/dev/null 2>&1; then',
+    '    useradd -m -s "$NOLOGIN" "$TUSER"',
+    '  else',
+    '    adduser --disabled-password --gecos "" --shell "$NOLOGIN" "$TUSER"',
+    '  fi',
+    'fi',
+    '# Debian/Ubuntu useradd leaves account locked ("!") in /etc/shadow, which makes OpenSSH reject pubkey auth.',
+    '# Setting password hash to "*" keeps password login disabled while allowing SSH key authentication.',
+    'if command -v usermod >/dev/null 2>&1; then',
+    '  usermod -p "*" "$TUSER" 2>/dev/null || true',
+    'fi',
+    'THOME=$(getent passwd "$TUSER" | cut -d: -f6)',
+    '[ -n "$THOME" ] || THOME="/home/$TUSER"',
+    'chmod 755 "$THOME" 2>/dev/null || true',
+    'mkdir -p "$THOME/.ssh"',
+    'chmod 700 "$THOME/.ssh"',
+    'AK="$THOME/.ssh/authorized_keys"',
+    'touch "$AK"',
+    'chmod 600 "$AK"',
+    `OPTS='no-pty,no-X11-forwarding,no-agent-forwarding,permitlisten="127.0.0.1:${port}"'`,
+    `LINE="$OPTS $KEY"`,
+    `(grep -Fv "${marker}" "$AK" || true; printf '%s\\n' "$LINE") > "$AK.theteam.tmp"`,
+    'mv "$AK.theteam.tmp" "$AK"',
+    'chmod 600 "$AK"',
+    'chown -R "$TUSER:$TUSER" "$THOME/.ssh"',
+    // Ensure sshd allows loopback TCP forwarding for this isolated tunnel user without touching global config
+    'if [ -d /etc/ssh/sshd_config.d ]; then',
+    '  CONF="/etc/ssh/sshd_config.d/99-theteam-tunnel.conf"',
+    '  cat > "$CONF" <<EOF',
+    `Match User ${safeUser}`,
+    '    PubkeyAuthentication yes',
+    '    PasswordAuthentication no',
+    '    AllowTcpForwarding yes',
+    '    GatewayPorts no',
+    '    X11Forwarding no',
+    '    AllowAgentForwarding no',
+    '    PermitTTY no',
+    'EOF',
+    '  chmod 644 "$CONF"',
+    '  if sshd -t 2>/dev/null; then',
+    '    (systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || service ssh reload 2>/dev/null || service sshd reload 2>/dev/null || true)',
+    '  else',
+    '    rm -f "$CONF"',
+    '  fi',
+    'fi',
+    'echo "RELAY_PROVISION_OK"',
+  ].join('\n');
+}
+
+interface ActiveForwardTunnel {
+  nodeId: string;
+  vpsProfileId: string;
+  relayPort: number;
+  localPort: number;
+  child: ChildProcess;
+  closed: boolean;
+}
+
+const SYNC_SKIP_DIRS = new Set([
+  '.git',
+  'node_modules',
+  'dist',
+  'target',
+  '.myharness',
+  '__pycache__',
+  '.venv',
+  'venv',
+  'datasets',
+  'compute_outputs',
+  '.idea',
+  '.vscode',
+  '.next',
+]);
+
+export function computeWorkspaceSubdir(workspaceId: string, workspaceName: string): string {
+  const slug = workspaceName
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 24);
+  const shortId = workspaceId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 8) || 'default';
+  return `workspaces/${slug ? `${slug}-${shortId}` : shortId}`;
+}
+
+function sanitizeRuntimeLabel(kind: 'matlab' | 'python' | 'node', raw?: string): string | null {
+  if (!raw) return null;
+  if (kind === 'matlab') {
+    const verMatch = raw.match(/R\d{4}[ab]/i);
+    return verMatch ? `MATLAB ${verMatch[0].toUpperCase()}` : 'MATLAB';
+  }
+  if (kind === 'python') {
+    const verMatch = raw.match(/Python\s+[\d.]+/i);
+    return verMatch ? verMatch[0] : 'Python';
+  }
+  const verMatch = raw.match(/v[\d.]+/);
+  return verMatch ? `Node ${verMatch[0]}` : 'Node';
+}
+
+export class ComputeManager {
+  private readonly store: HarnessStore;
+  private readonly tunnels = new Map<string, ActiveForwardTunnel>();
+  private readonly tunnelOpenLocks = new Map<string, Promise<ActiveForwardTunnel>>();
+  private readonly metricsCache = new Map<string, { ts: number; metrics: ComputeNodeMetrics }>();
+  private localRuntimesCache: { ts: number; runtimes: ComputeNodeMetrics['runtimes'] } | null = null;
+  private lastLocalCpuSample: { idle: number; total: number } | null = null;
+
+  constructor(store: HarnessStore) {
+    this.store = store;
+  }
+
+  closeNodeTunnel(nodeId: string): void {
+    const existing = this.tunnels.get(nodeId);
+    if (!existing) return;
+    existing.closed = true;
+    this.tunnels.delete(nodeId);
+    killProcessTree(existing.child);
+  }
+
+  closeAll(): void {
+    for (const nodeId of Array.from(this.tunnels.keys())) {
+      this.closeNodeTunnel(nodeId);
+    }
+  }
+
+  private sampleLocalCpuSnapshot(): { idle: number; total: number } {
+    let idle = 0;
+    let total = 0;
+    for (const cpu of os.cpus()) {
+      idle += cpu.times.idle;
+      total += cpu.times.user + cpu.times.nice + cpu.times.sys + cpu.times.irq + cpu.times.idle;
+    }
+    return { idle, total };
+  }
+
+  private async sampleLocalCpuPercent(): Promise<number | undefined> {
+    let prev = this.lastLocalCpuSample;
+    if (!prev) {
+      prev = this.sampleLocalCpuSnapshot();
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    const next = this.sampleLocalCpuSnapshot();
+    this.lastLocalCpuSample = next;
+    const totalDelta = next.total - prev.total;
+    const idleDelta = next.idle - prev.idle;
+    if (totalDelta <= 0) return undefined;
+    return Math.max(0, Math.min(100, Math.round((1 - idleDelta / totalDelta) * 1000) / 10));
+  }
+
+  async getLocalMetrics(): Promise<ComputeNodeMetrics> {
+    const totalMemMB = Math.round(os.totalmem() / (1024 * 1024));
+    const freeMemMB = Math.round(os.freemem() / (1024 * 1024));
+    const usedMemMB = Math.max(0, totalMemMB - freeMemMB);
+
+    if (!this.localRuntimesCache || Date.now() - this.localRuntimesCache.ts > 300_000) {
+      const runtimes = await probeLocalRuntimes();
+      this.localRuntimesCache = { ts: Date.now(), runtimes };
+    }
+    const [gpus, cpuPercent] = await Promise.all([
+      queryLocalNvidiaGpus(),
+      this.sampleLocalCpuPercent(),
+    ]);
+    return {
+      nodeId: 'local',
+      name: '本机设备',
+      online: true,
+      route: 'local',
+      latencyMs: 0,
+      hostname: os.hostname(),
+      platform: `${os.type()} ${os.release()} (${os.arch()})`,
+      cpuCores: os.cpus().length,
+      cpuPercent,
+      memoryUsedMB: usedMemMB,
+      memoryTotalMB: totalMemMB,
+      gpus,
+      runtimes: this.localRuntimesCache.runtimes,
+      activeJobsCount: 0,
+      checkedAt: new Date().toISOString(),
+    };
+  }
+
+  async provisionVpsRelay(nodeId: string): Promise<ComputeRelayProvisionResult> {
+    const node = this.store.getComputeNode(nodeId);
+    if (!node) throw new Error('算力节点不存在');
+    if (node.connectionMode !== 'vps-relay') {
+      throw new Error('该节点当前为直连模式，无需配置 VPS 中继');
+    }
+    if (!node.vpsProfileId) {
+      throw new Error('请先为该算力节点选择一个 VPS 配置');
+    }
+    const vps = this.store.getVpsProfile(node.vpsProfileId);
+    if (!vps) {
+      throw new Error('关联的 VPS 配置不存在，请重新选择');
+    }
+    const vpsPassword = this.store.getVpsProfilePassword(vps.id);
+    if (vps.authMethod === 'password' && !vpsPassword) {
+      throw new Error('当前 VPS 配置尚未保存 SSH 密码');
+    }
+
+    const safeTag = node.id.replace(/[^a-zA-Z0-9_-]/g, '');
+    const comment = `theteam-compute:${safeTag}`;
+    const generated = await generateEphemeralEd25519KeyPair(comment);
+    const script = buildVpsRelayProvisionScript({
+      tunnelUser: node.tunnelUser,
+      relayPort: node.relayPort,
+      nodeId: node.id,
+    });
+    const scriptB64 = Buffer.from(script, 'utf8').toString('base64');
+    const execRes = await runSshWithStdin({
+      profile: vps,
+      password: vpsPassword,
+      remoteCommand: `sh -c 'S=$(printf "%s" "${scriptB64}" | base64 -d); eval "$S"'`,
+      stdinText: `${generated.publicKeyLine}\n`,
+      timeoutMs: 25_000,
+    });
+
+    if (execRes.exitCode !== 0 || !execRes.stdout.includes('RELAY_PROVISION_OK')) {
+      const detail = (execRes.stderr || execRes.stdout || `exit=${execRes.exitCode}`).trim().slice(0, 400);
+      throw new Error(`初始化 VPS 隔离中继账号失败：${detail}`);
+    }
+
+    this.store.saveComputeNodeTunnelKeys(node.id, {
+      privateKeyPem: generated.privateKeyPem,
+      publicKeyLine: generated.publicKeyLine,
+    });
+    this.closeNodeTunnel(node.id);
+
+    return {
+      ok: true,
+      vpsProfileId: vps.id,
+      tunnelUser: node.tunnelUser,
+      relayPort: node.relayPort,
+      publicKeyFingerprint: generated.fingerprint,
+      message: `已在 VPS (${vps.host}) 上配置好无 Shell 隔离转发账号 ${node.tunnelUser}（仅限回环端口 127.0.0.1:${node.relayPort}，与 Claude 账号完全隔离）。`,
+    };
+  }
+
+  generateDeployBundle(nodeId: string): ComputeDeployBundle {
+    const node = this.store.getComputeNode(nodeId);
+    if (!node) throw new Error('算力节点不存在');
+    const secrets = this.store.getComputeNodeSecrets(nodeId);
+    if (!secrets) throw new Error('无法读取节点认证凭据');
+
+    const vps = node.vpsProfileId ? this.store.getVpsProfile(node.vpsProfileId) : null;
+    const vpsRelayReady =
+      node.connectionMode === 'direct' || Boolean(vps && secrets.tunnelPrivateKey && node.relayProvisionedAt);
+
+    const agentSource = loadComputeAgentSource();
+    const agentGzB64 = zlib.gzipSync(Buffer.from(agentSource, 'utf8')).toString('base64');
+    const keyB64 = secrets.tunnelPrivateKey
+      ? Buffer.from(secrets.tunnelPrivateKey, 'utf8').toString('base64')
+      : '';
+    const bindHost = node.connectionMode === 'direct' || Boolean(node.directHost) ? '0.0.0.0' : '127.0.0.1';
+
+    const winWorkRoot = node.workRoot.replace(/\//g, '\\');
+    const winLines: string[] = [
+      '# ============================================================',
+      `# 奇迹小组 · The Team 算力节点一键部署脚本 (${node.name})`,
+      '# 要求：Python 3.9+（零第三方依赖），Windows 10/11 自带 ssh.exe',
+      ...(node.connectionMode === 'vps-relay' && vps
+        ? [`# VPS 隔离中继：${node.tunnelUser}@${vps.host}:${vps.port} -> 127.0.0.1:${node.relayPort}`]
+        : [`# 直连监听：${bindHost}:${node.agentPort}`]),
+      '# ============================================================',
+      '$ErrorActionPreference = "Stop"',
+      `$WorkRoot = "${winWorkRoot.replace(/"/g, '`"')}"`,
+      '$AgentDir = Join-Path $WorkRoot "agent"',
+      'New-Item -ItemType Directory -Force -Path $AgentDir | Out-Null',
+      'New-Item -ItemType Directory -Force -Path (Join-Path $WorkRoot "workspaces") | Out-Null',
+      'New-Item -ItemType Directory -Force -Path (Join-Path $WorkRoot "datasets") | Out-Null',
+      '',
+      '# 1. 释放零依赖 compute-agent.py',
+      `$AgentGzB64 = "${agentGzB64}"`,
+      '$ms = New-Object System.IO.MemoryStream(,[Convert]::FromBase64String($AgentGzB64))',
+      '$gz = New-Object System.IO.Compression.GzipStream($ms, [System.IO.Compression.CompressionMode]::Decompress)',
+      '$sr = New-Object System.IO.StreamReader($gz, [System.Text.Encoding]::UTF8)',
+      '$AgentPy = Join-Path $AgentDir "compute-agent.py"',
+      '[System.IO.File]::WriteAllText($AgentPy, $sr.ReadToEnd(), (New-Object System.Text.UTF8Encoding($false)))',
+      '$sr.Dispose(); $gz.Dispose(); $ms.Dispose()',
+      '',
+      '# 2. 写入专属随机 Bearer Token（仅当前用户可读）',
+      '$TokenFile = Join-Path $AgentDir "agent-token.txt"',
+      `[System.IO.File]::WriteAllText($TokenFile, "${secrets.authToken}", (New-Object System.Text.UTF8Encoding($false)))`,
+      'icacls $TokenFile /inheritance:r /grant:r "$($env:USERNAME):(R,W)" | Out-Null',
+    ];
+
+    const safeNodeTag = node.id.replace(/[^a-zA-Z0-9_-]/g, '') || 'node';
+    const shortTag = safeNodeTag.slice(0, 8);
+    const taskName = `TheTeamComputeAgent_${shortTag}`;
+
+    if (node.connectionMode === 'vps-relay' && vps && keyB64) {
+      winLines.push(
+        '',
+        '# 3. 写入隔离转发专用私钥到系统盘用户目录（确保 NTFS 权限被 ssh.exe 认可，不依赖 F:/D: 盘文件系统）',
+        '$KeyDir = Join-Path $env:USERPROFILE ".theteam-compute"',
+        'New-Item -ItemType Directory -Force -Path $KeyDir | Out-Null',
+        `$KeyFile = Join-Path $KeyDir "${safeNodeTag}_ed25519"`,
+        `$KeyB64 = "${keyB64}"`,
+        '[System.IO.File]::WriteAllBytes($KeyFile, [Convert]::FromBase64String($KeyB64))',
+        'icacls $KeyFile /inheritance:r /grant:r "$($env:USERNAME):(R,W)" | Out-Null',
+      );
+    }
+
+    const runnerScriptLines: string[] = [
+      '$ErrorActionPreference = "Continue"',
+      `$WorkRoot = "${winWorkRoot.replace(/"/g, '`"')}"`,
+      '$AgentDir = Join-Path $WorkRoot "agent"',
+      '$AgentPy = Join-Path $AgentDir "compute-agent.py"',
+      '$TokenFile = Join-Path $AgentDir "agent-token.txt"',
+      '$LogFile = Join-Path $AgentDir "agent-service.log"',
+      `$BindHost = "${bindHost}"`,
+      `$AgentPort = ${node.agentPort}`,
+      'function Write-AgentLog([string]$msg) {',
+      '  try {',
+      '    if ((Test-Path $LogFile) -and (Get-Item $LogFile).Length -gt 2MB) { Clear-Content $LogFile -ErrorAction SilentlyContinue }',
+      '    Add-Content -Path $LogFile -Value ("[" + (Get-Date -Format "yyyy-MM-dd HH:mm:ss") + "] " + $msg) -Encoding UTF8',
+      '  } catch {}',
+      '}',
+      '$PyBin = (Get-Command python.exe -ErrorAction SilentlyContinue).Source',
+      'if (-not $PyBin) { $PyBin = (Get-Command python -ErrorAction SilentlyContinue).Source }',
+      'if (-not $PyBin) { $PyBin = "python.exe" }',
+      '$SshBin = "$env:WINDIR\\System32\\OpenSSH\\ssh.exe"',
+      'if (-not (Test-Path $SshBin)) { $SshBin = "ssh.exe" }',
+      'function Ensure-AgentRunning([ref]$procRef) {',
+      '  if (-not $procRef.Value -or $procRef.Value.HasExited) {',
+      '    Write-AgentLog "Starting compute-agent.py on ${BindHost}:${AgentPort} (workRoot=$WorkRoot)"',
+      '    $procRef.Value = Start-Process -FilePath $PyBin -ArgumentList @("-u", $AgentPy, "--host", $BindHost, "--port", "$AgentPort", "--work-root", $WorkRoot, "--token-file", $TokenFile) -WindowStyle Hidden -PassThru',
+      '  }',
+      '}',
+      '$agentProc = $null',
+      'Ensure-AgentRunning ([ref]$agentProc)',
+    ];
+
+    if (node.connectionMode === 'vps-relay' && vps && keyB64) {
+      runnerScriptLines.push(
+        `$KeyFile = Join-Path (Join-Path $env:USERPROFILE ".theteam-compute") "${safeNodeTag}_ed25519"`,
+        'try {',
+        '  while ($true) {',
+        '    Ensure-AgentRunning ([ref]$agentProc)',
+        `    Write-AgentLog "Connecting encrypted VPS reverse tunnel -> ${vps.host}:${vps.port} (127.0.0.1:${node.relayPort})..."`,
+        `    $sshProc = Start-Process -FilePath $SshBin -ArgumentList @("-N", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=25", "-o", "ServerAliveCountMax=3", "-o", "StrictHostKeyChecking=accept-new", "-i", $KeyFile, "-p", "${vps.port}", "-R", "127.0.0.1:${node.relayPort}:127.0.0.1:${node.agentPort}", "${node.tunnelUser}@${vps.host}") -WindowStyle Hidden -PassThru`,
+        '    Wait-Process -Id $sshProc.Id -ErrorAction SilentlyContinue',
+        '    Write-AgentLog "Tunnel exited, reconnecting in 4s..."',
+        '    Start-Sleep -Seconds 4',
+        '  }',
+        '} finally {',
+        '  if ($agentProc -and -not $agentProc.HasExited) { Stop-Process -Id $agentProc.Id -Force -ErrorAction SilentlyContinue }',
+        '}',
+      );
+    } else {
+      runnerScriptLines.push(
+        'while ($true) {',
+        '  Ensure-AgentRunning ([ref]$agentProc)',
+        '  Start-Sleep -Seconds 5',
+        '}',
+      );
+    }
+
+    const uninstallScriptLines: string[] = [
+      `Unregister-ScheduledTask -TaskName "${taskName}" -Confirm:$false -ErrorAction SilentlyContinue`,
+      'Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match "compute-agent\\.py|start-compute-agent\\.ps1|theteam-tunnel" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }',
+      'Write-Host "[The Team Compute] 已停止并移除开机自启后台服务。" -ForegroundColor Yellow',
+    ];
+
+    const runnerB64 = Buffer.from(runnerScriptLines.join('\r\n'), 'utf8').toString('base64');
+    const uninstallB64 = Buffer.from(uninstallScriptLines.join('\r\n'), 'utf8').toString('base64');
+
+    winLines.push(
+      '',
+      '# 4. 停止旧实例，生成后台无窗口守护脚本、卸载脚本与开机自启计划任务',
+      `Stop-ScheduledTask -TaskName "${taskName}" -ErrorAction SilentlyContinue`,
+      'Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match "compute-agent\\.py|start-compute-agent\\.ps1" -or ($_.Name -eq "ssh.exe" -and $_.CommandLine -match "127\\.0\\.0\\.1:' +
+        String(node.relayPort) +
+        '") } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }',
+      'Start-Sleep -Milliseconds 600',
+      '$RunnerFile = Join-Path $AgentDir "start-compute-agent.ps1"',
+      `[System.IO.File]::WriteAllText($RunnerFile, [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("${runnerB64}")), (New-Object System.Text.UTF8Encoding($false)))`,
+      '$UninstallFile = Join-Path $AgentDir "uninstall-service.ps1"',
+      `[System.IO.File]::WriteAllText($UninstallFile, [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("${uninstallB64}")), (New-Object System.Text.UTF8Encoding($false)))`,
+      '$VbsFile = Join-Path $AgentDir "launch-hidden.vbs"',
+      '$VbsCode = "Set WshShell = CreateObject(""WScript.Shell"")" + "`r`n" + "WshShell.Run ""powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File """"" + $RunnerFile + """"""", 0, False"',
+      '[System.IO.File]::WriteAllText($VbsFile, $VbsCode, (New-Object System.Text.UTF8Encoding($false)))',
+      '',
+      '# 5. 注册登录自动后台启动（无黑框），并立即在后台拉起',
+      '$TaskRegistered = $false',
+      'try {',
+      '  $action = New-ScheduledTaskAction -Execute "wscript.exe" -Argument "`"$VbsFile`""',
+      '  $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME',
+      '  $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)',
+      `  Register-ScheduledTask -TaskName "${taskName}" -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null`,
+      `  Start-ScheduledTask -TaskName "${taskName}"`,
+      '  $TaskRegistered = $true',
+      '} catch {',
+      '  Start-Process -FilePath "wscript.exe" -ArgumentList "`"$VbsFile`""',
+      '}',
+      'Start-Sleep -Seconds 2',
+      'Write-Host "============================================================" -ForegroundColor Green',
+      'if ($TaskRegistered) {',
+      `  Write-Host "部署成功！已注册开机/登录后台静默自启服务 (${taskName}) 并立即启动！" -ForegroundColor Green`,
+      '} else {',
+      '  Write-Host "部署成功！已在后台无窗口模式启动（未注册计划任务，可能缺少权限）。" -ForegroundColor Green',
+      '}',
+      'Write-Host "你现在可以直接关掉这个 PowerShell 窗口和 ToDesk，回到奇迹小组随时直连！" -ForegroundColor Cyan',
+      'Write-Host "运行日志：$AgentDir\\agent-service.log" -ForegroundColor Gray',
+      'Write-Host "如需停用卸载：powershell -ExecutionPolicy Bypass -File `"$UninstallFile`"" -ForegroundColor Gray',
+      'Write-Host "============================================================" -ForegroundColor Green',
+    );
+
+    const posixWorkRoot = node.workRoot.replace(/\\/g, '/');
+    const posixLines: string[] = [
+      '#!/usr/bin/env bash',
+      'set -euo pipefail',
+      `# 奇迹小组 · The Team 算力节点后台常驻部署脚本 (${node.name})`,
+      `WORK_ROOT="${posixWorkRoot.replace(/"/g, '\\"')}"`,
+      'WORK_ROOT="${WORK_ROOT/#\\~/$HOME}"',
+      'AGENT_DIR="$WORK_ROOT/agent"',
+      'mkdir -p "$AGENT_DIR" "$WORK_ROOT/workspaces" "$WORK_ROOT/datasets"',
+      `echo "${agentGzB64}" | base64 -d | gunzip > "$AGENT_DIR/compute-agent.py"`,
+      'chmod +x "$AGENT_DIR/compute-agent.py"',
+      `printf '%s' "${secrets.authToken}" > "$AGENT_DIR/agent-token.txt"`,
+      'chmod 600 "$AGENT_DIR/agent-token.txt"',
+    ];
+    if (node.connectionMode === 'vps-relay' && vps && keyB64) {
+      posixLines.push(
+        `echo "${keyB64}" | base64 -d > "$AGENT_DIR/tunnel_ed25519"`,
+        'chmod 600 "$AGENT_DIR/tunnel_ed25519"',
+        'cat > "$AGENT_DIR/run-daemon.sh" <<\'THETEAM_DAEMON_EOF\'',
+        '#!/usr/bin/env bash',
+        `WORK_ROOT="${posixWorkRoot.replace(/"/g, '\\"')}"`,
+        'WORK_ROOT="${WORK_ROOT/#\\~/$HOME}"',
+        'AGENT_DIR="$WORK_ROOT/agent"',
+        `python3 -u "$AGENT_DIR/compute-agent.py" --host "${bindHost}" --port ${node.agentPort} --work-root "$WORK_ROOT" --token-file "$AGENT_DIR/agent-token.txt" &`,
+        'AGENT_PID=$!',
+        'trap "kill $AGENT_PID 2>/dev/null || true" EXIT INT TERM',
+        'while kill -0 "$AGENT_PID" 2>/dev/null; do',
+        `  ssh -N -o BatchMode=yes -o IdentitiesOnly=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=25 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=accept-new -i "$AGENT_DIR/tunnel_ed25519" -p ${vps.port} -R 127.0.0.1:${node.relayPort}:127.0.0.1:${node.agentPort} ${node.tunnelUser}@${vps.host} || true`,
+        '  sleep 4',
+        'done',
+        'THETEAM_DAEMON_EOF',
+        'chmod +x "$AGENT_DIR/run-daemon.sh"',
+        'pkill -f "$AGENT_DIR/run-daemon.sh" 2>/dev/null || true',
+        'pkill -f "$AGENT_DIR/compute-agent.py" 2>/dev/null || true',
+        'nohup "$AGENT_DIR/run-daemon.sh" > "$AGENT_DIR/agent-service.log" 2>&1 < /dev/null &',
+        'echo "部署成功！已在后台守护运行，可直接关闭终端。日志：$AGENT_DIR/agent-service.log"',
+      );
+    } else {
+      posixLines.push(
+        'pkill -f "$AGENT_DIR/compute-agent.py" 2>/dev/null || true',
+        `nohup python3 -u "$AGENT_DIR/compute-agent.py" --host "${bindHost}" --port ${node.agentPort} --work-root "$WORK_ROOT" --token-file "$AGENT_DIR/agent-token.txt" > "$AGENT_DIR/agent-service.log" 2>&1 < /dev/null &`,
+        'echo "部署成功！已在后台守护运行，可直接关闭终端。日志：$AGENT_DIR/agent-service.log"',
+      );
+    }
+
+    const notes: string[] = [];
+    if (node.connectionMode === 'vps-relay') {
+      if (!vps) {
+        notes.push('请先为该算力节点绑定一个 VPS，然后点击「一键初始化 VPS 中继账号」。');
+      } else if (!vpsRelayReady) {
+        notes.push('尚未在 VPS 上初始化隔离转发账号，请先点击上方「初始化 VPS 隔离中继」按钮，再复制脚本！');
+      } else {
+        notes.push(`已就绪：脚本会自动注册后台无窗口自启服务，仅绑定 VPS (${vps.host}) 本地回环端口 127.0.0.1:${node.relayPort}；部署完即可关掉 PowerShell 和 ToDesk，永久自动在线！`);
+      }
+    } else {
+      notes.push(`直连模式：脚本会自动注册后台无窗口自启服务，部署完即可关闭终端；请确保本机可访问 ${node.directHost || '<服务器IP>'}:${node.agentPort}。`);
+    }
+    notes.push(`所有同步代码会放在 ${node.workRoot}\\workspaces，大数据集可长期放在 ${node.workRoot}\\datasets（绝不自动往回拖）。`);
+
+    return {
+      nodeId: node.id,
+      nodeName: node.name,
+      connectionMode: node.connectionMode,
+      osHint: node.osHint,
+      vpsHost: vps?.host,
+      vpsPort: vps?.port,
+      tunnelUser: node.tunnelUser,
+      relayPort: node.relayPort,
+      agentPort: node.agentPort,
+      workRoot: node.workRoot,
+      vpsRelayReady,
+      windowsInstallScript: winLines.join('\r\n'),
+      posixInstallScript: posixLines.join('\n'),
+      notes,
+    };
+  }
+
+  private async ensureRelayTunnel(node: ComputeNode): Promise<ActiveForwardTunnel> {
+    const existing = this.tunnels.get(node.id);
+    if (
+      existing &&
+      !existing.closed &&
+      existing.vpsProfileId === node.vpsProfileId &&
+      existing.relayPort === node.relayPort &&
+      existing.child.exitCode === null
+    ) {
+      return existing;
+    }
+    if (existing) {
+      this.closeNodeTunnel(node.id);
+    }
+
+    const pending = this.tunnelOpenLocks.get(node.id);
+    if (pending) return pending;
+
+    const promise = (async () => {
+      if (!node.vpsProfileId) {
+        throw new Error('算力节点未绑定 VPS 中继配置');
+      }
+      const vps = this.store.getVpsProfile(node.vpsProfileId);
+      if (!vps) {
+        throw new Error('关联的 VPS 配置不存在');
+      }
+      const password = this.store.getVpsProfilePassword(vps.id);
+      if (vps.authMethod === 'password' && !password) {
+        throw new Error('关联的 VPS 尚未保存密码');
+      }
+
+      const localPort = await pickFreeLocalPort();
+      const baseArgs = buildSshBaseArgs(vps);
+      const dashDashIdx = baseArgs.lastIndexOf('--');
+      const tunnelArgs = [
+        ...baseArgs.slice(0, dashDashIdx),
+        '-N',
+        '-L',
+        `127.0.0.1:${localPort}:127.0.0.1:${node.relayPort}`,
+        ...baseArgs.slice(dashDashIdx),
+      ];
+
+      const child = spawn('ssh', tunnelArgs, {
+        env: buildSshEnv(vps, password),
+        stdio: ['ignore', 'ignore', 'pipe'],
+        windowsHide: true,
+      });
+      const errs: string[] = [];
+      child.stderr?.on('data', (d: Buffer) => {
+        const s = d.toString('utf8').trim();
+        if (s) errs.push(s);
+      });
+
+      const entry: ActiveForwardTunnel = {
+        nodeId: node.id,
+        vpsProfileId: vps.id,
+        relayPort: node.relayPort,
+        localPort,
+        child,
+        closed: false,
+      };
+      child.once('close', () => {
+        entry.closed = true;
+        if (this.tunnels.get(node.id) === entry) {
+          this.tunnels.delete(node.id);
+        }
+      });
+
+      const ready = await waitForLocalTcpPort(localPort, 10_000);
+      if (!ready) {
+        entry.closed = true;
+        killProcessTree(child);
+        throw new Error(
+          `建立 VPS 本地转发隧道失败${errs.length ? `：${errs.slice(-3).join(' ')}` : ''}`,
+        );
+      }
+      this.tunnels.set(node.id, entry);
+      return entry;
+    })();
+
+    this.tunnelOpenLocks.set(node.id, promise);
+    try {
+      return await promise;
+    } finally {
+      this.tunnelOpenLocks.delete(node.id);
+    }
+  }
+
+  private async callNode<T>(
+    nodeId: string,
+    method: 'GET' | 'POST',
+    urlPath: string,
+    body?: unknown,
+    timeoutMs = 8_000,
+  ): Promise<{ route: 'direct' | 'vps-relay'; latencyMs: number; data: T }> {
+    const node = this.store.getComputeNode(nodeId);
+    if (!node) throw new Error('算力节点不存在');
+    const secrets = this.store.getComputeNodeSecrets(nodeId);
+    if (!secrets?.authToken) throw new Error('节点认证 Token 缺失');
+
+    // 1. Optional direct path first (fast 1.2s probe for LAN / Tailscale / public IP)
+    if (node.directHost) {
+      const t0 = Date.now();
+      try {
+        const res = await httpJsonRequest<T & { error?: string }>({
+          host: node.directHost,
+          port: node.agentPort,
+          method,
+          urlPath,
+          token: secrets.authToken,
+          body,
+          timeoutMs: node.connectionMode === 'direct' ? timeoutMs : Math.min(1500, timeoutMs),
+        });
+        if (res.status >= 200 && res.status < 300) {
+          return { route: 'direct', latencyMs: Date.now() - t0, data: res.data };
+        }
+        if (res.status === 401) {
+          throw new Error('算力机认证 Token 不匹配（HTTP 401）');
+        }
+        if (node.connectionMode === 'direct') {
+          throw new Error(res.data?.error || `算力机返回 HTTP ${res.status}`);
+        }
+      } catch (err) {
+        if (node.connectionMode === 'direct') {
+          throw err;
+        }
+        // Fallback smoothly to VPS encrypted relay!
+      }
+    }
+
+    if (node.connectionMode !== 'vps-relay') {
+      throw new Error('请填写算力机的直连 IP/域名');
+    }
+
+    // 2. VPS encrypted loopback relay tunnel
+    const tunnel = await this.ensureRelayTunnel(node);
+    const t0 = Date.now();
+    try {
+      const res = await httpJsonRequest<T & { error?: string }>({
+        host: '127.0.0.1',
+        port: tunnel.localPort,
+        method,
+        urlPath,
+        token: secrets.authToken,
+        body,
+        timeoutMs,
+      });
+      if (res.status >= 200 && res.status < 300) {
+        return { route: 'vps-relay', latencyMs: Date.now() - t0, data: res.data };
+      }
+      if (res.status === 401) {
+        throw new Error('算力机认证 Token 不匹配（HTTP 401）');
+      }
+      throw new Error(res.data?.error || `算力机返回 HTTP ${res.status}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/ECONNRESET|ECONNREFUSED|socket hang up|empty/i.test(msg)) {
+        throw new Error(
+          `VPS 隧道已连上，但算力机端尚未上线（请在算力机上运行部署脚本启动 Agent 与反向隧道）`,
+        );
+      }
+      throw err;
+    }
+  }
+
+  async getNodeMetrics(nodeId: string): Promise<ComputeNodeMetrics> {
+    const node = this.store.getComputeNode(nodeId);
+    if (!node) throw new Error('算力节点不存在');
+    try {
+      const res = await this.callNode<Partial<ComputeNodeMetrics>>(nodeId, 'GET', '/metrics', undefined, 8_000);
+      const metrics: ComputeNodeMetrics = {
+        nodeId: node.id,
+        name: node.name,
+        online: true,
+        route: res.route,
+        latencyMs: res.latencyMs,
+        hostname: res.data.hostname,
+        platform: res.data.platform,
+        cpuCores: res.data.cpuCores,
+        cpuPercent: res.data.cpuPercent,
+        memoryUsedMB: res.data.memoryUsedMB,
+        memoryTotalMB: res.data.memoryTotalMB,
+        diskFreeGB: res.data.diskFreeGB,
+        diskTotalGB: res.data.diskTotalGB,
+        workRoot: res.data.workRoot ?? node.workRoot,
+        gpus: Array.isArray(res.data.gpus) ? res.data.gpus : [],
+        runtimes: res.data.runtimes ?? {},
+        activeJobsCount: Number(res.data.activeJobsCount ?? 0),
+        checkedAt: res.data.checkedAt || new Date().toISOString(),
+      };
+      this.metricsCache.set(node.id, { ts: Date.now(), metrics });
+      return metrics;
+    } catch (err) {
+      const metrics: ComputeNodeMetrics = {
+        nodeId: node.id,
+        name: node.name,
+        online: false,
+        route: 'offline',
+        gpus: [],
+        runtimes: {},
+        activeJobsCount: 0,
+        error: err instanceof Error ? err.message : String(err),
+        checkedAt: new Date().toISOString(),
+      };
+      this.metricsCache.set(node.id, { ts: Date.now(), metrics });
+      return metrics;
+    }
+  }
+
+  async getCachedOrFreshMetrics(nodeId: string, maxAgeMs = 45_000): Promise<ComputeNodeMetrics> {
+    const cached = this.metricsCache.get(nodeId);
+    if (cached && Date.now() - cached.ts <= maxAgeMs) {
+      return cached.metrics;
+    }
+    return this.getNodeMetrics(nodeId);
+  }
+
+  /**
+   * Produces a STRICTLY SANITIZED compute overview for AI context injection.
+   * NEVER includes IP addresses, SSH hosts/users/ports, hostnames, real disk paths, or credentials.
+   */
+  async buildSanitizedComputeSummary(params: {
+    policy: ComputePolicy;
+    preferredNodeId?: string;
+    provider: ProviderId;
+    daemonPort?: number;
+    runId?: string;
+    workspaceId?: string;
+  }): Promise<string | null> {
+    if (params.policy === 'local-only') return null;
+    const nodes = this.store.listComputeNodes();
+    if (nodes.length === 0) return null;
+
+    const local = await this.getLocalMetrics();
+    const localGpuStr =
+      local.gpus.length > 0
+        ? local.gpus
+            .map(
+              (g) =>
+                `${g.name} (${((g.memoryTotalMiB - g.memoryUsedMiB) / 1024).toFixed(1)}/${(g.memoryTotalMiB / 1024).toFixed(0)}GB VRAM free)`,
+            )
+            .join(', ')
+        : 'no dedicated NVIDIA GPU';
+    const localRuntimes = [
+      sanitizeRuntimeLabel('matlab', local.runtimes.matlab),
+      sanitizeRuntimeLabel('python', local.runtimes.python),
+    ]
+      .filter(Boolean)
+      .join(', ');
+
+    const remoteLines: string[] = [];
+    for (const node of nodes) {
+      const cached = this.metricsCache.get(node.id)?.metrics;
+      const isPref = node.id === params.preferredNodeId || (!params.preferredNodeId && nodes[0]?.id === node.id);
+      const tag = isPref ? ' [preferred]' : '';
+      if (cached?.online) {
+        const gpuDesc =
+          cached.gpus.length > 0
+            ? cached.gpus
+                .map(
+                  (g) =>
+                    `${g.name} (${((g.memoryTotalMiB - g.memoryUsedMiB) / 1024).toFixed(1)}/${(g.memoryTotalMiB / 1024).toFixed(0)}GB VRAM free, util ${g.utilizationPct}%)`,
+                )
+                .join('; ')
+            : 'CPU-only';
+        const memFreeGb =
+          cached.memoryTotalMB && cached.memoryUsedMB !== undefined
+            ? `${((cached.memoryTotalMB - cached.memoryUsedMB) / 1024).toFixed(1)}/${(cached.memoryTotalMB / 1024).toFixed(0)}GB RAM free`
+            : 'RAM ok';
+        const runtimes = [
+          sanitizeRuntimeLabel('matlab', cached.runtimes.matlab),
+          sanitizeRuntimeLabel('python', cached.runtimes.python),
+        ]
+          .filter(Boolean)
+          .join(', ');
+        remoteLines.push(
+          `- nodeId="${node.id}" name="${node.name}"${tag} (${node.osHint}, ONLINE): ${cached.cpuCores ?? '?'} CPU cores (${cached.cpuPercent ?? '?'}% busy), ${memFreeGb}, GPU: ${gpuDesc}${runtimes ? `, runtimes: ${runtimes}` : ''}, activeJobs=${cached.activeJobsCount}`,
+        );
+      } else {
+        remoteLines.push(
+          `- nodeId="${node.id}" name="${node.name}"${tag} (${node.osHint}, status=${cached ? 'offline' : 'unprobed — call compute_status to check live hardware'})`,
+        );
+      }
+    }
+
+    const policyDesc =
+      params.policy === 'prefer-remote'
+        ? 'prefer-remote (auto-dispatch compute_run to preferred remote compute node)'
+        : 'ask (when calling compute_run, the user sees a Local vs Remote confirmation card with live CPU/RAM/GPU usage and chooses where to run)';
+
+    const lines = [
+      '<compute_nodes>',
+      `Routing policy: ${policyDesc}.`,
+      `- Local workstation: ${local.cpuCores ?? '?'} CPU cores (${local.cpuPercent ?? '?'}% busy), ${local.memoryTotalMB && local.memoryUsedMB !== undefined ? `${((local.memoryTotalMB - local.memoryUsedMB) / 1024).toFixed(1)}/${(local.memoryTotalMB / 1024).toFixed(0)}GB RAM free` : ''}, GPU: ${localGpuStr}${localRuntimes ? `, runtimes: ${localRuntimes}` : ''}.`,
+      ...remoteLines,
+      'Guidelines:',
+      '1. Keep code editing, reading, git, and tiny quick checks in /workspace (local workstation).',
+      '2. For heavy/long-running MATLAB (-batch), Python training, simulations, or sweeps, use compute_run (it automatically syncs changed source scripts to the remote workspace and exposes large remote datasets via env THETEAM_DATASETS_DIR; never copy large datasets back to local).',
+      '3. For multi-minute/hour jobs, compute_run runs detached in the background and returns a jobId; use compute_job_logs to inspect progress and compute_sync_pull to bring small result plots/CSVs/summaries back into /workspace so the user can preview them.',
+    ];
+
+    if (params.provider === 'claude-vps') {
+      lines.push(
+        '4. Invoke these MCP tools directly: mcp__myharness__compute_status, mcp__myharness__compute_run, mcp__myharness__compute_job_logs, mcp__myharness__compute_kill_job, mcp__myharness__compute_sync_pull.',
+      );
+    } else {
+      const apiBase = `http://127.0.0.1:${params.daemonPort ?? 47821}`;
+      lines.push(
+        `4. To dispatch or monitor remote compute jobs from this local session (triggering the same Local vs Remote approval card for the user), POST JSON to ${apiBase}/api/compute/ai-dispatch with { "runId": "${params.runId ?? ''}", "workspaceId": "${params.workspaceId ?? ''}", "nodeId": "<nodeId>", "kind": "matlab"|"python"|"shell", "command": "...", "label": "...", "syncWorkspace": true, "waitSeconds": 15 }, or poll GET ${apiBase}/api/compute/nodes/<nodeId>/jobs/<jobId>/logs.`,
+      );
+    }
+
+    lines.push('</compute_nodes>');
+    return lines.join('\n');
+  }
+
+  /**
+   * Incrementally syncs modified/new source code files (<= maxFileBytes) from the local workspace
+   * to the remote compute node's sandboxed workspaces/<slug> directory via SHA-256 diff.
+   */
+  async pushWorkspaceToNode(
+    nodeId: string,
+    localWorkspaceRoot: string,
+    remoteSubdir: string,
+    options?: { maxFileBytes?: number; maxFiles?: number },
+  ): Promise<ComputeSyncPushResult> {
+    const maxFileBytes = options?.maxFileBytes ?? 5 * 1024 * 1024;
+    const maxFiles = options?.maxFiles ?? 400;
+    const rootAbs = path.resolve(localWorkspaceRoot);
+
+    const manifestRes = await this.callNode<{
+      files?: Record<string, { sha256?: string | null; size?: number }>;
+    }>(nodeId, 'POST', '/sync/manifest', { subdir: remoteSubdir }, 20_000);
+    const remoteFiles = manifestRes.data.files ?? {};
+
+    const toUpload: Array<{ rel: string; raw: Buffer }> = [];
+    let skippedUnchangedCount = 0;
+    let skippedLargeCount = 0;
+    let walkedCount = 0;
+
+    const walk = (dir: string) => {
+      if (walkedCount >= maxFiles) return;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (walkedCount >= maxFiles) break;
+        if (SYNC_SKIP_DIRS.has(entry.name)) continue;
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walk(full);
+          continue;
+        }
+        if (!entry.isFile()) continue;
+        walkedCount += 1;
+        let st: fs.Stats;
+        try {
+          st = fs.statSync(full);
+        } catch {
+          continue;
+        }
+        if (st.size > maxFileBytes) {
+          skippedLargeCount += 1;
+          continue;
+        }
+        const rel = path.relative(rootAbs, full).replace(/\\/g, '/');
+        const raw = fs.readFileSync(full);
+        const sha = createHash('sha256').update(raw).digest('hex');
+        if (remoteFiles[rel]?.sha256 === sha) {
+          skippedUnchangedCount += 1;
+          continue;
+        }
+        toUpload.push({ rel, raw });
+      }
+    };
+    walk(rootAbs);
+
+    const uploadedFiles: string[] = [];
+    let totalBytesUploaded = 0;
+    let batch: Array<{ path: string; contentBase64: string }> = [];
+    let batchBytes = 0;
+
+    const flushBatch = async () => {
+      if (batch.length === 0) return;
+      await this.callNode<{ ok: boolean }>(
+        nodeId,
+        'POST',
+        '/sync/push',
+        { subdir: remoteSubdir, files: batch },
+        60_000,
+      );
+      for (const item of batch) uploadedFiles.push(item.path);
+      batch = [];
+      batchBytes = 0;
+    };
+
+    for (const item of toUpload) {
+      if (batchBytes > 0 && batchBytes + item.raw.length > 4 * 1024 * 1024) {
+        await flushBatch();
+      }
+      batch.push({ path: item.rel, contentBase64: item.raw.toString('base64') });
+      batchBytes += item.raw.length;
+      totalBytesUploaded += item.raw.length;
+    }
+    await flushBatch();
+
+    return {
+      nodeId,
+      remoteSubdir,
+      uploadedFiles,
+      skippedUnchangedCount,
+      skippedLargeCount,
+      totalBytesUploaded,
+    };
+  }
+
+  /**
+   * Pulls specific small result files (plots, CSVs, summaries, <= 25MB each) from the remote compute
+   * workspace back into the local workspace (default under `compute_outputs/`).
+   */
+  async pullFilesFromNode(
+    nodeId: string,
+    localWorkspaceRoot: string,
+    remoteSubdir: string,
+    remotePaths: string[],
+    destSubdir = 'compute_outputs',
+  ): Promise<ComputeSyncPullResult & { localHostPaths: string[] }> {
+    const cleanPaths = remotePaths
+      .map((p) => p.replace(/\\/g, '/').replace(/^\/+/, '').trim())
+      .filter(Boolean);
+    if (cleanPaths.length === 0) {
+      return { nodeId, remoteSubdir, pulledFiles: [], failedFiles: [], localHostPaths: [] };
+    }
+
+    const res = await this.callNode<{
+      files?: Array<{ path: string; ok: boolean; size?: number; contentBase64?: string; error?: string }>;
+    }>(nodeId, 'POST', '/sync/pull', { subdir: remoteSubdir, paths: cleanPaths }, 60_000);
+
+    const rootAbs = path.resolve(localWorkspaceRoot);
+    const cleanDest = destSubdir.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '') || 'compute_outputs';
+    const destBase = path.resolve(rootAbs, cleanDest);
+    if (!destBase.startsWith(rootAbs)) {
+      throw new Error(`Invalid destSubdir outside workspace: ${destSubdir}`);
+    }
+
+    const pulledFiles: ComputeSyncPullResult['pulledFiles'] = [];
+    const failedFiles: ComputeSyncPullResult['failedFiles'] = [];
+    const localHostPaths: string[] = [];
+
+    for (const item of res.data.files ?? []) {
+      if (!item.ok || !item.contentBase64) {
+        failedFiles.push({ remotePath: item.path, error: item.error || 'pull_failed' });
+        continue;
+      }
+      const safeRel = item.path.replace(/\\/g, '/').replace(/^\/+/, '');
+      const targetAbs = path.resolve(destBase, safeRel);
+      if (!targetAbs.startsWith(destBase)) {
+        failedFiles.push({ remotePath: item.path, error: 'path_escape' });
+        continue;
+      }
+      fs.mkdirSync(path.dirname(targetAbs), { recursive: true });
+      const buf = Buffer.from(item.contentBase64, 'base64');
+      fs.writeFileSync(targetAbs, buf);
+      const localVirtualPath = `/workspace/${path.relative(rootAbs, targetAbs).replace(/\\/g, '/')}`;
+      pulledFiles.push({ remotePath: item.path, localVirtualPath, size: buf.length });
+      localHostPaths.push(targetAbs);
+    }
+
+    return { nodeId, remoteSubdir, pulledFiles, failedFiles, localHostPaths };
+  }
+
+  /**
+   * Executes a compute job locally inside `workspaceRoot` when the user chooses "仅在本机跑"
+   * on the Local vs Remote confirmation card.
+   */
+  async runLocalComputeJob(
+    workspaceRoot: string,
+    input: { kind: RunComputeJobInput['kind']; command: string; timeoutMs?: number },
+    abortSignal?: AbortSignal,
+  ): Promise<{ ok: boolean; exitCode: number; stdout: string; stderr: string; durationMs: number }> {
+    const t0 = Date.now();
+    const timeoutMs = Math.min(300_000, Math.max(5_000, input.timeoutMs ?? 120_000));
+    const cmdText = input.command.trim();
+
+    let bin: string;
+    let args: string[];
+    if (input.kind === 'matlab') {
+      bin = process.platform === 'win32' ? 'matlab.exe' : 'matlab';
+      args = ['-batch', cmdText];
+    } else if (input.kind === 'python') {
+      bin = process.platform === 'win32' ? 'python' : 'python3';
+      if (cmdText.endsWith('.py') || cmdText.includes('.py ')) {
+        const parts = cmdText.split(/\s+/).filter(Boolean);
+        if (['python', 'python3', 'py', 'python.exe'].includes(parts[0]?.toLowerCase() ?? '')) {
+          parts.shift();
+        }
+        args = ['-u', ...parts];
+      } else {
+        args = ['-u', '-c', cmdText];
+      }
+    } else {
+      if (process.platform === 'win32') {
+        bin = 'powershell.exe';
+        args = [
+          '-NoProfile',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-Command',
+          `[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; ${cmdText}`,
+        ];
+      } else {
+        bin = '/bin/bash';
+        args = ['-lc', cmdText];
+      }
+    }
+
+    return new Promise((resolve) => {
+      const child = spawn(bin, args, {
+        cwd: workspaceRoot,
+        env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      let stdout = '';
+      let stderr = '';
+      let settled = false;
+      const finish = (exitCode: number) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        abortSignal?.removeEventListener('abort', onAbort);
+        resolve({
+          ok: exitCode === 0,
+          exitCode,
+          stdout: stdout.slice(-24_000),
+          stderr: stderr.slice(-8_000),
+          durationMs: Date.now() - t0,
+        });
+      };
+      const onAbort = () => {
+        killProcessTree(child);
+        finish(130);
+      };
+      abortSignal?.addEventListener('abort', onAbort, { once: true });
+      const timer = setTimeout(() => {
+        killProcessTree(child);
+        stderr += `\n[Timeout after ${Math.round(timeoutMs / 1000)}s]`;
+        finish(124);
+      }, timeoutMs);
+
+      child.stdout?.on('data', (d: Buffer) => {
+        stdout += d.toString('utf8');
+      });
+      child.stderr?.on('data', (d: Buffer) => {
+        stderr += d.toString('utf8');
+      });
+      child.on('error', (err) => {
+        stderr += `\n${err.message}`;
+        finish(1);
+      });
+      child.on('close', (code) => finish(code ?? 1));
+    });
+  }
+
+  async listNodeJobs(nodeId: string): Promise<ComputeJobRecord[]> {
+    const res = await this.callNode<{ jobs: Array<Omit<ComputeJobRecord, 'nodeId'>> }>(
+      nodeId,
+      'GET',
+      '/jobs',
+      undefined,
+      8_000,
+    );
+    return (res.data.jobs ?? []).map((j) => ({ ...j, nodeId }));
+  }
+
+  async runNodeJob(nodeId: string, input: RunComputeJobInput): Promise<ComputeJobRecord> {
+    const res = await this.callNode<{ job: Omit<ComputeJobRecord, 'nodeId'> }>(
+      nodeId,
+      'POST',
+      '/jobs/run',
+      input,
+      12_000,
+    );
+    return { ...res.data.job, nodeId };
+  }
+
+  async getNodeJobLogs(nodeId: string, jobId: string, offset = 0): Promise<ComputeJobLogsResult> {
+    const safeOffset = Math.max(0, Math.floor(offset));
+    const res = await this.callNode<{
+      job: Omit<ComputeJobRecord, 'nodeId'>;
+      offset: number;
+      nextOffset: number;
+      content: string;
+      truncated?: boolean;
+    }>(nodeId, 'GET', `/jobs/${encodeURIComponent(jobId)}/logs?offset=${safeOffset}`, undefined, 8_000);
+    return {
+      job: { ...res.data.job, nodeId },
+      offset: res.data.offset,
+      nextOffset: res.data.nextOffset,
+      content: res.data.content,
+      truncated: res.data.truncated,
+    };
+  }
+
+  async killNodeJob(nodeId: string, jobId: string): Promise<ComputeJobRecord> {
+    const res = await this.callNode<{ job: Omit<ComputeJobRecord, 'nodeId'> }>(
+      nodeId,
+      'POST',
+      `/jobs/${encodeURIComponent(jobId)}/kill`,
+      {},
+      10_000,
+    );
+    return { ...res.data.job, nodeId };
+  }
+}

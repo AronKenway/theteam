@@ -388,4 +388,112 @@ describe('peer_dispatch end to end', () => {
     expect(resolvePeerDispatchEffort('claude-vps', 'high', '任何任务')).toBe('high');
     expect(resolvePeerDispatchEffort('gemini-local', 'xhigh', '任何任务')).toBe('xhigh');
   });
+
+  it('injects <team_peer_bridge> for local Gemini runs and allows authenticated Gemini -> Codex internal dispatch', async () => {
+    const dataDir = makeTempDir('myharness-local-peer-bridge-data-');
+    const repoDir = makeTempDir('myharness-local-peer-bridge-repo-');
+    const store = new HarnessStore(dataDir);
+    stores.push(store);
+    const events: NormalizedEvent[] = [];
+
+    let geminiPrompt = '';
+    let codexSawInstruction = '';
+    let dispatchedRunId = '';
+    let peerStatusAfterComplete: PeerRunStatus | null = null;
+    let invalidTokenRejected = false;
+    let selfDispatchRejected = false;
+
+    let orchestratorRef!: HarnessOrchestrator;
+
+    const gemini: WorkerAdapter = {
+      id: 'gemini-local',
+      async checkHealth(): Promise<ProviderHealth> {
+        return { provider: 'gemini-local', available: true };
+      },
+      async run(request: RunRequest, ctx: RunExecutionContext): Promise<WorkerRunResult> {
+        geminiPrompt = ctx.renderedPrompt;
+        const tokenMatch = ctx.renderedPrompt.match(/Authorization:\s*Bearer\s+([a-f0-9]+)/i);
+        expect(tokenMatch?.[1]).toBeTruthy();
+        const token = tokenMatch![1];
+
+        // Bad token must be rejected
+        try {
+          await orchestratorRef.handleLocalPeerDispatch(request.runId, 'wrong-token', {
+            peer: 'codex-local',
+            instruction: 'should fail',
+          });
+        } catch {
+          invalidTokenRejected = true;
+        }
+
+        // Self-dispatch must be rejected
+        try {
+          await orchestratorRef.handleLocalPeerDispatch(request.runId, token, {
+            peer: 'gemini-local',
+            instruction: 'self dispatch',
+          });
+        } catch {
+          selfDispatchRejected = true;
+        }
+
+        // Valid Gemini -> Codex internal peer dispatch
+        const res = await orchestratorRef.handleLocalPeerDispatch(request.runId, token, {
+          peer: 'codex-local',
+          instruction: '用 web-access 查询中国计量大学的建校日期',
+        });
+        dispatchedRunId = res.runId;
+
+        await waitUntil(
+          () => orchestratorRef.handleLocalPeerStatus(request.runId, token, res.runId)?.status === 'completed',
+          5000,
+        );
+        peerStatusAfterComplete = orchestratorRef.handleLocalPeerStatus(request.runId, token, res.runId);
+        return { finalText: '已通过内部通道交由 Codex 查明并回报', exitCode: 0 };
+      },
+    };
+
+    const codex: WorkerAdapter = {
+      id: 'codex-local',
+      async checkHealth(): Promise<ProviderHealth> {
+        return { provider: 'codex-local', available: true };
+      },
+      async run(request: RunRequest): Promise<WorkerRunResult> {
+        codexSawInstruction = request.userMessage;
+        return { finalText: '中国计量大学前身创办于 1978 年。', exitCode: 0 };
+      },
+    };
+
+    const orchestrator = new HarnessOrchestrator(store, [gemini, codex]);
+    orchestratorRef = orchestrator;
+    orchestrator.on('event', (ev: NormalizedEvent) => events.push(ev));
+    const ws = store.createWorkspace({ name: 'BridgeRepo', rootPath: repoDir });
+    const task = store.createTask(ws.id, 'Gemini -> Codex');
+
+    const parent = await orchestrator.startRun({
+      workspaceId: ws.id,
+      taskId: task.id,
+      provider: 'gemini-local',
+      permission: 'full-auto',
+      sessionStrategy: 'fresh',
+      userMessage: '你让 codex 用 web-access 搜一下中国计量大学的建校日期',
+      requireStructuredHandoff: false,
+    });
+
+    await waitUntil(() => events.some((e) => e.type === 'run.completed' && e.runId === parent.id), 5000);
+
+    expect(geminiPrompt).toContain('<team_peer_bridge>');
+    expect(geminiPrompt).toContain(`/api/runs/${parent.id}/peer-dispatch`);
+    expect(geminiPrompt).toContain('NEVER invoke raw');
+    expect(geminiPrompt).toContain('UTF8.GetBytes');
+    expect(invalidTokenRejected).toBe(true);
+    expect(selfDispatchRejected).toBe(true);
+    expect(dispatchedRunId).toBeTruthy();
+    expect(codexSawInstruction).toContain('中国计量大学');
+    expect(peerStatusAfterComplete).toMatchObject({
+      runId: dispatchedRunId,
+      provider: 'codex-local',
+      status: 'completed',
+      finalText: '中国计量大学前身创办于 1978 年。',
+    });
+  });
 });

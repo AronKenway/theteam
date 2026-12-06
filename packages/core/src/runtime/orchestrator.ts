@@ -1,10 +1,14 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import type {
   ApprovalDecision,
   BlindProposalInput,
+  ComputeJobKind,
+  ComputePolicy,
+  ComputeWatchNotifyMode,
+  ComputeWatchRecord,
   ImportVpsSessionInput,
   ImportVpsSessionResult,
   NormalizedEvent,
@@ -18,6 +22,7 @@ import type {
   SideAskInput,
   StartRunInput,
   VpsClaudeSessionSummary,
+  WorkspaceConfig,
 } from '@theteam/shared';
 import {
   BLIND_PROPOSAL_PREFIX,
@@ -27,13 +32,19 @@ import {
   parseDispatchMessage,
 } from '@theteam/shared';
 import type {
+  ComputeToolBridge,
+  PeerConsultHandler,
   PeerConsultRequest,
   PeerConsultResult,
+  PeerDispatchHandler,
   PeerDispatchRequest,
   PeerDispatchResult,
   PeerRunStatus,
+  PeerRunStatusHandler,
   WorkerAdapter,
 } from '../adapters/types.js';
+import { ComputeManager, computeWorkspaceSubdir } from '../bridge/compute-manager.js';
+import { ComputeWatchdog } from '../bridge/compute-watchdog.js';
 import { LocalCodexAdapter } from '../adapters/local-codex.js';
 import { LocalGeminiAdapter } from '../adapters/local-gemini.js';
 import { VpsClaudeAdapter } from '../adapters/vps-claude.js';
@@ -46,7 +57,7 @@ import {
 import { ContextEngine } from '../context/context-engine.js';
 import { HarnessStore } from '../storage/workspace-store.js';
 import { ApprovalGate } from './approval-gate.js';
-import { scanTextForArtifacts } from './artifact-detector.js';
+import { detectArtifactFromPath, scanTextForArtifacts } from './artifact-detector.js';
 import { ConcurrencyController } from './concurrency.js';
 import { SkillRegistry } from './skill-registry.js';
 
@@ -155,10 +166,23 @@ export class HarnessOrchestrator extends EventEmitter {
   readonly store: HarnessStore;
   readonly context: ContextEngine;
   readonly skills: SkillRegistry;
+  readonly compute: ComputeManager;
+  readonly computeWatchdog: ComputeWatchdog;
   readonly concurrency = new ConcurrencyController();
   readonly approvals = new ApprovalGate();
   private readonly adapters: Map<ProviderId, WorkerAdapter>;
   private readonly activeControllers = new Map<string, AbortController>();
+  private readonly activeComputeBridges = new Map<string, ComputeToolBridge>();
+  private readonly activePeerBridges = new Map<
+    string,
+    {
+      token: string;
+      provider: ProviderId;
+      consultPeer?: PeerConsultHandler;
+      dispatchPeer?: PeerDispatchHandler;
+      getPeerRunStatus?: PeerRunStatusHandler;
+    }
+  >();
   private readonly runDispatchChains = new Map<string, DispatchChainState>();
   private readonly runLaneMeta = new Map<
     string,
@@ -180,6 +204,21 @@ export class HarnessOrchestrator extends EventEmitter {
     this.store.markStaleRunningRunsAborted();
     this.context = new ContextEngine(this.store);
     this.skills = new SkillRegistry(this.store);
+    this.compute = new ComputeManager(this.store);
+    this.computeWatchdog = new ComputeWatchdog(this.store, this.compute, {
+      onWatchUpdated: (ev) => {
+        this.emit('compute-watch', ev);
+      },
+      onFilesPulled: (watch, localHostPaths) => {
+        for (const hostPath of localHostPaths) {
+          const art = detectArtifactFromPath(hostPath, `compute-${watch.jobId}`, watch.workspaceId);
+          if (art) this.store.saveArtifact(art);
+        }
+      },
+      onAutoWakeAi: async (watch) => {
+        await this.triggerWatchAiAnalysis(watch.id);
+      },
+    });
     const list = adapters ?? [
       new VpsClaudeAdapter(),
       new LocalCodexAdapter(),
@@ -330,11 +369,15 @@ export class HarnessOrchestrator extends EventEmitter {
         const succeeded = results.filter((r) => r.ok && r.text.trim());
         if (succeeded.length === 0) return;
 
+        const BLIND_SYNTH_MAX_CHARS_PER_MODEL = 40_000;
         const digest = results
-          .map(
-            (r) =>
-              `### ${PROVIDER_DISPLAY[r.provider]}（独立盲出方案 · ${r.ok ? '完成' : '异常'}）\n${r.text.slice(0, 5000)}`,
-          )
+          .map((r) => {
+            const body =
+              r.text.length > BLIND_SYNTH_MAX_CHARS_PER_MODEL
+                ? `${r.text.slice(0, BLIND_SYNTH_MAX_CHARS_PER_MODEL)}\n\n[...内容过长，已保留前 ${BLIND_SYNTH_MAX_CHARS_PER_MODEL} 字符，原全文共 ${r.text.length} 字符]`
+                : r.text;
+            return `### ${PROVIDER_DISPLAY[r.provider]}（独立盲出方案 · ${r.ok ? '完成' : '异常'}）\n${body}`;
+          })
           .join('\n\n---\n\n');
 
         const synthPrompt = [
@@ -362,6 +405,7 @@ export class HarnessOrchestrator extends EventEmitter {
             permission: 'read-only',
             sessionStrategy: 'fresh',
             userMessage: synthPrompt,
+            attachments: input.attachments,
             contextOverrides: [{ id: 'git-diff', enabled: Boolean(input.includeGitDiff) }],
             requireStructuredHandoff: true,
           });
@@ -1130,10 +1174,26 @@ export class HarnessOrchestrator extends EventEmitter {
       extraFilePaths: input.extraFilePaths,
     });
 
-    // Auto-title generic "新对话" / "默认任务" tasks from the user's first message (like Antigravity / Claude Code)
+    // Auto-title generic "新对话" / "默认任务" tasks from the user's first message (including Blind Proposal & Roundtable Round 1)
     const isGenericTitle = task.title === '新对话' || task.title === '默认任务';
-    if (isGenericTitle && !input.userMessage.startsWith('[')) {
-      const cleanedTitle = input.userMessage.replace(/\s+/g, ' ').trim().slice(0, 28);
+    if (isGenericTitle) {
+      let titleSource = input.userMessage;
+      if (titleSource.startsWith(`${BLIND_PROPOSAL_PREFIX} · 独立视角]`)) {
+        const nl = titleSource.indexOf('\n');
+        titleSource = nl >= 0 ? titleSource.slice(nl + 1).replace(/\n\n（协作规则：[\s\S]*$/, '') : '';
+      } else if (titleSource.startsWith('[多模型圆桌协商 · 第 1 轮')) {
+        const nl = titleSource.indexOf('\n');
+        titleSource =
+          nl >= 0
+            ? titleSource
+                .slice(nl + 1)
+                .replace(/^议题：\s*/, '')
+                .replace(/\n\n这是第 1 轮背靠背独立提案[\s\S]*$/, '')
+            : '';
+      } else if (titleSource.startsWith('[')) {
+        titleSource = '';
+      }
+      const cleanedTitle = titleSource.replace(/\s+/g, ' ').trim().slice(0, 28);
       if (cleanedTitle.length >= 2) {
         this.store.renameTask(task.id, cleanedTitle);
       }
@@ -1163,6 +1223,8 @@ export class HarnessOrchestrator extends EventEmitter {
       contextPack,
       requireStructuredHandoff: input.requireStructuredHandoff ?? true,
       teamRoleMode: input.teamRoleMode,
+      computePolicy: input.computePolicy,
+      preferredComputeNodeId: input.preferredComputeNodeId,
       noSessionPersistence: extra?.noSessionPersistence,
       dispatch: extra?.dispatch,
     };
@@ -1206,6 +1268,14 @@ export class HarnessOrchestrator extends EventEmitter {
     peerReq: PeerConsultRequest,
     parentAbort: AbortSignal,
   ): Promise<PeerConsultResult> {
+    if (peerReq.peer === parentRequest.provider) {
+      return {
+        peer: peerReq.peer,
+        runId: '',
+        ok: false,
+        response: '模型不能向自己发起 peer_consult，请选择其他协作者模型。',
+      };
+    }
     if (parentRequest.teamRoleMode === 'duo' && peerReq.peer === 'codex-local') {
       return {
         peer: 'codex-local',
@@ -1454,10 +1524,16 @@ export class HarnessOrchestrator extends EventEmitter {
             '3. 如果存在不同技术路线，你推荐的取舍依据。',
           ].join('\n');
         } else {
+          const ROUNDTABLE_MAX_CHARS_PER_ENTRY = 24_000;
           const peersDigest = (prevRound?.entries ?? [])
             .map((e) => {
               const tag = e.provider === provider ? `${PROVIDER_DISPLAY[e.provider]}（你上一轮的观点）` : PROVIDER_DISPLAY[e.provider];
-              return `### ${tag}\n${e.ok ? e.text.slice(0, 3500) : `(本轮执行失败: ${e.text})`}`;
+              const body = !e.ok
+                ? `(本轮执行失败: ${e.text})`
+                : e.text.length > ROUNDTABLE_MAX_CHARS_PER_ENTRY
+                  ? `${e.text.slice(0, ROUNDTABLE_MAX_CHARS_PER_ENTRY)}\n\n[...内容过长，已保留前 ${ROUNDTABLE_MAX_CHARS_PER_ENTRY} 字符，原全文共 ${e.text.length} 字符]`
+                  : e.text;
+              return `### ${tag}\n${body}`;
             })
             .join('\n\n');
 
@@ -1509,12 +1585,19 @@ export class HarnessOrchestrator extends EventEmitter {
     }
 
     // Final Synthesis Round by Moderator
+    const ROUNDTABLE_SYNTH_MAX_CHARS_PER_ENTRY = 24_000;
     const fullTranscript = roundTranscripts
       .map(
         (r) =>
           `## ${r.label}\n\n` +
           r.entries
-            .map((e) => `### ${PROVIDER_DISPLAY[e.provider]}\n${e.text.slice(0, 3500)}`)
+            .map((e) => {
+              const body =
+                e.text.length > ROUNDTABLE_SYNTH_MAX_CHARS_PER_ENTRY
+                  ? `${e.text.slice(0, ROUNDTABLE_SYNTH_MAX_CHARS_PER_ENTRY)}\n\n[...内容过长，已保留前 ${ROUNDTABLE_SYNTH_MAX_CHARS_PER_ENTRY} 字符，原全文共 ${e.text.length} 字符]`
+                  : e.text;
+              return `### ${PROVIDER_DISPLAY[e.provider]}\n${body}`;
+            })
             .join('\n\n'),
       )
       .join('\n\n---\n\n');
@@ -1676,6 +1759,96 @@ export class HarnessOrchestrator extends EventEmitter {
         contextUpdate = request.contextPack.researchRendered;
       }
 
+      const canDispatchNext =
+        Boolean(dispatchChain) &&
+        !dispatchChain!.aborted &&
+        request.permission !== 'read-only' &&
+        dispatchDepth < dispatchChain!.maxDepth;
+
+      const consultPeerFn: PeerConsultHandler | undefined = opts.enablePeerConsult
+        ? (peerReq) => this.consultPeerInternal(request, peerReq, abortController.signal)
+        : undefined;
+      const dispatchPeerFn: PeerDispatchHandler | undefined = canDispatchNext
+        ? (req) => this.dispatchPeerInternal(request, req, dispatchChain!, dispatchDepth)
+        : undefined;
+      const getPeerRunStatusFn: PeerRunStatusHandler | undefined =
+        opts.enablePeerConsult || Boolean(dispatchChain)
+          ? (runId) => this.getPeerRunStatusInternal(request, runId)
+          : undefined;
+
+      // Expose The Team's internal peer_consult / peer_dispatch bridge to local Gemini & Codex runs
+      // so ALL 3 models (Claude <-> Gemini <-> Codex) can collaborate natively inside the timeline!
+      const daemonPort = Number(process.env.THETEAM_PORT ?? process.env.MYHARNESS_PORT ?? 47821);
+      if (request.provider !== 'claude-vps' && (consultPeerFn || dispatchPeerFn)) {
+        const peerToken = randomBytes(16).toString('hex');
+        this.activePeerBridges.set(request.runId, {
+          token: peerToken,
+          provider: request.provider,
+          consultPeer: consultPeerFn,
+          dispatchPeer: dispatchPeerFn,
+          getPeerRunStatus: getPeerRunStatusFn,
+        });
+        const availablePeers = (['claude-vps', 'gemini-local', 'codex-local'] as ProviderId[]).filter(
+          (p) => p !== request.provider && !(request.teamRoleMode === 'duo' && p === 'codex-local'),
+        );
+        const apiBase = `http://127.0.0.1:${daemonPort}/api/runs/${request.runId}`;
+        const peerListStr = availablePeers
+          .map((p) => `"${p}" (${PROVIDER_DISPLAY[p]})`)
+          .join(', ');
+        const lines = [
+          '<team_peer_bridge>',
+          `You are running inside The Team (奇迹小组) alongside live teammates: ${peerListStr}.`,
+          'CRITICAL RULE: Whenever the user asks you to ask, consult, or delegate work to a teammate (e.g. "让 codex 搜一下...", "叫 claude 审阅一下..."), NEVER invoke raw `codex exec`, `claude`, or `agy` CLI subprocesses in your shell! ALWAYS use The Team internal Peer Bridge HTTP API below so the teammate runs natively inside the user\'s chat timeline with their configured model, permissions, Handoff, and intent self-check:',
+          `- Auth Header: Authorization: Bearer ${peerToken}`,
+        ];
+        if (dispatchPeerFn) {
+          lines.push(
+            `- Dispatch real work (teammate executes in timeline & returns { peer, runId }): POST ${apiBase}/peer-dispatch with JSON {"peer":"<peerId>","instruction":"<self-contained work order>","sessionStrategy":"fresh"}`,
+          );
+        }
+        if (consultPeerFn) {
+          lines.push(
+            `- Read-only consultation / second opinion (blocks and returns teammate reply): POST ${apiBase}/peer-consult with JSON {"peer":"<peerId>","question":"<question>","blind":false}`,
+          );
+        }
+        if (getPeerRunStatusFn) {
+          lines.push(
+            `- Check dispatched teammate progress: GET ${apiBase}/peer-status/<peerRunId>`,
+          );
+        }
+        lines.push(
+          'Example (PowerShell, UTF-8 safe for Chinese): $body = [Text.Encoding]::UTF8.GetBytes((@{ peer = "' +
+            (availablePeers[0] ?? 'codex-local') +
+            '"; instruction = "..." } | ConvertTo-Json -Compress)); Invoke-RestMethod -Method Post -Uri "' +
+            apiBase +
+            '/peer-dispatch" -Headers @{ Authorization = "Bearer ' +
+            peerToken +
+            '" } -ContentType "application/json; charset=utf-8" -Body $body',
+          '</team_peer_bridge>',
+        );
+        request.peerBridgePrompt = lines.join('\n');
+      }
+
+      // Build strictly sanitized <compute_nodes> hardware overview if user enabled remote compute routing
+      const effectiveComputePolicy: ComputePolicy =
+        request.computePolicy ??
+        (this.store.listComputeNodes().length > 0 ? 'ask' : 'local-only');
+      if (effectiveComputePolicy !== 'local-only' && !request.noSessionPersistence) {
+        try {
+          request.computeContextSummary =
+            (await this.compute.buildSanitizedComputeSummary({
+              policy: effectiveComputePolicy,
+              preferredNodeId: request.preferredComputeNodeId,
+              provider: request.provider,
+              daemonPort,
+              runId: request.runId,
+              workspaceId: request.workspaceId,
+            })) ?? undefined;
+        } catch {
+          // non-fatal if telemetry probe fails
+        }
+      }
+
       const renderedPrompt = this.context.renderDispatchPrompt(request, { resumeMode, peerUpdates, contextUpdate });
 
       const emit = (ev: NormalizedEvent) => this.emitEvent(ev);
@@ -1687,18 +1860,26 @@ export class HarnessOrchestrator extends EventEmitter {
         ts: Date.now(),
       });
 
+      const computeBridge =
+        effectiveComputePolicy !== 'local-only' && this.store.listComputeNodes().length > 0
+          ? this.createComputeBridgeForRun(
+              request,
+              ws,
+              effectiveComputePolicy,
+              emit,
+              abortController.signal,
+            )
+          : undefined;
+      if (computeBridge) {
+        this.activeComputeBridges.set(request.runId, computeBridge);
+      }
+
       const allMcps = this.store.listMcpServers();
       const enabledMcps = allMcps.filter((m) => m.enabled);
       const enabledMcpNames = enabledMcps.map((m) => m.name);
       const extraHttpMcps = enabledMcps
         .filter((m) => m.transport === 'http' && m.url)
         .map((m) => ({ name: m.name, url: m.url! }));
-
-      const canDispatchNext =
-        Boolean(dispatchChain) &&
-        !dispatchChain!.aborted &&
-        request.permission !== 'read-only' &&
-        dispatchDepth < dispatchChain!.maxDepth;
 
       const result = await adapter.run(request, {
         workspace: ws,
@@ -1712,18 +1893,12 @@ export class HarnessOrchestrator extends EventEmitter {
         abortSignal: abortController.signal,
         emit,
         requestApproval: (req) => this.approvals.request(req, emit, abortController.signal),
-        consultPeer: opts.enablePeerConsult
-          ? (peerReq) => this.consultPeerInternal(request, peerReq, abortController.signal)
-          : undefined,
+        consultPeer: consultPeerFn,
         // Bounded multi-hop relay: top-level and intermediate dispatched runs can hand off up to maxDepth (3)
         // and maxDispatches (4) per chain, preventing infinite loops while letting models relay & review.
-        dispatchPeer: canDispatchNext
-          ? (req) => this.dispatchPeerInternal(request, req, dispatchChain!, dispatchDepth)
-          : undefined,
-        getPeerRunStatus:
-          opts.enablePeerConsult || Boolean(dispatchChain)
-            ? (runId) => this.getPeerRunStatusInternal(request, runId)
-            : undefined,
+        dispatchPeer: dispatchPeerFn,
+        getPeerRunStatus: getPeerRunStatusFn,
+        computeBridge,
       });
 
       const finalStatus = abortController.signal.aborted
@@ -1828,10 +2003,542 @@ export class HarnessOrchestrator extends EventEmitter {
       return { ok: false, finalText: '', errorMessage: wasAborted ? undefined : message };
     } finally {
       this.activeControllers.delete(request.runId);
+      this.activeComputeBridges.delete(request.runId);
+      this.activePeerBridges.delete(request.runId);
       this.runDispatchChains.delete(request.runId);
       this.runLaneMeta.delete(request.runId);
       this.discardedQueuedRuns.delete(request.runId);
       release();
     }
+  }
+
+  private resolveTargetComputeNode(requestedNodeId?: string, preferredNodeId?: string) {
+    const nodes = this.store.listComputeNodes();
+    if (nodes.length === 0) return null;
+    if (requestedNodeId) {
+      const exact = nodes.find((n) => n.id === requestedNodeId || n.name === requestedNodeId);
+      if (exact) return exact;
+    }
+    if (preferredNodeId) {
+      const pref = nodes.find((n) => n.id === preferredNodeId);
+      if (pref) return pref;
+    }
+    return nodes[0];
+  }
+
+  private createComputeBridgeForRun(
+    request: RunRequest,
+    workspace: WorkspaceConfig,
+    policy: ComputePolicy,
+    emit: (ev: NormalizedEvent) => void,
+    abortSignal: AbortSignal,
+  ): ComputeToolBridge {
+    let rememberedRoute: 'remote' | 'local' | null = null;
+    let rememberedNotifyMode: ComputeWatchNotifyMode = 'notify';
+    const remoteSubdir = computeWorkspaceSubdir(workspace.id, workspace.name);
+
+    const resolveNode = (nodeId?: string) => {
+      const target = this.resolveTargetComputeNode(nodeId, request.preferredComputeNodeId);
+      if (!target) throw new Error('尚未配置任何远程算力节点。');
+      return target;
+    };
+
+    const sanitizeMetricsForModel = (m: Awaited<ReturnType<ComputeManager['getNodeMetrics']>>) => ({
+      nodeId: m.nodeId,
+      name: m.name,
+      online: m.online,
+      cpuCores: m.cpuCores,
+      cpuPercent: m.cpuPercent,
+      memoryUsedGB: m.memoryUsedMB !== undefined ? Number((m.memoryUsedMB / 1024).toFixed(1)) : undefined,
+      memoryTotalGB: m.memoryTotalMB !== undefined ? Number((m.memoryTotalMB / 1024).toFixed(1)) : undefined,
+      diskFreeGB: m.diskFreeGB,
+      gpus: m.gpus.map((g) => ({
+        index: g.index,
+        name: g.name,
+        vramUsedGB: Number((g.memoryUsedMiB / 1024).toFixed(2)),
+        vramTotalGB: Number((g.memoryTotalMiB / 1024).toFixed(1)),
+        utilizationPct: g.utilizationPct,
+        temperatureC: g.temperatureC,
+      })),
+      hasMatlab: Boolean(m.runtimes.matlab),
+      hasPython: Boolean(m.runtimes.python),
+      activeJobsCount: m.activeJobsCount,
+      error: m.online ? undefined : 'offline',
+    });
+
+    return {
+      policy,
+      preferredNodeId: request.preferredComputeNodeId,
+
+      getStatus: async (nodeId?: string) => {
+        const local = await this.compute.getLocalMetrics();
+        const nodes = nodeId
+          ? [resolveNode(nodeId)]
+          : this.store.listComputeNodes();
+        const remoteList = await Promise.all(
+          nodes.map((n) => this.compute.getNodeMetrics(n.id)),
+        );
+        return JSON.stringify(
+          {
+            policy,
+            local: sanitizeMetricsForModel(local),
+            remoteNodes: remoteList.map(sanitizeMetricsForModel),
+          },
+          null,
+          2,
+        );
+      },
+
+      runJob: async (req) => {
+        const cmd = req.command.trim();
+        if (!cmd) throw new Error('command 不能为空');
+        const targetNode = this.resolveTargetComputeNode(req.nodeId, request.preferredComputeNodeId);
+
+        let route: 'remote' | 'local';
+        let notifyMode: ComputeWatchNotifyMode = rememberedNotifyMode;
+        if (!targetNode || policy === 'local-only') {
+          route = 'local';
+        } else if (rememberedRoute) {
+          route = rememberedRoute;
+        } else if (policy === 'prefer-remote') {
+          route = 'remote';
+        } else {
+          // policy === 'ask': fetch live sanitized hardware snapshot and ask user right in timeline!
+          const [local, remote] = await Promise.all([
+            this.compute.getLocalMetrics(),
+            this.compute.getCachedOrFreshMetrics(targetNode.id, 20_000),
+          ]);
+          const localGpu = local.gpus[0];
+          const remoteGpu = remote.gpus[0];
+
+          const decision = await this.approvals.request(
+            {
+              runId: request.runId,
+              provider: request.provider,
+              toolName: 'compute_run',
+              riskLevel: 'medium',
+              summary: `[${req.kind.toUpperCase()}] ${req.label || cmd.slice(0, 80)}`,
+              payload: {
+                kind: 'compute-routing',
+                jobKind: req.kind,
+                command: cmd,
+                label: req.label || cmd.slice(0, 60),
+                syncWorkspace: req.syncWorkspace !== false,
+                local: {
+                  cpuCores: local.cpuCores,
+                  cpuPercent: local.cpuPercent,
+                  memoryUsedMB: local.memoryUsedMB,
+                  memoryTotalMB: local.memoryTotalMB,
+                  gpuName: localGpu?.name,
+                  gpuMemFreeGB: localGpu
+                    ? Number(((localGpu.memoryTotalMiB - localGpu.memoryUsedMiB) / 1024).toFixed(1))
+                    : undefined,
+                  gpuMemTotalGB: localGpu
+                    ? Number((localGpu.memoryTotalMiB / 1024).toFixed(0))
+                    : undefined,
+                },
+                remote: {
+                  nodeId: targetNode.id,
+                  nodeName: targetNode.name,
+                  online: remote.online,
+                  cpuCores: remote.cpuCores,
+                  cpuPercent: remote.cpuPercent,
+                  memoryUsedMB: remote.memoryUsedMB,
+                  memoryTotalMB: remote.memoryTotalMB,
+                  gpuName: remoteGpu?.name,
+                  gpuMemFreeGB: remoteGpu
+                    ? Number(((remoteGpu.memoryTotalMiB - remoteGpu.memoryUsedMiB) / 1024).toFixed(1))
+                    : undefined,
+                  gpuMemTotalGB: remoteGpu
+                    ? Number((remoteGpu.memoryTotalMiB / 1024).toFixed(0))
+                    : undefined,
+                  gpuUtilPct: remoteGpu?.utilizationPct,
+                  activeJobsCount: remote.activeJobsCount,
+                },
+              },
+            },
+            emit,
+            abortSignal,
+          );
+
+          if (decision === 'deny') {
+            return JSON.stringify({
+              ok: false,
+              cancelled: true,
+              message: '用户取消了本次计算任务执行。',
+            });
+          }
+          if (decision === 'compute-local' || decision === 'compute-local-run') {
+            if (decision === 'compute-local-run') rememberedRoute = 'local';
+            route = 'local';
+          } else {
+            notifyMode =
+              decision === 'compute-remote-wake' || decision === 'compute-remote-wake-run'
+                ? 'wake-ai'
+                : 'notify';
+            if (
+              decision === 'compute-remote-run' ||
+              decision === 'compute-remote-wake-run' ||
+              decision === 'allow-run'
+            ) {
+              rememberedRoute = 'remote';
+              rememberedNotifyMode = notifyMode;
+            }
+            route = 'remote';
+          }
+        }
+
+        if (route === 'local') {
+          const localRes = await this.compute.runLocalComputeJob(
+            workspace.rootPath,
+            { kind: req.kind, command: cmd, timeoutMs: 180_000 },
+            abortSignal,
+          );
+          return JSON.stringify(
+            {
+              executedOn: 'local',
+              ok: localRes.ok,
+              exitCode: localRes.exitCode,
+              durationMs: localRes.durationMs,
+              stdout: localRes.stdout,
+              stderr: localRes.stderr,
+            },
+            null,
+            2,
+          );
+        }
+
+        // Execute on remote compute node (with incremental source sync!)
+        const remoteNode = targetNode!;
+        let syncInfo: { uploadedCount: number; skippedUnchanged: number; skippedLarge: number } | undefined;
+        if (req.syncWorkspace !== false) {
+          const synced = await this.compute.pushWorkspaceToNode(
+            remoteNode.id,
+            workspace.rootPath,
+            remoteSubdir,
+          );
+          syncInfo = {
+            uploadedCount: synced.uploadedFiles.length,
+            skippedUnchanged: synced.skippedUnchangedCount,
+            skippedLarge: synced.skippedLargeCount,
+          };
+        }
+
+        const job = await this.compute.runNodeJob(remoteNode.id, {
+          kind: req.kind,
+          command: cmd,
+          label: req.label || cmd.slice(0, 60),
+          subdir: remoteSubdir,
+        });
+
+        // Wait briefly (up to waitSeconds, capped at 30s) so quick jobs return immediately,
+        // while multi-minute/hour/day jobs hand off cleanly to the zero-token persistent ComputeWatchdog!
+        const waitSec = Math.min(30, Math.max(0, req.waitSeconds ?? 10));
+        const deadline = Date.now() + waitSec * 1000;
+        let latestStatus = job.status;
+        let latestExitCode = job.exitCode ?? null;
+        let logText = '';
+        let nextOffset = 0;
+
+        while (Date.now() < deadline && !abortSignal.aborted) {
+          await new Promise((r) => setTimeout(r, 1500));
+          try {
+            const logRes = await this.compute.getNodeJobLogs(remoteNode.id, job.id, nextOffset);
+            if (logRes.content) {
+              logText += logRes.content;
+              nextOffset = logRes.nextOffset;
+            }
+            latestStatus = logRes.job.status;
+            latestExitCode = logRes.job.exitCode ?? null;
+            if (latestStatus !== 'running') break;
+          } catch {
+            break;
+          }
+        }
+
+        let watchId: string | undefined;
+        let autoPulledFiles: string[] | undefined;
+        if (latestStatus === 'running') {
+          const watch = this.store.createComputeWatch({
+            nodeId: remoteNode.id,
+            nodeName: remoteNode.name,
+            jobId: job.id,
+            workspaceId: workspace.id,
+            taskId: request.taskId,
+            provider: request.provider,
+            label: req.label || cmd.slice(0, 60),
+            kind: req.kind,
+            remoteSubdir,
+            pullPaths: req.pullPaths,
+            notifyMode,
+            onCompletePrompt: req.onCompletePrompt,
+            startedAt: job.startedAt,
+          });
+          watchId = watch.id;
+          this.computeWatchdog.notifyWatchAdded(watch);
+        } else if (latestStatus === 'completed' && req.pullPaths?.length) {
+          try {
+            const pulled = await this.compute.pullFilesFromNode(
+              remoteNode.id,
+              workspace.rootPath,
+              remoteSubdir,
+              req.pullPaths,
+              'compute_outputs',
+            );
+            autoPulledFiles = pulled.pulledFiles.map((f) => f.localVirtualPath);
+            for (const hostPath of pulled.localHostPaths) {
+              const art = detectArtifactFromPath(hostPath, request.runId, workspace.id);
+              if (art) {
+                this.store.saveArtifact(art);
+                emit({
+                  type: 'artifact.detected',
+                  runId: request.runId,
+                  artifact: art,
+                  ts: Date.now(),
+                });
+              }
+            }
+          } catch {
+            // non-fatal
+          }
+        }
+
+        return JSON.stringify(
+          {
+            executedOn: 'remote',
+            nodeId: remoteNode.id,
+            nodeName: remoteNode.name,
+            jobId: job.id,
+            watchId,
+            notifyMode: watchId ? notifyMode : undefined,
+            status: latestStatus,
+            exitCode: latestExitCode,
+            sync: syncInfo,
+            autoPulledFiles,
+            nextLogOffset: nextOffset,
+            outputTail: logText.slice(-16_000),
+            hint:
+              latestStatus === 'running'
+                ? `Job is now running detached in the background on "${remoteNode.name}" and registered with the zero-token persistent local ComputeWatchdog (watchId=${watchId}, notifyMode=${notifyMode}). DO NOT poll in a loop — finish your reply now and tell the user the job is running in the background and will notify them automatically upon completion.`
+                : 'Job finished. If it generated plots/CSVs/summaries not yet pulled, call compute_sync_pull to copy them into /workspace/compute_outputs for Artifact preview.',
+          },
+          null,
+          2,
+        );
+      },
+
+      getJobLogs: async (req) => {
+        const node = resolveNode(req.nodeId);
+        const res = await this.compute.getNodeJobLogs(node.id, req.jobId, req.offset ?? 0);
+        return JSON.stringify(
+          {
+            nodeId: node.id,
+            nodeName: node.name,
+            jobId: res.job.id,
+            status: res.job.status,
+            exitCode: res.job.exitCode ?? null,
+            offset: res.offset,
+            nextOffset: res.nextOffset,
+            truncated: res.truncated,
+            content: res.content.slice(-24_000),
+          },
+          null,
+          2,
+        );
+      },
+
+      killJob: async (req) => {
+        const node = resolveNode(req.nodeId);
+        const job = await this.compute.killNodeJob(node.id, req.jobId);
+        return JSON.stringify({
+          nodeId: node.id,
+          nodeName: node.name,
+          jobId: job.id,
+          status: job.status,
+        });
+      },
+
+      syncPull: async (req) => {
+        const node = resolveNode(req.nodeId);
+        const pulled = await this.compute.pullFilesFromNode(
+          node.id,
+          workspace.rootPath,
+          remoteSubdir,
+          req.paths,
+          req.destDir || 'compute_outputs',
+        );
+        for (const hostPath of pulled.localHostPaths) {
+          const art = detectArtifactFromPath(hostPath, request.runId, workspace.id);
+          if (art) {
+            this.store.saveArtifact(art);
+            emit({
+              type: 'artifact.detected',
+              runId: request.runId,
+              artifact: art,
+              ts: Date.now(),
+            });
+          }
+        }
+        return JSON.stringify(
+          {
+            nodeId: node.id,
+            pulledFiles: pulled.pulledFiles,
+            failedFiles: pulled.failedFiles,
+          },
+          null,
+          2,
+        );
+      },
+    };
+  }
+
+  /**
+   * Local HTTP bridge for Gemini & Codex CLI runs to invoke the EXACT same compute routing
+   * & interactive Local vs Remote approval card as VPS Claude's native MCP tools.
+   */
+  async handleAiComputeDispatch(params: {
+    runId?: string;
+    workspaceId?: string;
+    nodeId?: string;
+    kind: ComputeJobKind;
+    command: string;
+    label?: string;
+    syncWorkspace?: boolean;
+    waitSeconds?: number;
+  }): Promise<string> {
+    const activeBridge = params.runId ? this.activeComputeBridges.get(params.runId) : undefined;
+    if (activeBridge) {
+      return activeBridge.runJob({
+        kind: params.kind,
+        command: params.command,
+        nodeId: params.nodeId,
+        label: params.label,
+        syncWorkspace: params.syncWorkspace,
+        waitSeconds: params.waitSeconds,
+      });
+    }
+    // Fallback if called with workspaceId directly (e.g. local CLI script)
+    const ws = params.workspaceId ? this.store.getWorkspace(params.workspaceId) : null;
+    if (!ws) throw new Error('未找到对应的运行中对话或工作区，无法调度算力任务');
+    const targetNode = this.resolveTargetComputeNode(params.nodeId);
+    if (!targetNode) throw new Error('尚未配置任何远程算力节点');
+    const subdir = computeWorkspaceSubdir(ws.id, ws.name);
+    if (params.syncWorkspace !== false) {
+      await this.compute.pushWorkspaceToNode(targetNode.id, ws.rootPath, subdir);
+    }
+    const job = await this.compute.runNodeJob(targetNode.id, {
+      kind: params.kind,
+      command: params.command,
+      label: params.label,
+      subdir,
+    });
+    return JSON.stringify({ executedOn: 'remote', nodeId: targetNode.id, jobId: job.id, status: job.status });
+  }
+
+  /**
+   * Wakes up the original AI in the originating conversation to summarize & inspect a finished
+   * background compute job (triggered automatically if notifyMode === 'wake-ai', or manually when
+   * the user clicks "让 AI 分析结果" on the completion notification banner).
+   */
+  async triggerWatchAiAnalysis(watchId: string): Promise<RunRecord> {
+    const watch = this.store.getComputeWatch(watchId);
+    if (!watch) throw new Error('未找到对应的后台监控记录');
+    const ws = this.store.getWorkspace(watch.workspaceId);
+    const task = this.store.getTask(watch.taskId);
+    if (!ws || !task) throw new Error('关联的工作区或对话已不存在');
+
+    const statusLabel =
+      watch.status === 'completed'
+        ? `已完成（exitCode=${watch.exitCode ?? 0}）`
+        : watch.status === 'killed'
+          ? '已被终止'
+          : `运行失败（exitCode=${watch.exitCode ?? '?'}）`;
+    const durationText =
+      watch.finishedAt && watch.startedAt
+        ? `${Math.max(1, Math.round((Date.parse(watch.finishedAt) - Date.parse(watch.startedAt)) / 1000))} 秒`
+        : '';
+
+    const promptLines = [
+      `[远程算力任务完成回报 · ${watch.nodeName}]`,
+      `任务名称：${watch.label}（${watch.kind.toUpperCase()} · Job #${watch.jobId}）`,
+      `最终状态：${statusLabel}${durationText ? ` · 耗时约 ${durationText}` : ''}`,
+    ];
+    if (watch.pulledFiles.length > 0) {
+      promptLines.push(`已自动拉回本地的结果文件：${watch.pulledFiles.join(', ')}`);
+    }
+    if (watch.onCompletePrompt) {
+      promptLines.push(`预设检查重点：${watch.onCompletePrompt}`);
+    }
+    if (watch.logTail?.trim()) {
+      promptLines.push('', '远程输出日志尾段：', '```', watch.logTail.slice(-6_000), '```');
+    }
+    promptLines.push(
+      '',
+      '请帮我总结本次远程计算的结果、关键指标或报错原因；如果还有结果图表或数据文件在远程工作区里尚未拉回本地，请按需调用 compute_sync_pull 拉回并给出下一步建议。',
+    );
+
+    const prefs = this.resolvePeerModelPrefs(watch.provider, watch.taskId);
+    const record = await this.startRun({
+      workspaceId: watch.workspaceId,
+      taskId: watch.taskId,
+      provider: watch.provider,
+      model: prefs.model,
+      effort: prefs.effort,
+      permission: 'guided',
+      sessionStrategy: 'resume',
+      userMessage: promptLines.join('\n'),
+      computePolicy: 'ask',
+      preferredComputeNodeId: watch.nodeId,
+    });
+
+    this.store.updateComputeWatch(watch.id, { dismissed: true });
+    const updated = this.store.getComputeWatch(watch.id);
+    if (updated) {
+      this.emit('compute-watch', { type: 'compute.watch.updated', watch: updated, ts: Date.now() });
+    }
+    return record;
+  }
+
+  private verifyPeerBridge(runId: string, token: string) {
+    const entry = this.activePeerBridges.get(runId);
+    if (!entry) {
+      throw new Error('该运行已结束或未启用内部协作桥。');
+    }
+    const a = Buffer.from(token.trim(), 'utf8');
+    const b = Buffer.from(entry.token, 'utf8');
+    if (a.length !== b.length || !timingSafeEqual(a, b)) {
+      throw new Error('Peer bridge token 无效。');
+    }
+    return entry;
+  }
+
+  async handleLocalPeerConsult(
+    runId: string,
+    token: string,
+    req: PeerConsultRequest,
+  ): Promise<PeerConsultResult> {
+    const entry = this.verifyPeerBridge(runId, token);
+    if (!entry.consultPeer) {
+      throw new Error('当前轮次不允许发起 peer_consult。');
+    }
+    return entry.consultPeer(req);
+  }
+
+  async handleLocalPeerDispatch(
+    runId: string,
+    token: string,
+    req: PeerDispatchRequest,
+  ): Promise<PeerDispatchResult> {
+    const entry = this.verifyPeerBridge(runId, token);
+    if (!entry.dispatchPeer) {
+      throw new Error('当前轮次不允许发起 peer_dispatch（例如只读模式或已达最大派发跳数）。');
+    }
+    return entry.dispatchPeer(req);
+  }
+
+  handleLocalPeerStatus(runId: string, token: string, peerRunId: string): PeerRunStatus | null {
+    const entry = this.verifyPeerBridge(runId, token);
+    if (!entry.getPeerRunStatus) return null;
+    return entry.getPeerRunStatus(peerRunId);
   }
 }

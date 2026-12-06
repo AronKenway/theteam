@@ -18,6 +18,8 @@ import type {
   UpdateResearchNodeInput,
   ResolveApprovalInput,
   RoundtableInput,
+  RunComputeJobInput,
+  SaveComputeNodeInput,
   SaveVpsProfileInput,
   SideAskInput,
   StartRunInput,
@@ -52,6 +54,7 @@ import {
   getCurrentAppVersion,
   startDownloadAndInstallUpdate,
 } from '../runtime/updater.js';
+import { installOrUpdateLocalCli } from '../runtime/cli-installer.js';
 
 export interface DaemonServerOptions {
   host?: string;
@@ -73,6 +76,7 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
   const orchestrator = options.orchestrator ?? new HarnessOrchestrator();
   const vpsBrowserManager = new VpsBrowserManager();
   const vpsClaudeLoginManager = new VpsClaudeLoginManager();
+  const computeManager = orchestrator.compute;
   const wsClients = new Set<WebSocket>();
   let localMcpsAutoSeeded = false;
 
@@ -93,6 +97,10 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
   };
   const onResearch = (payload: Record<string, unknown>) => broadcast(payload);
   orchestrator.on('research', onResearch);
+  const onComputeWatch = (payload: Record<string, unknown>) => broadcast(payload);
+  orchestrator.on('compute-watch', onComputeWatch);
+  // Resume any unfinished long-running remote compute job watches left in SQLite across restarts
+  orchestrator.computeWatchdog.resumeFromStore();
 
   const server = http.createServer(async (req, res) => {
     setCorsHeaders(res);
@@ -1089,6 +1097,179 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         return streamFileWithRange(req, res, item.localPath, item.mimeType);
       }
 
+      // ---- Compute Nodes (Local + Remote GPU / Lab Workstations) ----
+      if (method === 'POST' && pathname === '/api/compute/ai-dispatch') {
+        const body = await readJsonBody<{
+          runId?: string;
+          workspaceId?: string;
+          nodeId?: string;
+          kind?: 'matlab' | 'python' | 'shell';
+          command?: string;
+          label?: string;
+          syncWorkspace?: boolean;
+          waitSeconds?: number;
+        }>(req);
+        const resultText = await orchestrator.handleAiComputeDispatch({
+          runId: body.runId,
+          workspaceId: body.workspaceId,
+          nodeId: body.nodeId,
+          kind: body.kind === 'matlab' || body.kind === 'python' ? body.kind : 'shell',
+          command: String(body.command ?? ''),
+          label: body.label,
+          syncWorkspace: body.syncWorkspace,
+          waitSeconds: body.waitSeconds,
+        });
+        return sendJson(res, 200, { ok: true, output: resultText });
+      }
+      if (method === 'GET' && pathname === '/api/compute/local-metrics') {
+        const metrics = await computeManager.getLocalMetrics();
+        return sendJson(res, 200, { metrics });
+      }
+      if (method === 'GET' && pathname === '/api/compute/nodes') {
+        return sendJson(res, 200, { nodes: orchestrator.store.listComputeNodes() });
+      }
+      if (method === 'POST' && pathname === '/api/compute/nodes') {
+        const body = await readJsonBody<SaveComputeNodeInput>(req);
+        const node = orchestrator.store.saveComputeNode(body);
+        computeManager.closeNodeTunnel(node.id);
+        return sendJson(res, 200, { node });
+      }
+      const computeNodeDeleteMatch = pathname.match(/^\/api\/compute\/nodes\/([^/]+)$/);
+      if (method === 'DELETE' && computeNodeDeleteMatch) {
+        const id = decodeURIComponent(computeNodeDeleteMatch[1]);
+        computeManager.closeNodeTunnel(id);
+        orchestrator.store.deleteComputeNode(id);
+        return sendJson(res, 200, { ok: true });
+      }
+      const computeProvisionMatch = pathname.match(/^\/api\/compute\/nodes\/([^/]+)\/provision-relay$/);
+      if (method === 'POST' && computeProvisionMatch) {
+        const id = decodeURIComponent(computeProvisionMatch[1]);
+        const result = await computeManager.provisionVpsRelay(id);
+        return sendJson(res, 200, { result, node: orchestrator.store.getComputeNode(id) });
+      }
+      const computeDeployMatch = pathname.match(/^\/api\/compute\/nodes\/([^/]+)\/deploy-bundle$/);
+      if (method === 'GET' && computeDeployMatch) {
+        const id = decodeURIComponent(computeDeployMatch[1]);
+        const bundle = computeManager.generateDeployBundle(id);
+        return sendJson(res, 200, { bundle });
+      }
+      const computeMetricsMatch = pathname.match(/^\/api\/compute\/nodes\/([^/]+)\/metrics$/);
+      if (method === 'GET' && computeMetricsMatch) {
+        const id = decodeURIComponent(computeMetricsMatch[1]);
+        const metrics = await computeManager.getNodeMetrics(id);
+        return sendJson(res, 200, { metrics });
+      }
+      const computeJobsListMatch = pathname.match(/^\/api\/compute\/nodes\/([^/]+)\/jobs$/);
+      if (method === 'GET' && computeJobsListMatch) {
+        const id = decodeURIComponent(computeJobsListMatch[1]);
+        const jobs = await computeManager.listNodeJobs(id);
+        return sendJson(res, 200, { jobs });
+      }
+      const computeJobsRunMatch = pathname.match(/^\/api\/compute\/nodes\/([^/]+)\/jobs\/run$/);
+      if (method === 'POST' && computeJobsRunMatch) {
+        const id = decodeURIComponent(computeJobsRunMatch[1]);
+        const body = await readJsonBody<RunComputeJobInput>(req);
+        const job = await computeManager.runNodeJob(id, body);
+        return sendJson(res, 201, { job });
+      }
+      const computeJobLogsMatch = pathname.match(/^\/api\/compute\/nodes\/([^/]+)\/jobs\/([^/]+)\/logs$/);
+      if (method === 'GET' && computeJobLogsMatch) {
+        const id = decodeURIComponent(computeJobLogsMatch[1]);
+        const jobId = decodeURIComponent(computeJobLogsMatch[2]);
+        const offset = Number(url.searchParams.get('offset') ?? '0') || 0;
+        const result = await computeManager.getNodeJobLogs(id, jobId, offset);
+        return sendJson(res, 200, result);
+      }
+      const computeJobKillMatch = pathname.match(/^\/api\/compute\/nodes\/([^/]+)\/jobs\/([^/]+)\/kill$/);
+      if (method === 'POST' && computeJobKillMatch) {
+        const id = decodeURIComponent(computeJobKillMatch[1]);
+        const jobId = decodeURIComponent(computeJobKillMatch[2]);
+        const job = await computeManager.killNodeJob(id, jobId);
+        return sendJson(res, 200, { job });
+      }
+      if (method === 'GET' && pathname === '/api/compute/watches') {
+        return sendJson(res, 200, { watches: orchestrator.store.listComputeWatches(30) });
+      }
+      const computeWatchAnalyzeMatch = pathname.match(/^\/api\/compute\/watches\/([^/]+)\/analyze$/);
+      if (method === 'POST' && computeWatchAnalyzeMatch) {
+        const id = decodeURIComponent(computeWatchAnalyzeMatch[1]);
+        const run = await orchestrator.triggerWatchAiAnalysis(id);
+        return sendJson(res, 200, { run });
+      }
+      const computeWatchDismissMatch = pathname.match(/^\/api\/compute\/watches\/([^/]+)\/dismiss$/);
+      if (method === 'POST' && computeWatchDismissMatch) {
+        const id = decodeURIComponent(computeWatchDismissMatch[1]);
+        const watch = orchestrator.computeWatchdog.dismissWatch(id);
+        return sendJson(res, watch ? 200 : 404, { ok: Boolean(watch), watch });
+      }
+
+      // ---- Local CLI 1-Click Install / Update (agy / codex) ----
+      if (method === 'POST' && pathname === '/api/cli/install-or-update') {
+        const body = await readJsonBody<{ target?: 'agy' | 'codex' }>(req);
+        if (body.target !== 'agy' && body.target !== 'codex') {
+          return sendJson(res, 400, { error: 'target must be "agy" or "codex"' });
+        }
+        const result = await installOrUpdateLocalCli(body.target);
+        return sendJson(res, result.ok ? 200 : 500, { result });
+      }
+
+      // ---- Three-Way Local Peer Collaboration Bridge (Gemini & Codex <-> All Teammates) ----
+      const peerConsultMatch = pathname.match(/^\/api\/runs\/([^/]+)\/peer-consult$/);
+      if (method === 'POST' && peerConsultMatch) {
+        const runId = decodeURIComponent(peerConsultMatch[1]);
+        const authHeader = String(req.headers.authorization ?? '');
+        const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+        const body = await readJsonBody<{
+          peer?: ProviderId;
+          question?: string;
+          files?: string[];
+          includeGitDiff?: boolean;
+          blind?: boolean;
+        }>(req);
+        if (!body.peer || !body.question?.trim()) {
+          return sendJson(res, 400, { error: 'peer and question are required' });
+        }
+        const result = await orchestrator.handleLocalPeerConsult(runId, token, {
+          peer: body.peer,
+          question: body.question.trim(),
+          files: body.files,
+          includeGitDiff: body.includeGitDiff,
+          blind: body.blind,
+        });
+        return sendJson(res, 200, result);
+      }
+
+      const peerDispatchMatch = pathname.match(/^\/api\/runs\/([^/]+)\/peer-dispatch$/);
+      if (method === 'POST' && peerDispatchMatch) {
+        const runId = decodeURIComponent(peerDispatchMatch[1]);
+        const authHeader = String(req.headers.authorization ?? '');
+        const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+        const body = await readJsonBody<{
+          peer?: ProviderId;
+          instruction?: string;
+          sessionStrategy?: 'fresh' | 'resume';
+        }>(req);
+        if (!body.peer || !body.instruction?.trim()) {
+          return sendJson(res, 400, { error: 'peer and instruction are required' });
+        }
+        const result = await orchestrator.handleLocalPeerDispatch(runId, token, {
+          peer: body.peer,
+          instruction: body.instruction.trim(),
+          sessionStrategy: body.sessionStrategy,
+        });
+        return sendJson(res, 200, result);
+      }
+
+      const peerStatusMatch = pathname.match(/^\/api\/runs\/([^/]+)\/peer-status\/([^/]+)$/);
+      if (method === 'GET' && peerStatusMatch) {
+        const runId = decodeURIComponent(peerStatusMatch[1]);
+        const peerRunId = decodeURIComponent(peerStatusMatch[2]);
+        const authHeader = String(req.headers.authorization ?? '');
+        const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+        const status = orchestrator.handleLocalPeerStatus(runId, token, peerRunId);
+        return sendJson(res, status ? 200 : 404, status ?? { error: 'Peer run not found' });
+      }
+
       sendJson(res, 404, { error: `Route not found: ${method} ${pathname}` });
     } catch (err) {
       sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
@@ -1142,8 +1323,11 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
     close: async () => {
       orchestrator.off('event', onEvent);
       orchestrator.off('research', onResearch);
+      orchestrator.off('compute-watch', onComputeWatch);
       vpsClaudeLoginManager.closeAll();
       vpsBrowserManager.closeAll();
+      orchestrator.computeWatchdog.close();
+      computeManager.closeAll();
       for (const client of wsClients) client.close();
       wsClients.clear();
       await new Promise<void>((resolve) => wssBrowser.close(() => resolve()));

@@ -4,6 +4,14 @@ import type {
   ArtifactItem,
   AttachmentItem,
   BlindProposalInput,
+  ComputeDeployBundle,
+  ComputeJobLogsResult,
+  ComputeJobRecord,
+  ComputeNode,
+  ComputeNodeMetrics,
+  ComputeRelayProvisionResult,
+  ComputeWatchRecord,
+  ComputeWatchUpdatedEvent,
   ConsumeResetCreditOutcome,
   ContextItem,
   ContextPack,
@@ -17,6 +25,8 @@ import type {
   UpdateResearchNodeInput,
   ImportVpsSessionInput,
   ImportVpsSessionResult,
+  LocalCliInstallResult,
+  LocalCliInstallTarget,
   McpProbeResult,
   McpServerConfig,
   NormalizedEvent,
@@ -25,7 +35,9 @@ import type {
   ProviderHealth,
   ProviderQuota,
   RoundtableInput,
+  RunComputeJobInput,
   RunRecord,
+  SaveComputeNodeInput,
   SaveVpsProfileInput,
   SideAskInput,
   SkillItem,
@@ -681,12 +693,75 @@ export const daemonApi = {
     const base = await getDaemonUrl();
     return `${base}/api/artifacts/${encodeURIComponent(artifactId)}/raw?workspaceId=${encodeURIComponent(workspaceId)}`;
   },
+
+  // Compute Nodes (Local + Remote GPU / Lab Workstations)
+  getLocalComputeMetrics: () =>
+    apiFetch<{ metrics: ComputeNodeMetrics }>('/api/compute/local-metrics'),
+  listComputeNodes: () => apiFetch<{ nodes: ComputeNode[] }>('/api/compute/nodes'),
+  saveComputeNode: (input: SaveComputeNodeInput) =>
+    apiFetch<{ node: ComputeNode }>('/api/compute/nodes', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  deleteComputeNode: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/compute/nodes/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  provisionComputeRelay: (id: string) =>
+    apiFetch<{ result: ComputeRelayProvisionResult; node: ComputeNode | null }>(
+      `/api/compute/nodes/${encodeURIComponent(id)}/provision-relay`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+  getComputeDeployBundle: (id: string) =>
+    apiFetch<{ bundle: ComputeDeployBundle }>(
+      `/api/compute/nodes/${encodeURIComponent(id)}/deploy-bundle`,
+    ),
+  getComputeNodeMetrics: (id: string) =>
+    apiFetch<{ metrics: ComputeNodeMetrics }>(
+      `/api/compute/nodes/${encodeURIComponent(id)}/metrics`,
+    ),
+  listComputeJobs: (id: string) =>
+    apiFetch<{ jobs: ComputeJobRecord[] }>(`/api/compute/nodes/${encodeURIComponent(id)}/jobs`),
+  runComputeJob: (id: string, input: RunComputeJobInput) =>
+    apiFetch<{ job: ComputeJobRecord }>(`/api/compute/nodes/${encodeURIComponent(id)}/jobs/run`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  getComputeJobLogs: (id: string, jobId: string, offset = 0) =>
+    apiFetch<ComputeJobLogsResult>(
+      `/api/compute/nodes/${encodeURIComponent(id)}/jobs/${encodeURIComponent(jobId)}/logs?offset=${offset}`,
+    ),
+  killComputeJob: (id: string, jobId: string) =>
+    apiFetch<{ job: ComputeJobRecord }>(
+      `/api/compute/nodes/${encodeURIComponent(id)}/jobs/${encodeURIComponent(jobId)}/kill`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+  listComputeWatches: () =>
+    apiFetch<{ watches: ComputeWatchRecord[] }>('/api/compute/watches'),
+  analyzeComputeWatch: (watchId: string) =>
+    apiFetch<{ run: RunRecord }>(`/api/compute/watches/${encodeURIComponent(watchId)}/analyze`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  dismissComputeWatch: (watchId: string) =>
+    apiFetch<{ ok: boolean; watch?: ComputeWatchRecord }>(
+      `/api/compute/watches/${encodeURIComponent(watchId)}/dismiss`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+
+  // Local CLI 1-Click Install / Update (agy / codex)
+  installOrUpdateLocalCli: (target: LocalCliInstallTarget) =>
+    apiFetch<{ result: LocalCliInstallResult }>('/api/cli/install-or-update', {
+      method: 'POST',
+      body: JSON.stringify({ target }),
+    }),
 };
 
 export function subscribeEvents(
   onEvent: (ev: NormalizedEvent) => void,
   onStatus?: (connected: boolean) => void,
   onResearch?: (ev: ResearchUpdatedEvent) => void,
+  onComputeWatch?: (ev: ComputeWatchUpdatedEvent) => void,
 ): () => void {
   let ws: WebSocket | null = null;
   let closed = false;
@@ -710,10 +785,17 @@ export function subscribeEvents(
       socket.onmessage = (msg) => {
         if (closed) return;
         try {
-          const parsed = JSON.parse(String(msg.data)) as NormalizedEvent | ResearchUpdatedEvent;
-          // Research events have no runId; keep them out of the run event stream entirely.
+          const parsed = JSON.parse(String(msg.data)) as
+            | NormalizedEvent
+            | ResearchUpdatedEvent
+            | ComputeWatchUpdatedEvent;
+          // Non-run broadcasts stay out of the run event stream.
           if (parsed.type === 'research.updated') {
             onResearch?.(parsed);
+            return;
+          }
+          if (parsed.type === 'compute.watch.updated') {
+            onComputeWatch?.(parsed);
             return;
           }
           onEvent(parsed);

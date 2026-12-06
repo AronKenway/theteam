@@ -1,6 +1,7 @@
 import type {
   ApprovalDecision,
   AttachmentItem,
+  ComputePolicy,
   ContextItem,
   PermissionTier,
   ProviderId,
@@ -44,6 +45,8 @@ export interface StartRunInput {
   extraFilePaths?: string[];
   requireStructuredHandoff?: boolean;
   teamRoleMode?: TeamRoleMode;
+  computePolicy?: ComputePolicy;
+  preferredComputeNodeId?: string;
 }
 
 export interface BlindProposalInput {

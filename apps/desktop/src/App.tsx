@@ -17,6 +17,7 @@ import {
   PanelRight,
   Pencil,
   Plus,
+  Server,
   Settings,
   Sparkles,
   Trash2,
@@ -25,7 +26,11 @@ import type {
   ApprovalDecision,
   ArtifactItem,
   AttachmentItem,
+  ComputePolicy,
+  ComputeWatchRecord,
+  ComputeWatchUpdatedEvent,
   ContextPack,
+  LocalCliInstallTarget,
   McpServerConfig,
   NormalizedEvent,
   PermissionTier,
@@ -52,6 +57,7 @@ import { clampEffortForModel, normalizeModelId } from './lib/modelCatalog';
 import { ArtifactPreviewPane } from './components/ArtifactPreviewPane';
 import { AmbientAuraCanvas } from './components/AmbientAuraCanvas';
 import { ClaudeWebImportModal } from './components/ClaudeWebImportModal';
+import { ComputeNodesModal } from './components/ComputeNodesModal';
 import { ContextInspector } from './components/ContextInspector';
 import { AgentAvatar, HeaderQuotaAvatarBar, type MemberConfig } from './components/MemberAvatars';
 import { RoundtableModal } from './components/RoundtableModal';
@@ -334,7 +340,7 @@ export function App() {
     } catch {
       // ignore
     }
-    return 'duo-claude';
+    return 'free';
   });
 
   const teamRoleMode: TeamRoleMode = collabMode.startsWith('roundtable')
@@ -388,6 +394,46 @@ export function App() {
   const vpsLoginOpenedUrlRef = useRef<string | null>(null);
   const [mcpServers, setMcpServers] = useState<McpServerConfig[]>([]);
   const [importOpen, setImportOpen] = useState(false);
+  const [computeModalOpen, setComputeModalOpen] = useState(false);
+  const [computePolicy, setComputePolicy] = useState<ComputePolicy>(() => {
+    try {
+      const saved = localStorage.getItem('myharness.computePolicy');
+      if (saved === 'local-only' || saved === 'ask' || saved === 'prefer-remote') return saved;
+    } catch {
+      // ignore
+    }
+    return 'ask';
+  });
+  const [preferredComputeNodeId, setPreferredComputeNodeId] = useState<string>(() => {
+    try {
+      return localStorage.getItem('myharness.preferredComputeNodeId') || '';
+    } catch {
+      return '';
+    }
+  });
+  const handleChangeComputePolicy = useCallback((next: ComputePolicy) => {
+    setComputePolicy(next);
+    try {
+      localStorage.setItem('myharness.computePolicy', next);
+    } catch {
+      // ignore
+    }
+  }, []);
+  const handleChangePreferredComputeNodeId = useCallback((nextId: string) => {
+    setPreferredComputeNodeId(nextId);
+    try {
+      localStorage.setItem('myharness.preferredComputeNodeId', nextId);
+    } catch {
+      // ignore
+    }
+  }, []);
+  const [computeSummary, setComputeSummary] = useState<{
+    total: number;
+    onlineCount: number;
+    runningJobs: number;
+  }>({ total: 0, onlineCount: 0, runningJobs: 0 });
+  const [computeWatches, setComputeWatches] = useState<ComputeWatchRecord[]>([]);
+  const [analyzingWatchId, setAnalyzingWatchId] = useState<string | null>(null);
   const [roundtableOpen, setRoundtableOpen] = useState(false);
   const [roundtableDraft, setRoundtableDraft] = useState('');
   const [newWsModal, setNewWsModal] = useState(false);
@@ -599,6 +645,12 @@ export function App() {
     return res;
   }, [handleRefreshQuotas]);
 
+  const handleInstallOrUpdateCli = useCallback(async (target: LocalCliInstallTarget) => {
+    const res = await daemonApi.installOrUpdateLocalCli(target);
+    await handleRefreshQuotas(true);
+    return res.result;
+  }, [handleRefreshQuotas]);
+
   const handleToggleMcpServer = useCallback(async (srv: McpServerConfig) => {
     await daemonApi.saveMcpServer({ ...srv, enabled: !srv.enabled });
     await refreshMcpServers();
@@ -606,19 +658,21 @@ export function App() {
 
   const refreshGlobal = useCallback(async () => {
     try {
-      const [wsRes, vpsRes, healthRes, quotaRes, mcpRes, profileRes] = await Promise.all([
+      const [wsRes, vpsRes, healthRes, quotaRes, mcpRes, profileRes, watchesRes] = await Promise.all([
         daemonApi.listWorkspaces(),
         daemonApi.listVpsProfiles(),
         daemonApi.providersHealth(activeWorkspaceId ?? undefined),
         daemonApi.providersQuotas(),
         daemonApi.listMcpServers().catch(() => ({ servers: [] as McpServerConfig[] })),
         daemonApi.getUserProfile().catch(() => ({ profile: { displayName: '', avatarPreset: 'prism-blue' } as UserProfile })),
+        daemonApi.listComputeWatches().catch(() => ({ watches: [] as ComputeWatchRecord[] })),
       ]);
       setWorkspaces(wsRes.workspaces);
       setVpsProfiles(vpsRes.profiles);
       setProviderHealth(healthRes.providers);
       setMcpServers(mcpRes.servers);
       setUserProfile(profileRes.profile);
+      setComputeWatches(watchesRes.watches);
       setProviderQuotas((prev) => {
         const next = { ...prev };
         for (const q of quotaRes.quotas) {
@@ -1051,8 +1105,22 @@ export function App() {
           void refreshContextPack();
         }
       },
+      (ev: ComputeWatchUpdatedEvent) => {
+        setComputeWatches((prev) => {
+          if (ev.watch.dismissed) {
+            return prev.filter((w) => w.id !== ev.watch.id);
+          }
+          const exists = prev.some((w) => w.id === ev.watch.id);
+          return exists
+            ? prev.map((w) => (w.id === ev.watch.id ? ev.watch : w))
+            : [ev.watch, ...prev];
+        });
+        if (ev.watch.status === 'completed' && ev.watch.pulledFiles.length > 0 && ev.watch.workspaceId === activeWorkspaceIdRef.current) {
+          void refreshWorkspaceData(ev.watch.workspaceId);
+        }
+      },
     );
-  }, [activeTaskId, refreshContextPack, refreshGlobal, refreshResearchGraph]);
+  }, [activeTaskId, refreshContextPack, refreshGlobal, refreshResearchGraph, refreshWorkspaceData]);
 
   const handlePickFolder = async () => {
     setPickingFolder(true);
@@ -1339,6 +1407,8 @@ export function App() {
           extraFilePaths: extraFiles,
           requireStructuredHandoff: requireHandoff,
           teamRoleMode,
+          computePolicy,
+          preferredComputeNodeId: preferredComputeNodeId || undefined,
         });
         return {
           record: run,
@@ -1454,6 +1524,11 @@ export function App() {
         'gemini-local': memberConfigs['gemini-local'].effort,
       },
     });
+    if (activeTask && (activeTask.title === '新对话' || activeTask.title === '默认任务')) {
+      void daemonApi.listTasks(activeWorkspaceId).then(({ tasks: updated }) => {
+        setTasksByWorkspace((prev) => ({ ...prev, [activeWorkspaceId]: updated }));
+      });
+    }
   };
 
   const handleParallelReview = async () => {
@@ -1522,6 +1597,11 @@ export function App() {
       efforts,
       attachments,
     });
+    if (activeTask && (activeTask.title === '新对话' || activeTask.title === '默认任务')) {
+      void daemonApi.listTasks(activeWorkspaceId).then(({ tasks: updated }) => {
+        setTasksByWorkspace((prev) => ({ ...prev, [activeWorkspaceId]: updated }));
+      });
+    }
     setRuns((prev) => {
       const existing = new Set(prev.map((r) => r.record.id));
       const added: LiveRunView[] = createdRuns
@@ -2206,6 +2286,7 @@ export function App() {
             onUpdateMemberConfig={handleUpdateMemberConfig}
             onRefreshQuotas={handleRefreshQuotas}
             onConsumeResetCredit={handleConsumeResetCredit}
+            onInstallOrUpdateCli={handleInstallOrUpdateCli}
           />
 
           <div className="flex shrink-0 items-center gap-1.5">
@@ -2243,6 +2324,34 @@ export function App() {
                   {hasLiveSession && vpsBrowserMinimized && (
                     <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400 shadow-[0_0_6px_#34d399]" />
                   )}
+                </button>
+              );
+            })()}
+            {(() => {
+              const activeWatchCount = computeWatches.filter((w) => w.status === 'watching').length;
+              const badgeCount = Math.max(computeSummary.runningJobs, activeWatchCount);
+              return (
+                <button
+                  type="button"
+                  onClick={() => setComputeModalOpen(true)}
+                  title="管理本机与远程算力服务器（实验室 GPU / MATLAB / Python），查看实时显存占用与远程任务"
+                  className={`relative inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                    computeModalOpen
+                      ? 'bg-[var(--bg-active)] text-[var(--text-primary)] ring-1 ring-[var(--border-strong)]'
+                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <Server
+                    className={`h-3.5 w-3.5 ${computeSummary.onlineCount > 0 || activeWatchCount > 0 ? 'text-emerald-400' : ''}`}
+                  />
+                  <span>算力设备</span>
+                  {badgeCount > 0 ? (
+                    <span className="rounded-full bg-amber-500/20 px-1.5 py-0.2 font-mono text-[10px] font-semibold text-amber-300">
+                      {badgeCount}
+                    </span>
+                  ) : computeSummary.onlineCount > 0 ? (
+                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_6px_#34d399]" />
+                  ) : null}
                 </button>
               );
             })()}
@@ -3037,6 +3146,101 @@ export function App() {
           />
         );
       })()}
+
+      {/* Floating Completion Toast Stack for Finished Long-Running Remote Compute Jobs */}
+      {(() => {
+        const finishedWatches = computeWatches.filter(
+          (w) => !w.dismissed && (w.status === 'completed' || w.status === 'failed' || w.status === 'killed'),
+        );
+        if (finishedWatches.length === 0) return null;
+        return (
+          <div className="fixed right-5 top-14 z-50 flex w-96 max-w-[92vw] flex-col gap-2.5">
+            {finishedWatches.slice(0, 3).map((w) => {
+              const ok = w.status === 'completed';
+              const busy = analyzingWatchId === w.id;
+              return (
+                <div
+                  key={w.id}
+                  className={`rounded-2xl border p-3.5 shadow-2xl backdrop-blur-md animate-prism-pop ${
+                    ok
+                      ? 'border-emerald-500/40 bg-[var(--bg-popover)]/95'
+                      : 'border-rose-500/40 bg-[var(--bg-popover)]/95'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
+                        <Server className={`h-3.5 w-3.5 shrink-0 ${ok ? 'text-emerald-400' : 'text-rose-400'}`} />
+                        <span className="truncate">
+                          {w.nodeName} · {ok ? '计算已完成' : w.status === 'killed' ? '任务已终止' : '计算失败'}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 truncate text-[11px] text-[var(--text-secondary)]">
+                        {w.label}（{w.kind.toUpperCase()} · #{w.jobId}）
+                      </div>
+                      {w.pulledFiles.length > 0 && (
+                        <div className="mt-1 text-[10.5px] text-emerald-400">
+                          已自动拉回 {w.pulledFiles.length} 个结果文件至 Artifacts
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={async () => {
+                        setAnalyzingWatchId(w.id);
+                        try {
+                          if (activeWorkspaceId !== w.workspaceId) setActiveWorkspaceId(w.workspaceId);
+                          if (activeTaskId !== w.taskId) setActiveTaskId(w.taskId);
+                          await daemonApi.analyzeComputeWatch(w.id);
+                          setComputeWatches((prev) => prev.filter((item) => item.id !== w.id));
+                        } finally {
+                          setAnalyzingWatchId(null);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-solid)] px-2.5 py-1 font-medium text-white hover:opacity-90 disabled:opacity-50"
+                    >
+                      <Sparkles className="h-3 w-3" />
+                      <span>{busy ? '正在唤醒 AI...' : '让 AI 分析结果'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setComputeModalOpen(true)}
+                      className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      查看日志
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await daemonApi.dismissComputeWatch(w.id).catch(() => {});
+                        setComputeWatches((prev) => prev.filter((item) => item.id !== w.id));
+                      }}
+                      className="ml-auto rounded-lg px-2 py-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      知道了
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        );
+      })()}
+
+      {/* Compute Devices & Remote GPU Nodes Modal */}
+      <ComputeNodesModal
+        open={computeModalOpen}
+        onClose={() => setComputeModalOpen(false)}
+        vpsProfiles={vpsProfiles}
+        computePolicy={computePolicy}
+        onChangeComputePolicy={handleChangeComputePolicy}
+        preferredNodeId={preferredComputeNodeId || undefined}
+        onChangePreferredNodeId={handleChangePreferredComputeNodeId}
+        onNodesSummaryChange={setComputeSummary}
+      />
 
       {/* Multi-Model Roundtable Modal */}
       <RoundtableModal

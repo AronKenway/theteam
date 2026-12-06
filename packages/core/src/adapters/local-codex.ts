@@ -1,5 +1,5 @@
 import type { NormalizedEvent, ProviderHealth, RunRequest } from '@theteam/shared';
-import { killProcessTree, probeCliVersion, spawnCli } from '../process-utils.js';
+import { killProcessTree, pickNewestCodexBinary, probeCliVersion, spawnCli } from '../process-utils.js';
 import { computeCodexDisabledMcpNames, readCodexConfigMcpNames } from '../runtime/mcp-registry.js';
 import { readCodexLastContextTokens, readCodexLocalQuota } from '../runtime/quota-reader.js';
 import { sharedCodexAppServer } from './codex-app-server.js';
@@ -229,7 +229,10 @@ export function normalizeCodexEvent(
       return;
     }
     state.hadStructuredError = true;
-    emit({ type: 'run.error', runId, code: 'CODEX_ERROR', message, recoverable: true, ts: now });
+    const friendlyMessage = /model is not supported when using Codex with a ChatGPT account/i.test(message)
+      ? `${message}\n提示：可能是本机 Codex CLI 版本较旧或当前账号不支持所选模型，请在顶部 Codex 状态卡点击「一键更新 Codex CLI」，或将模型切回「默认模型 (Codex config.toml)」。`
+      : message;
+    emit({ type: 'run.error', runId, code: 'CODEX_ERROR', message: friendlyMessage, recoverable: true, ts: now });
   }
 }
 
@@ -262,16 +265,20 @@ export class LocalCodexAdapter implements WorkerAdapter {
   private readonly appServer = sharedCodexAppServer;
 
   async checkHealth(): Promise<ProviderHealth> {
-    const version = await probeCliVersion('codex', ['--version']);
+    const best = await pickNewestCodexBinary();
+    const version = best?.version ?? (await probeCliVersion('codex', ['--version']));
     return {
       provider: this.id,
       available: Boolean(version),
       version: version ?? undefined,
-      detail: version ? `本地常驻 app-server 可用 (${version})` : '未检测到本地 codex CLI',
+      detail: version
+        ? `本地常驻 app-server 可用 (${version})`
+        : '未检测到本地 codex CLI（可点击「安装/更新 Codex CLI」）',
     };
   }
 
   async run(request: RunRequest, ctx: RunExecutionContext): Promise<WorkerRunResult> {
+    await pickNewestCodexBinary().catch(() => null);
     const disabledMcpNames = computeCodexDisabledMcpNames(
       readCodexConfigMcpNames(),
       ctx.enabledMcpNames ?? [],

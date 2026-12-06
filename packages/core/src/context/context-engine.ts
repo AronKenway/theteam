@@ -542,6 +542,14 @@ export class ContextEngine {
       parts.push(attLines.join('\n'));
     }
 
+    if (request.computeContextSummary?.trim()) {
+      parts.push(request.computeContextSummary.trim());
+    }
+
+    if (request.peerBridgePrompt?.trim()) {
+      parts.push(request.peerBridgePrompt.trim());
+    }
+
     if (request.dispatch) {
       parts.push(renderDispatchBlock(request.dispatch));
     }

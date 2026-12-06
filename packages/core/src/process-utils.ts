@@ -172,11 +172,135 @@ function unwrapWindowsCodexNativeExe(resolvedPath: string): string {
   return resolvedPath;
 }
 
+let preferredCodexCache: { path: string; version: string; ts: number } | null = null;
+
+export function clearPreferredCliCaches(): void {
+  preferredCodexCache = null;
+}
+
+export function parseSemverTuple(raw?: string | null): [number, number, number] | null {
+  if (!raw) return null;
+  const m = raw.match(/(\d+)\.(\d+)\.(\d+)/);
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+export function compareSemver(a?: string | null, b?: string | null): number {
+  const ta = parseSemverTuple(a);
+  const tb = parseSemverTuple(b);
+  if (!ta && !tb) return 0;
+  if (ta && !tb) return 1;
+  if (!ta && tb) return -1;
+  for (let i = 0; i < 3; i++) {
+    if (ta![i] !== tb![i]) return ta![i] - tb![i];
+  }
+  return 0;
+}
+
+export function detectAntigravityDesktopInstalled(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const home = env.USERPROFILE || env.HOME || os.homedir();
+  const localAppData = env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+  const programFiles = env.ProgramFiles || 'C:\\Program Files';
+  const candidates =
+    platform === 'win32'
+      ? [
+          path.join(localAppData, 'Programs', 'antigravity', 'Antigravity.exe'),
+          path.join(programFiles, 'Antigravity', 'Antigravity.exe'),
+        ]
+      : platform === 'darwin'
+        ? ['/Applications/Antigravity.app']
+        : [];
+  return candidates.some((p) => {
+    try {
+      return fs.existsSync(p);
+    } catch {
+      return false;
+    }
+  });
+}
+
+export function collectAllCliCandidates(
+  name: KnownCliName,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  const raw: string[] = [];
+  const pathVal = env.PATH || env.Path || '';
+  const sep = platform === 'win32' ? ';' : ':';
+  const exts = platform === 'win32' ? ['.exe', '.cmd', '.bat'] : [''];
+  if (pathVal) {
+    for (const dir of pathVal.split(sep).map((d) => d.trim().replace(/^"|"$/g, '')).filter(Boolean)) {
+      for (const ext of exts) {
+        raw.push(path.join(dir, `${name}${ext}`));
+      }
+    }
+  }
+  raw.push(...getKnownCliCandidatePaths(name, env, platform));
+
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const cand of raw) {
+    try {
+      if (!fs.existsSync(cand) || !fs.statSync(cand).isFile()) continue;
+      const unwrapped = platform === 'win32' && name === 'codex' ? unwrapWindowsCodexNativeExe(cand) : cand;
+      const key = platform === 'win32' ? unwrapped.toLowerCase() : unwrapped;
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(unwrapped);
+      }
+    } catch {
+      // ignore inaccessible paths
+    }
+  }
+  return out;
+}
+
+/**
+ * When multiple `codex` installations exist (e.g. an ancient npm global `codex` in PATH
+ * alongside a newer Codex Desktop or updated binary), probes all of them and caches the
+ * highest semver binary so old PATH shims never shadow newer Codex CLIs.
+ */
+export async function pickNewestCodexBinary(force = false): Promise<{ path: string; version: string | null } | null> {
+  if (!force && preferredCodexCache && Date.now() - preferredCodexCache.ts < 120_000 && fs.existsSync(preferredCodexCache.path)) {
+    return { path: preferredCodexCache.path, version: preferredCodexCache.version };
+  }
+  const override = process.env[ENV_OVERRIDE_KEY.codex]?.trim();
+  if (override && fs.existsSync(override)) {
+    const resolved = process.platform === 'win32' ? unwrapWindowsCodexNativeExe(override) : override;
+    const ver = await probeCliVersion(resolved, ['--version']);
+    if (ver) {
+      preferredCodexCache = { path: resolved, version: ver, ts: Date.now() };
+      return { path: resolved, version: ver };
+    }
+  }
+
+  const candidates = collectAllCliCandidates('codex');
+  if (candidates.length === 0) return null;
+
+  const probed = await Promise.all(
+    candidates.map(async (p) => ({
+      path: p,
+      version: await probeCliVersion(p, ['--version']),
+    })),
+  );
+  const valid = probed.filter((item): item is { path: string; version: string } => Boolean(item.version));
+  if (valid.length === 0) return null;
+
+  valid.sort((a, b) => compareSemver(b.version, a.version));
+  const best = valid[0];
+  preferredCodexCache = { path: best.path, version: best.version, ts: Date.now() };
+  return best;
+}
+
 /**
  * Resolves a CLI binary (`codex`, `agy`, `gemini`, or an explicit path) by checking:
  * 1. Explicit env override (`THETEAM_CODEX_BIN` / `THETEAM_AGY_BIN` / `THETEAM_GEMINI_BIN`)
- * 2. Current PATH directories (preferring `.exe` over `.cmd` on Windows)
- * 3. Well-known official desktop / npm / pnpm / volta / scoop install paths
+ * 2. Cached newest Codex binary (when using default process.env)
+ * 3. Current PATH directories (preferring `.exe` over `.cmd` on Windows)
+ * 4. Well-known official desktop / npm / pnpm / volta / scoop install paths
  */
 export function resolveCliBinary(
   command: string,
@@ -196,6 +320,14 @@ export function resolveCliBinary(
     const override = env[ENV_OVERRIDE_KEY[baseName]]?.trim();
     if (override && fs.existsSync(override)) {
       return platform === 'win32' && baseName === 'codex' ? unwrapWindowsCodexNativeExe(override) : override;
+    }
+    if (
+      baseName === 'codex' &&
+      env === process.env &&
+      preferredCodexCache &&
+      fs.existsSync(preferredCodexCache.path)
+    ) {
+      return preferredCodexCache.path;
     }
   }
 

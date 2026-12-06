@@ -192,6 +192,14 @@ export interface RunRequest {
   requireStructuredHandoff: boolean;
   /** Optional multi-model role division preset ('off' | 'duo' Claude×Gemini | 'trio' Claude×Gemini×Codex). */
   teamRoleMode?: TeamRoleMode;
+  /** Compute routing policy for this run ('local-only' | 'ask' | 'prefer-remote'). */
+  computePolicy?: ComputePolicy;
+  /** Preferred remote compute node ID when computePolicy !== 'local-only'. */
+  preferredComputeNodeId?: string;
+  /** Strictly sanitized compute hardware summary rendered into AI context (never contains IPs/paths/secrets). */
+  computeContextSummary?: string;
+  /** Local peer collaboration bridge instructions for Gemini/Codex runs (never injected into VPS Claude). */
+  peerBridgePrompt?: string;
   /**
    * When true, tells adapters that support ephemeral mode (e.g. Claude CLI `--no-session-persistence`)
    * not to persist a session transcript on disk (for one-off background syncs, peer consults, roundtables, etc.).
@@ -222,7 +230,16 @@ export interface ApprovalRequest {
   createdAt: string;
 }
 
-export type ApprovalDecision = 'allow-once' | 'allow-run' | 'deny';
+export type ApprovalDecision =
+  | 'allow-once'
+  | 'allow-run'
+  | 'deny'
+  | 'compute-remote'
+  | 'compute-remote-run'
+  | 'compute-remote-wake'
+  | 'compute-remote-wake-run'
+  | 'compute-local'
+  | 'compute-local-run';
 
 export type ArtifactKind =
   | 'html'
@@ -470,4 +487,206 @@ export interface VpsClaudeLoginState {
   logs: string[];
   startedAt: string;
   finishedAt?: string;
+}
+
+// ---- Remote Compute Nodes (Lab GPU / Workstation / Cloud Compute) ----
+
+export type ComputeConnectionMode = 'vps-relay' | 'direct';
+export type ComputeOsHint = 'windows' | 'linux' | 'macos';
+export type ComputeJobKind = 'matlab' | 'python' | 'shell';
+export type ComputePolicy = 'local-only' | 'ask' | 'prefer-remote';
+export type ComputeWatchNotifyMode = 'notify' | 'wake-ai';
+export type ComputeWatchStatus = 'watching' | 'completed' | 'failed' | 'killed' | 'dismissed';
+
+export interface ComputeWatchRecord {
+  id: string;
+  nodeId: string;
+  nodeName: string;
+  jobId: string;
+  workspaceId: string;
+  taskId: string;
+  provider: ProviderId;
+  label: string;
+  kind: ComputeJobKind;
+  remoteSubdir: string;
+  pullPaths: string[];
+  notifyMode: ComputeWatchNotifyMode;
+  onCompletePrompt?: string;
+  status: ComputeWatchStatus;
+  exitCode?: number | null;
+  logTail?: string;
+  pulledFiles: string[];
+  lastCheckedAt?: string;
+  lastError?: string;
+  startedAt: string;
+  finishedAt?: string;
+  dismissed?: boolean;
+}
+
+export interface ComputeWatchUpdatedEvent {
+  type: 'compute.watch.updated';
+  watch: ComputeWatchRecord;
+  ts: number;
+}
+
+export type LocalCliInstallTarget = 'agy' | 'codex';
+
+export interface LocalCliInstallResult {
+  ok: boolean;
+  target: LocalCliInstallTarget;
+  beforeVersion?: string | null;
+  afterVersion?: string | null;
+  binaryPath?: string;
+  message: string;
+  logs: string;
+}
+
+export interface ComputeSyncPushResult {
+  nodeId: string;
+  remoteSubdir: string;
+  uploadedFiles: string[];
+  skippedUnchangedCount: number;
+  skippedLargeCount: number;
+  totalBytesUploaded: number;
+}
+
+export interface ComputeSyncPullResult {
+  nodeId: string;
+  remoteSubdir: string;
+  pulledFiles: Array<{ remotePath: string; localVirtualPath: string; size: number }>;
+  failedFiles: Array<{ remotePath: string; error: string }>;
+}
+
+export interface ComputeNode {
+  id: string;
+  name: string;
+  connectionMode: ComputeConnectionMode;
+  /** VPS profile used as encrypted loopback relay (when connectionMode === 'vps-relay'). */
+  vpsProfileId?: string | null;
+  /** Remote loopback port bound on VPS (127.0.0.1:<relayPort>). */
+  relayPort: number;
+  /** Dedicated isolated nologin SSH user on VPS (never shares account with Claude CLI). */
+  tunnelUser: string;
+  /** Optional direct LAN / Tailscale / public IP (auto-preferred when reachable). */
+  directHost?: string;
+  /** Port listened by compute-agent.py on the compute machine (default 47921). */
+  agentPort: number;
+  /** Sandboxed root directory on the compute machine (contains workspaces/ and datasets/). */
+  workRoot: string;
+  osHint: ComputeOsHint;
+  hasAuthToken: boolean;
+  hasTunnelKey: boolean;
+  relayProvisionedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SaveComputeNodeInput {
+  id?: string;
+  name: string;
+  connectionMode: ComputeConnectionMode;
+  vpsProfileId?: string | null;
+  relayPort?: number;
+  tunnelUser?: string;
+  directHost?: string;
+  agentPort?: number;
+  workRoot?: string;
+  osHint?: ComputeOsHint;
+  /** Optional custom bearer token; omitted = auto-generate 32-byte random hex (or keep existing on update). */
+  authToken?: string;
+}
+
+export interface ComputeGpuMetric {
+  index: number;
+  name: string;
+  memoryUsedMiB: number;
+  memoryTotalMiB: number;
+  utilizationPct: number;
+  temperatureC?: number;
+  driverVersion?: string;
+}
+
+export interface ComputeNodeMetrics {
+  nodeId: string;
+  name: string;
+  online: boolean;
+  route: 'local' | 'direct' | 'vps-relay' | 'offline';
+  latencyMs?: number;
+  hostname?: string;
+  platform?: string;
+  cpuCores?: number;
+  cpuPercent?: number;
+  memoryUsedMB?: number;
+  memoryTotalMB?: number;
+  diskFreeGB?: number;
+  diskTotalGB?: number;
+  workRoot?: string;
+  gpus: ComputeGpuMetric[];
+  runtimes: {
+    python?: string;
+    matlab?: string;
+    node?: string;
+  };
+  activeJobsCount: number;
+  error?: string;
+  checkedAt: string;
+}
+
+export interface ComputeJobRecord {
+  id: string;
+  nodeId: string;
+  label: string;
+  kind: ComputeJobKind;
+  command: string;
+  cwd: string;
+  status: 'running' | 'completed' | 'failed' | 'killed';
+  pid?: number;
+  exitCode?: number | null;
+  startedAt: string;
+  finishedAt?: string;
+}
+
+export interface RunComputeJobInput {
+  kind: ComputeJobKind;
+  command: string;
+  label?: string;
+  /** Relative path under workRoot (defaults to workspaces/default). */
+  subdir?: string;
+  env?: Record<string, string>;
+}
+
+export interface ComputeJobLogsResult {
+  job: ComputeJobRecord;
+  offset: number;
+  nextOffset: number;
+  content: string;
+  truncated?: boolean;
+}
+
+export interface ComputeRelayProvisionResult {
+  ok: boolean;
+  vpsProfileId: string;
+  tunnelUser: string;
+  relayPort: number;
+  publicKeyFingerprint?: string;
+  message: string;
+}
+
+export interface ComputeDeployBundle {
+  nodeId: string;
+  nodeName: string;
+  connectionMode: ComputeConnectionMode;
+  osHint: ComputeOsHint;
+  vpsHost?: string;
+  vpsPort?: number;
+  tunnelUser: string;
+  relayPort: number;
+  agentPort: number;
+  workRoot: string;
+  vpsRelayReady: boolean;
+  /** Copy-pasteable PowerShell script for Windows compute hosts. */
+  windowsInstallScript: string;
+  /** Copy-pasteable Bash script for Linux/macOS compute hosts. */
+  posixInstallScript: string;
+  notes: string[];
 }

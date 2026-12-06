@@ -48,11 +48,13 @@ import type {
   SkillItem,
   UserProfile,
 } from '@theteam/shared';
-import { BLIND_PROPOSAL_PREFIX, dispatchNeedsConfirmation, parseDispatchMessage } from '@theteam/shared';
+import { dispatchNeedsConfirmation } from '@theteam/shared';
 import { daemonApi, getDaemonUrl } from '../lib/api';
 import { getProviderContextSpec } from '../lib/modelCatalog';
+import { parseTimelineMessage } from '../lib/timelineMessage';
 import { AmbientAuraCanvas } from './AmbientAuraCanvas';
 import { ArtifactContextMenu, type ArtifactMenuState } from './ArtifactContextMenu';
+import { ComputeRoutingApprovalCard } from './ComputeRoutingApprovalCard';
 import { ContextVialPopover } from './ContextVialPopover';
 import { LiveWorkProcess } from './LiveWorkProcess';
 import { AgentAvatar, GROUP_MEMBERS, type MemberConfig } from './MemberAvatars';
@@ -378,43 +380,16 @@ const RunBubbleRow = memo(function RunBubbleRow({
   ) as ProviderId[];
   const isRunning = run.record.status === 'running';
   const msg = run.record.userMessage;
-  const dispatchInfo = parseDispatchMessage(msg);
-  const isRoundtable = msg.startsWith('[多模型圆桌协商');
-  const isPeerConsult = msg.startsWith('[跨模型实时协商') || msg.startsWith('[背靠背盲评求助');
-  const isBlindProposal = msg.startsWith(BLIND_PROPOSAL_PREFIX);
-  const isBlindFusion = msg.startsWith(`${BLIND_PROPOSAL_PREFIX} · 自动汇总融合]`);
-  const systemBanner = dispatchInfo
-    ? `模型派发 · 来自 ${dispatchInfo.fromDisplay}`
-    : isBlindFusion
-      ? '背靠背盲出 · 自动汇总融合'
-      : isBlindProposal
-        ? '背靠背盲出方案 · 彼此隔离'
-        : isRoundtable
-          ? msg.split('\n')[0].replace(/^\[|\]$/g, '')
-          : isPeerConsult
-            ? msg.split('\n')[0].replace(/^\[|\]$/g, '')
-            : null;
-  const peerQuestionPreview = dispatchInfo
-    ? dispatchInfo.instruction.replace(/\s+/g, ' ').trim()
-    : isBlindProposal
-      ? msg.split('\n')[1]?.trim() || msg.split('\n').slice(1).join(' ').replace(/\s+/g, ' ').trim()
-      : isPeerConsult
-        ? msg.split('\n').slice(1).join(' ').replace(/\s+/g, ' ').trim()
-        : isRoundtable
-          ? msg.split('\n').slice(1).join(' ').replace(/\s+/g, ' ').trim()
-          : null;
-  const fullSystemPromptBody = dispatchInfo
-    ? dispatchInfo.instruction
-    : isPeerConsult || isRoundtable || isBlindProposal
-      ? msg.split('\n').slice(1).join('\n').trim()
-      : null;
-  const expandLabel = dispatchInfo
-    ? '派发指令'
-    : isBlindProposal
-      ? '原始需求'
-      : isPeerConsult
-        ? '协商内容'
-        : '圆桌议题';
+  const parsedMsg = parseTimelineMessage(msg);
+  const {
+    dispatchInfo,
+    systemBanner,
+    userCollabBadge,
+    displayUserText,
+    systemPreview: peerQuestionPreview,
+    systemBody: fullSystemPromptBody,
+    expandLabel,
+  } = parsedMsg;
 
   const submitInlineEdit = async () => {
     const clean = editDraft.trim();
@@ -481,6 +456,12 @@ const RunBubbleRow = memo(function RunBubbleRow({
           <div className={`flex flex-col items-end ${editing ? 'w-[84%]' : 'max-w-[82%]'}`}>
             <div className="mb-1 flex flex-wrap items-center justify-end gap-1.5 text-[11px] text-[var(--text-muted)]">
               <span>{formatTime(run.record.startedAt)}</span>
+              {userCollabBadge && (
+                <span className="inline-flex items-center gap-1 rounded-full border border-[#9B72CB]/35 bg-[#9B72CB]/14 px-2 py-0.2 text-[10px] font-medium text-[#C5A5F5]">
+                  <EyeOff className="h-2.5 w-2.5 shrink-0" />
+                  <span>{userCollabBadge}</span>
+                </span>
+              )}
               {mentionProviders.map((pid) => {
                 const m = GROUP_MEMBERS[pid] ?? member;
                 return (
@@ -543,12 +524,12 @@ const RunBubbleRow = memo(function RunBubbleRow({
                   className="harness-chat-text rounded-2xl rounded-tr-[4px] border border-[#3186FF]/30 bg-gradient-to-br from-[#3186FF]/22 to-[#5B5CE6]/18 px-4 py-2.5 leading-relaxed text-[var(--text-primary)] shadow-[0_4px_16px_-6px_rgba(49,134,255,0.28)]"
                   style={{ boxShadow: 'var(--specular-top), 0 4px 16px -6px rgba(49,134,255,0.2)' }}
                 >
-                  {msg && <div className="whitespace-pre-wrap">{msg}</div>}
+                  {displayUserText && <div className="whitespace-pre-wrap">{displayUserText}</div>}
                   {run.record.attachments && run.record.attachments.length > 0 && (() => {
                     const imgAtts = run.record.attachments.filter((a) => a.isImage);
                     const fileAtts = run.record.attachments.filter((a) => !a.isImage);
                     return (
-                      <div className={msg ? 'mt-2.5 space-y-2' : 'space-y-2'}>
+                      <div className={displayUserText ? 'mt-2.5 space-y-2' : 'space-y-2'}>
                         {imgAtts.length > 0 && (
                           <div className="flex flex-wrap gap-2">
                             {imgAtts.map((att, idx) => {
@@ -599,7 +580,7 @@ const RunBubbleRow = memo(function RunBubbleRow({
                     type="button"
                     disabled={busyAction}
                     onClick={() => {
-                      setEditDraft(msg);
+                      setEditDraft(displayUserText);
                       setEditing(true);
                     }}
                     title="撤回此轮并修改重发"
@@ -614,7 +595,7 @@ const RunBubbleRow = memo(function RunBubbleRow({
                     onClick={async () => {
                       setBusyAction(true);
                       try {
-                        await onBranchFromRun(run.record.id, false, msg, run.record.attachments);
+                        await onBranchFromRun(run.record.id, false, displayUserText, run.record.attachments);
                       } finally {
                         setBusyAction(false);
                       }
@@ -631,7 +612,7 @@ const RunBubbleRow = memo(function RunBubbleRow({
                     onClick={async () => {
                       setBusyAction(true);
                       try {
-                        await onRetractToComposer(run.record.id, msg, run.record.attachments);
+                        await onRetractToComposer(run.record.id, displayUserText, run.record.attachments);
                       } finally {
                         setBusyAction(false);
                       }
@@ -741,76 +722,85 @@ const RunBubbleRow = memo(function RunBubbleRow({
             {/* peer_dispatch: the executing model judged the order off-intent / unnecessary and asked first */}
             {dispatchNeedsConfirmation(run.record) && <DispatchConfirmBar runId={run.record.id} />}
 
-            {/* Guided Approval Cards */}
+            {/* Guided Approval & Compute Routing Confirmation Cards */}
             {run.approvals.length > 0 && (
               <div className="space-y-2">
-                {run.approvals.map(({ request, decision }) => (
-                  <div
-                    key={request.approvalId}
-                    className={`rounded-xl border text-xs ${
-                      decision
-                        ? 'border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 px-3 py-2'
-                        : 'border-amber-400/50 bg-amber-500/12 p-3'
-                    }`}
-                  >
-                    <div className={`flex justify-between gap-3 ${decision ? 'items-center' : 'items-start'}`}>
-                      <div className={`flex min-w-0 flex-1 gap-2 ${decision ? 'items-center' : 'items-start'}`}>
-                        <Terminal className={`h-3.5 w-3.5 shrink-0 text-amber-400 ${decision ? '' : 'mt-0.5 h-4 w-4'}`} />
+                {run.approvals.map(({ request, decision }) =>
+                  request.toolName === 'compute_run' && request.payload?.kind === 'compute-routing' ? (
+                    <ComputeRoutingApprovalCard
+                      key={request.approvalId}
+                      request={request}
+                      decision={decision}
+                      onResolve={onResolveApproval}
+                    />
+                  ) : (
+                    <div
+                      key={request.approvalId}
+                      className={`rounded-xl border text-xs ${
+                        decision
+                          ? 'border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 px-3 py-2'
+                          : 'border-amber-400/50 bg-amber-500/12 p-3'
+                      }`}
+                    >
+                      <div className={`flex justify-between gap-3 ${decision ? 'items-center' : 'items-start'}`}>
+                        <div className={`flex min-w-0 flex-1 gap-2 ${decision ? 'items-center' : 'items-start'}`}>
+                          <Terminal className={`h-3.5 w-3.5 shrink-0 text-amber-400 ${decision ? '' : 'mt-0.5 h-4 w-4'}`} />
+                          {decision ? (
+                            <div className="flex min-w-0 flex-1 items-center gap-2">
+                              <span className="shrink-0 font-semibold text-[var(--text-secondary)]">
+                                {request.toolName}
+                              </span>
+                              <span
+                                title={request.summary}
+                                className="min-w-0 truncate font-mono text-[11px] text-[var(--text-muted)]"
+                              >
+                                {request.summary}
+                              </span>
+                            </div>
+                          ) : (
+                            <div className="min-w-0 flex-1">
+                              <div className="font-semibold text-[var(--text-primary)]">
+                                本地沙箱审批 · {request.toolName}
+                              </div>
+                              <div className="mt-1 break-all font-mono text-[11px] text-[var(--text-secondary)]">
+                                {request.summary}
+                              </div>
+                            </div>
+                          )}
+                        </div>
                         {decision ? (
-                          <div className="flex min-w-0 flex-1 items-center gap-2">
-                            <span className="shrink-0 font-semibold text-[var(--text-secondary)]">
-                              {request.toolName}
-                            </span>
-                            <span
-                              title={request.summary}
-                              className="min-w-0 truncate font-mono text-[11px] text-[var(--text-muted)]"
-                            >
-                              {request.summary}
-                            </span>
-                          </div>
+                          <span className="shrink-0 whitespace-nowrap rounded-full border border-[var(--border-subtle)] px-2.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
+                            {decision === 'deny' ? '已拒绝' : decision === 'allow-run' ? '本轮放行' : '已允许'}
+                          </span>
                         ) : (
-                          <div className="min-w-0 flex-1">
-                            <div className="font-semibold text-[var(--text-primary)]">
-                              本地沙箱审批 · {request.toolName}
-                            </div>
-                            <div className="mt-1 break-all font-mono text-[11px] text-[var(--text-secondary)]">
-                              {request.summary}
-                            </div>
+                          <div className="flex shrink-0 gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => void onResolveApproval(request.approvalId, 'allow-once')}
+                              className="whitespace-nowrap rounded-lg bg-[#3186FF] px-2.5 py-1 font-medium text-white hover:bg-[#2563EB]"
+                            >
+                              允许本次
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void onResolveApproval(request.approvalId, 'allow-run')}
+                              className="whitespace-nowrap rounded-lg bg-[#9B72CB] px-2.5 py-1 font-medium text-white hover:bg-[#8259B5]"
+                            >
+                              本轮放行
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void onResolveApproval(request.approvalId, 'deny')}
+                              className="whitespace-nowrap rounded-lg border border-[var(--border-strong)] px-2.5 py-1 text-[var(--text-secondary)] hover:text-rose-400"
+                            >
+                              拒绝
+                            </button>
                           </div>
                         )}
                       </div>
-                      {decision ? (
-                        <span className="shrink-0 whitespace-nowrap rounded-full border border-[var(--border-subtle)] px-2.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
-                          {decision === 'deny' ? '已拒绝' : decision === 'allow-run' ? '本轮放行' : '已允许'}
-                        </span>
-                      ) : (
-                        <div className="flex shrink-0 gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => void onResolveApproval(request.approvalId, 'allow-once')}
-                            className="whitespace-nowrap rounded-lg bg-[#3186FF] px-2.5 py-1 font-medium text-white hover:bg-[#2563EB]"
-                          >
-                            允许本次
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void onResolveApproval(request.approvalId, 'allow-run')}
-                            className="whitespace-nowrap rounded-lg bg-[#9B72CB] px-2.5 py-1 font-medium text-white hover:bg-[#8259B5]"
-                          >
-                            本轮放行
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void onResolveApproval(request.approvalId, 'deny')}
-                            className="whitespace-nowrap rounded-lg border border-[var(--border-strong)] px-2.5 py-1 text-[var(--text-secondary)] hover:text-rose-400"
-                          >
-                            拒绝
-                          </button>
-                        </div>
-                      )}
                     </div>
-                  </div>
-                ))}
+                  ),
+                )}
               </div>
             )}
 
@@ -876,7 +866,7 @@ const RunBubbleRow = memo(function RunBubbleRow({
                   onClick={async () => {
                     setBusyAction(true);
                     try {
-                      await onRetryRun(run.record.id, msg, run.record.provider, run.record.attachments);
+                      await onRetryRun(run.record.id, displayUserText, run.record.provider, run.record.attachments);
                     } finally {
                       setBusyAction(false);
                     }
@@ -1333,11 +1323,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     let i = 0;
     while (i < visibleRuns.length) {
       const head = visibleRuns[i].record;
-      const isSystem =
-        Boolean(parseDispatchMessage(head.userMessage)) ||
-        head.userMessage.startsWith('[多模型圆桌协商') ||
-        head.userMessage.startsWith('[跨模型实时协商');
-      if (isSystem) {
+      if (parseTimelineMessage(head.userMessage).isSystemTurn) {
         i += 1;
         continue;
       }
@@ -1349,7 +1335,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
         const next = visibleRuns[j].record;
         const nextMs = Date.parse(next.startedAt);
         const sameTimeWindow =
-          Number.isFinite(headMs) && Number.isFinite(nextMs) && Math.abs(nextMs - headMs) <= 8000;
+          Number.isFinite(headMs) && Number.isFinite(nextMs) && Math.abs(nextMs - headMs) <= 15_000;
         if (
           next.userMessage === head.userMessage &&
           sameTimeWindow &&

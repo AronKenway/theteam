@@ -1,10 +1,17 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import type {
   ArtifactItem,
+  ComputeConnectionMode,
+  ComputeJobKind,
+  ComputeNode,
+  ComputeOsHint,
+  ComputeWatchNotifyMode,
+  ComputeWatchRecord,
+  ComputeWatchStatus,
   CreateResearchNodeInput,
   NormalizedEvent,
   ProviderId,
@@ -16,6 +23,7 @@ import type {
   ResearchNodeStatus,
   ResearchStage,
   RunRecord,
+  SaveComputeNodeInput,
   SaveVpsProfileInput,
   StorageMode,
   TaskState,
@@ -160,6 +168,50 @@ export class HarnessStore {
         payload_json TEXT NOT NULL,
         enabled INTEGER NOT NULL DEFAULT 1,
         updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS compute_nodes (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        connection_mode TEXT NOT NULL DEFAULT 'vps-relay',
+        vps_profile_id TEXT,
+        relay_port INTEGER NOT NULL DEFAULT 17921,
+        tunnel_user TEXT NOT NULL DEFAULT 'theteam-tunnel',
+        direct_host TEXT,
+        agent_port INTEGER NOT NULL DEFAULT 47921,
+        work_root TEXT NOT NULL DEFAULT 'D:\\TheTeamCompute',
+        os_hint TEXT NOT NULL DEFAULT 'windows',
+        encrypted_auth_token TEXT NOT NULL,
+        encrypted_tunnel_private_key TEXT,
+        tunnel_public_key TEXT,
+        relay_provisioned_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS compute_watches (
+        id TEXT PRIMARY KEY,
+        node_id TEXT NOT NULL,
+        node_name TEXT NOT NULL,
+        job_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        label TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'shell',
+        remote_subdir TEXT NOT NULL,
+        pull_paths_json TEXT NOT NULL DEFAULT '[]',
+        notify_mode TEXT NOT NULL DEFAULT 'notify',
+        on_complete_prompt TEXT,
+        status TEXT NOT NULL DEFAULT 'watching',
+        exit_code INTEGER,
+        log_tail TEXT,
+        pulled_files_json TEXT NOT NULL DEFAULT '[]',
+        last_checked_at TEXT,
+        last_error TEXT,
+        started_at TEXT NOT NULL,
+        finished_at TEXT,
+        dismissed INTEGER NOT NULL DEFAULT 0
       );
 
       CREATE TABLE IF NOT EXISTS skill_prefs (
@@ -320,7 +372,300 @@ export class HarnessStore {
   deleteVpsProfile(id: string): void {
     this.db.prepare('DELETE FROM vps_profiles WHERE id = ?').run(id);
     this.db.prepare('UPDATE workspaces SET vps_profile_id = NULL WHERE vps_profile_id = ?').run(id);
+    this.db.prepare('UPDATE compute_nodes SET vps_profile_id = NULL WHERE vps_profile_id = ?').run(id);
     removeManagedSshKey(this.dataDir, id);
+  }
+
+  // ---- Compute Nodes ----
+
+  listComputeNodes(): ComputeNode[] {
+    const rows = this.db
+      .prepare('SELECT * FROM compute_nodes ORDER BY updated_at DESC, name ASC')
+      .all() as Record<string, unknown>[];
+    return rows.map(rowToComputeNode);
+  }
+
+  getComputeNode(id: string): ComputeNode | null {
+    const row = this.db
+      .prepare('SELECT * FROM compute_nodes WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? rowToComputeNode(row) : null;
+  }
+
+  private pickNextFreeRelayPort(excludeNodeId?: string): number {
+    const rows = this.db
+      .prepare('SELECT id, relay_port FROM compute_nodes')
+      .all() as Array<{ id: string; relay_port: number }>;
+    const used = new Set(
+      rows
+        .filter((r) => r.id !== excludeNodeId)
+        .map((r) => Number(r.relay_port)),
+    );
+    for (let port = 17921; port <= 17999; port++) {
+      if (!used.has(port)) return port;
+    }
+    return 17921 + Math.floor(Math.random() * 500);
+  }
+
+  saveComputeNode(input: SaveComputeNodeInput): ComputeNode {
+    const id = input.id?.trim() || randomUUID();
+    const existingRow = this.db
+      .prepare('SELECT * FROM compute_nodes WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    const now = new Date().toISOString();
+
+    const osHint: ComputeOsHint =
+      input.osHint === 'linux' || input.osHint === 'macos' ? input.osHint : 'windows';
+    const connectionMode: ComputeConnectionMode =
+      input.connectionMode === 'direct' ? 'direct' : 'vps-relay';
+    const name = input.name.trim() || '算力节点';
+    const vpsProfileId =
+      input.vpsProfileId === undefined
+        ? (existingRow?.vps_profile_id ? String(existingRow.vps_profile_id) : null)
+        : input.vpsProfileId || null;
+    const relayPort =
+      typeof input.relayPort === 'number' && input.relayPort >= 1024 && input.relayPort <= 65535
+        ? Math.round(input.relayPort)
+        : existingRow?.relay_port
+          ? Number(existingRow.relay_port)
+          : this.pickNextFreeRelayPort(id);
+    const tunnelUser =
+      (input.tunnelUser?.trim() ||
+        (existingRow?.tunnel_user ? String(existingRow.tunnel_user) : 'theteam-tunnel'))
+        .replace(/[^a-zA-Z0-9_-]/g, '') || 'theteam-tunnel';
+    const directHost = input.directHost?.trim() || null;
+    const agentPort =
+      typeof input.agentPort === 'number' && input.agentPort >= 1024 && input.agentPort <= 65535
+        ? Math.round(input.agentPort)
+        : existingRow?.agent_port
+          ? Number(existingRow.agent_port)
+          : 47921;
+    const defaultWorkRoot = osHint === 'windows' ? 'D:\\TheTeamCompute' : '~/theteam_compute';
+    const workRoot = input.workRoot?.trim() || (existingRow?.work_root ? String(existingRow.work_root) : defaultWorkRoot);
+
+    const encryptedAuthToken = input.authToken?.trim()
+      ? this.secrets.encrypt(input.authToken.trim())
+      : existingRow?.encrypted_auth_token
+        ? String(existingRow.encrypted_auth_token)
+        : this.secrets.encrypt(randomBytes(24).toString('hex'));
+
+    const createdAt = existingRow?.created_at ? String(existingRow.created_at) : now;
+    const encryptedTunnelKey = existingRow?.encrypted_tunnel_private_key
+      ? String(existingRow.encrypted_tunnel_private_key)
+      : null;
+    const tunnelPublicKey = existingRow?.tunnel_public_key
+      ? String(existingRow.tunnel_public_key)
+      : null;
+    const relayProvisionedAt = existingRow?.relay_provisioned_at
+      ? String(existingRow.relay_provisioned_at)
+      : null;
+
+    this.db
+      .prepare(
+        `INSERT INTO compute_nodes (
+           id, name, connection_mode, vps_profile_id, relay_port, tunnel_user,
+           direct_host, agent_port, work_root, os_hint, encrypted_auth_token,
+           encrypted_tunnel_private_key, tunnel_public_key, relay_provisioned_at,
+           created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           connection_mode = excluded.connection_mode,
+           vps_profile_id = excluded.vps_profile_id,
+           relay_port = excluded.relay_port,
+           tunnel_user = excluded.tunnel_user,
+           direct_host = excluded.direct_host,
+           agent_port = excluded.agent_port,
+           work_root = excluded.work_root,
+           os_hint = excluded.os_hint,
+           encrypted_auth_token = excluded.encrypted_auth_token,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        id,
+        name,
+        connectionMode,
+        vpsProfileId,
+        relayPort,
+        tunnelUser,
+        directHost,
+        agentPort,
+        workRoot,
+        osHint,
+        encryptedAuthToken,
+        encryptedTunnelKey,
+        tunnelPublicKey,
+        relayProvisionedAt,
+        createdAt,
+        now,
+      );
+
+    return this.getComputeNode(id)!;
+  }
+
+  saveComputeNodeTunnelKeys(
+    id: string,
+    params: { privateKeyPem: string; publicKeyLine: string; provisionedAt?: string },
+  ): ComputeNode | null {
+    const existing = this.getComputeNode(id);
+    if (!existing) return null;
+    const now = params.provisionedAt ?? new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE compute_nodes
+         SET encrypted_tunnel_private_key = ?,
+             tunnel_public_key = ?,
+             relay_provisioned_at = ?,
+             updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(this.secrets.encrypt(params.privateKeyPem), params.publicKeyLine, now, now, id);
+    return this.getComputeNode(id);
+  }
+
+  getComputeNodeSecrets(id: string): {
+    authToken: string;
+    tunnelPrivateKey: string | null;
+    tunnelPublicKey: string | null;
+  } | null {
+    const row = this.db
+      .prepare(
+        'SELECT encrypted_auth_token, encrypted_tunnel_private_key, tunnel_public_key FROM compute_nodes WHERE id = ?',
+      )
+      .get(id) as
+      | {
+          encrypted_auth_token: string;
+          encrypted_tunnel_private_key: string | null;
+          tunnel_public_key: string | null;
+        }
+      | undefined;
+    if (!row) return null;
+    const authToken = this.secrets.decrypt(row.encrypted_auth_token);
+    if (!authToken) return null;
+    return {
+      authToken,
+      tunnelPrivateKey: row.encrypted_tunnel_private_key
+        ? this.secrets.decrypt(row.encrypted_tunnel_private_key)
+        : null,
+      tunnelPublicKey: row.tunnel_public_key ?? null,
+    };
+  }
+
+  deleteComputeNode(id: string): void {
+    this.db.prepare('DELETE FROM compute_nodes WHERE id = ?').run(id);
+  }
+
+  // ---- Compute Job Watches (Persistent Background Watchdog) ----
+
+  createComputeWatch(input: {
+    nodeId: string;
+    nodeName: string;
+    jobId: string;
+    workspaceId: string;
+    taskId: string;
+    provider: ProviderId;
+    label: string;
+    kind: ComputeJobKind;
+    remoteSubdir: string;
+    pullPaths?: string[];
+    notifyMode?: ComputeWatchNotifyMode;
+    onCompletePrompt?: string;
+    startedAt?: string;
+  }): ComputeWatchRecord {
+    const id = randomUUID();
+    const startedAt = input.startedAt ?? new Date().toISOString();
+    const notifyMode: ComputeWatchNotifyMode = input.notifyMode === 'wake-ai' ? 'wake-ai' : 'notify';
+    this.db
+      .prepare(
+        `INSERT INTO compute_watches (
+           id, node_id, node_name, job_id, workspace_id, task_id, provider,
+           label, kind, remote_subdir, pull_paths_json, notify_mode, on_complete_prompt,
+           status, started_at, dismissed
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'watching', ?, 0)`,
+      )
+      .run(
+        id,
+        input.nodeId,
+        input.nodeName,
+        input.jobId,
+        input.workspaceId,
+        input.taskId,
+        input.provider,
+        input.label,
+        input.kind,
+        input.remoteSubdir,
+        JSON.stringify(input.pullPaths ?? []),
+        notifyMode,
+        input.onCompletePrompt ?? null,
+        startedAt,
+      );
+    return this.getComputeWatch(id)!;
+  }
+
+  getComputeWatch(id: string): ComputeWatchRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM compute_watches WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? rowToComputeWatch(row) : null;
+  }
+
+  listActiveComputeWatches(): ComputeWatchRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM compute_watches WHERE status = 'watching' ORDER BY started_at ASC`)
+      .all() as Record<string, unknown>[];
+    return rows.map(rowToComputeWatch);
+  }
+
+  listComputeWatches(limit = 30): ComputeWatchRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM compute_watches WHERE dismissed = 0 ORDER BY started_at DESC LIMIT ?`)
+      .all(limit) as Record<string, unknown>[];
+    return rows.map(rowToComputeWatch);
+  }
+
+  updateComputeWatch(
+    id: string,
+    patch: {
+      status?: ComputeWatchStatus;
+      exitCode?: number | null;
+      logTail?: string;
+      pulledFiles?: string[];
+      lastCheckedAt?: string;
+      lastError?: string | null;
+      finishedAt?: string;
+      dismissed?: boolean;
+    },
+  ): ComputeWatchRecord | null {
+    const existing = this.getComputeWatch(id);
+    if (!existing) return null;
+    const nextStatus = patch.status ?? existing.status;
+    const nextExitCode = patch.exitCode !== undefined ? patch.exitCode : existing.exitCode ?? null;
+    const nextLogTail = patch.logTail !== undefined ? patch.logTail : existing.logTail ?? null;
+    const nextPulled = patch.pulledFiles ?? existing.pulledFiles;
+    const nextChecked = patch.lastCheckedAt ?? existing.lastCheckedAt ?? null;
+    const nextError = patch.lastError === undefined ? existing.lastError ?? null : patch.lastError;
+    const nextFinished = patch.finishedAt ?? existing.finishedAt ?? null;
+    const nextDismissed = patch.dismissed !== undefined ? (patch.dismissed ? 1 : 0) : existing.dismissed ? 1 : 0;
+
+    this.db
+      .prepare(
+        `UPDATE compute_watches
+         SET status = ?, exit_code = ?, log_tail = ?, pulled_files_json = ?,
+             last_checked_at = ?, last_error = ?, finished_at = ?, dismissed = ?
+         WHERE id = ?`,
+      )
+      .run(
+        nextStatus,
+        nextExitCode,
+        nextLogTail,
+        JSON.stringify(nextPulled),
+        nextChecked,
+        nextError,
+        nextFinished,
+        nextDismissed,
+        id,
+      );
+    return this.getComputeWatch(id);
   }
 
   // ---- Workspaces ----
@@ -1565,5 +1910,68 @@ function rowToArtifact(row: Record<string, unknown>): ArtifactItem {
     localPath: String(row.local_path),
     mimeType: String(row.mime_type),
     createdAt: String(row.created_at),
+  };
+}
+
+function rowToComputeNode(row: Record<string, unknown>): ComputeNode {
+  const modeRaw = String(row.connection_mode ?? 'vps-relay');
+  const osRaw = String(row.os_hint ?? 'windows');
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    connectionMode: modeRaw === 'direct' ? 'direct' : 'vps-relay',
+    vpsProfileId: row.vps_profile_id ? String(row.vps_profile_id) : null,
+    relayPort: Number(row.relay_port ?? 17921),
+    tunnelUser: String(row.tunnel_user ?? 'theteam-tunnel'),
+    directHost: row.direct_host ? String(row.direct_host) : undefined,
+    agentPort: Number(row.agent_port ?? 47921),
+    workRoot: String(row.work_root ?? 'D:\\TheTeamCompute'),
+    osHint: osRaw === 'linux' || osRaw === 'macos' ? osRaw : 'windows',
+    hasAuthToken: Boolean(row.encrypted_auth_token),
+    hasTunnelKey: Boolean(row.encrypted_tunnel_private_key),
+    relayProvisionedAt: row.relay_provisioned_at ? String(row.relay_provisioned_at) : undefined,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function parseJsonStringArray(raw: unknown): string[] {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.map((x) => String(x)) : [];
+  } catch {
+    return [];
+  }
+}
+
+function rowToComputeWatch(row: Record<string, unknown>): ComputeWatchRecord {
+  const kindRaw = String(row.kind ?? 'shell');
+  const statusRaw = String(row.status ?? 'watching');
+  return {
+    id: String(row.id),
+    nodeId: String(row.node_id),
+    nodeName: String(row.node_name),
+    jobId: String(row.job_id),
+    workspaceId: String(row.workspace_id),
+    taskId: String(row.task_id),
+    provider: String(row.provider) as ProviderId,
+    label: String(row.label),
+    kind: kindRaw === 'matlab' || kindRaw === 'python' ? kindRaw : 'shell',
+    remoteSubdir: String(row.remote_subdir),
+    pullPaths: parseJsonStringArray(row.pull_paths_json),
+    notifyMode: String(row.notify_mode) === 'wake-ai' ? 'wake-ai' : 'notify',
+    onCompletePrompt: row.on_complete_prompt ? String(row.on_complete_prompt) : undefined,
+    status: (['watching', 'completed', 'failed', 'killed', 'dismissed'].includes(statusRaw)
+      ? statusRaw
+      : 'watching') as ComputeWatchStatus,
+    exitCode: row.exit_code !== null && row.exit_code !== undefined ? Number(row.exit_code) : null,
+    logTail: row.log_tail ? String(row.log_tail) : undefined,
+    pulledFiles: parseJsonStringArray(row.pulled_files_json),
+    lastCheckedAt: row.last_checked_at ? String(row.last_checked_at) : undefined,
+    lastError: row.last_error ? String(row.last_error) : undefined,
+    startedAt: String(row.started_at),
+    finishedAt: row.finished_at ? String(row.finished_at) : undefined,
+    dismissed: Boolean(row.dismissed),
   };
 }

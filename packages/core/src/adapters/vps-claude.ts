@@ -17,7 +17,7 @@ import { killProcessTree } from '../process-utils.js';
 
 const DISABLED_VPS_TOOLS = 'Bash,Read,Edit,Write,Glob,Grep,NotebookEdit,TodoWrite';
 const READONLY_DISABLED_MCP_TOOLS =
-  'mcp__myharness__workspace_write,mcp__myharness__workspace_edit,mcp__myharness__workspace_shell';
+  'mcp__myharness__workspace_write,mcp__myharness__workspace_edit,mcp__myharness__workspace_shell,mcp__myharness__compute_run,mcp__myharness__compute_kill_job,mcp__myharness__compute_sync_pull';
 
 function formatCompactContextTokens(tokens: number): string {
   if (tokens >= 1000) {
@@ -41,6 +41,11 @@ function formatClaudeToolPrepLabel(rawName: string): string {
     peer_consult: '协同询问其他模型',
     peer_dispatch: '派发任务给其他模型',
     peer_run_status: '查询协作者进度',
+    compute_status: '检测算力设备状态',
+    compute_run: '调度算力节点运行任务',
+    compute_job_logs: '查看远程算力任务日志',
+    compute_kill_job: '终止远程算力任务',
+    compute_sync_pull: '拉取远程计算结果',
     WebSearch: '联网搜索',
     WebFetch: '抓取网页内容',
     ToolSearch: '检索可用工具',
@@ -722,6 +727,7 @@ export class VpsClaudeAdapter implements WorkerAdapter {
       consultPeer: ctx.consultPeer,
       dispatchPeer: ctx.dispatchPeer,
       getPeerRunStatus: ctx.getPeerRunStatus,
+      computeBridge: ctx.computeBridge,
       abortSignal: ctx.abortSignal,
     });
 
@@ -741,6 +747,9 @@ export class VpsClaudeAdapter implements WorkerAdapter {
         : '',
       request.attachments?.length
         ? 'The user attached local files/screenshots in <attached_files>. For image attachments, call `mcp__myharness__workspace_read_attachment` with the given filename to inspect the image directly.'
+        : '',
+      ctx.computeBridge && ctx.computeBridge.policy !== 'local-only'
+        ? 'Remote compute node tools (`mcp__myharness__compute_status`, `compute_run`, `compute_job_logs`, `compute_kill_job`, `compute_sync_pull`) are available per <compute_nodes>. Use `compute_run` for heavy MATLAB/Python calculations so the user can route them to their compute server.'
         : '',
     ]
       .filter(Boolean)

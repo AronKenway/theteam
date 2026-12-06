@@ -2,8 +2,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { promisify } from 'node:util';
-import type { ApprovalDecision, ApprovalRequest, NormalizedEvent, PermissionTier, ProviderId } from '@theteam/shared';
-import type { PeerConsultHandler, PeerDispatchHandler, PeerRunStatusHandler } from '../adapters/types.js';
+import type { ApprovalDecision, ApprovalRequest, ComputeJobKind, NormalizedEvent, PermissionTier, ProviderId } from '@theteam/shared';
+import type { ComputeToolBridge, PeerConsultHandler, PeerDispatchHandler, PeerRunStatusHandler } from '../adapters/types.js';
 import { killProcessTree } from '../process-utils.js';
 import { VirtualPathMapper } from './virtual-fs.js';
 
@@ -33,6 +33,7 @@ export interface McpBridgeContext {
   dispatchPeer?: PeerDispatchHandler;
   getPeerRunStatus?: PeerRunStatusHandler;
   maxPeerDispatches?: number;
+  computeBridge?: ComputeToolBridge;
   abortSignal?: AbortSignal;
   onFileTouched?: (hostPath: string) => void;
 }
@@ -244,6 +245,121 @@ const ALL_TOOLS: McpToolDef[] = [
       required: ['filename'],
     },
   },
+  {
+    name: 'compute_status',
+    description:
+      'Query live sanitized hardware telemetry (CPU cores/utilization, RAM, GPU VRAM/utilization, MATLAB/Python runtimes, active jobs) for the local workstation and configured remote compute nodes.',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        nodeId: {
+          type: 'string',
+          description: 'Optional compute nodeId to inspect specifically; omit to inspect local + all configured nodes.',
+        },
+      },
+    },
+  },
+  {
+    name: 'compute_run',
+    description:
+      'Run a heavy or long-running MATLAB (-batch), Python, or Shell compute job. In "ask" policy, displays an interactive Local vs Remote Compute confirmation card to the user with live CPU/RAM/GPU metrics. Automatically syncs modified source scripts from /workspace to the remote node before starting detached background execution. For multi-minute/hour/day jobs, automatically registers a persistent zero-token background watchdog and returns immediately with a jobId/watchId — DO NOT poll in a loop; end your turn so the user can keep chatting and be notified automatically when it finishes.',
+    readOnly: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: {
+          type: 'string',
+          enum: ['matlab', 'python', 'shell'],
+          description: 'Execution runtime: matlab (runs matlab -batch), python, or shell.',
+        },
+        command: {
+          type: 'string',
+          description: 'Command or script expression to execute (e.g. "run(\'main.m\')" or "train.py --epochs 50").',
+        },
+        nodeId: {
+          type: 'string',
+          description: 'Optional remote compute nodeId (defaults to preferred node).',
+        },
+        label: {
+          type: 'string',
+          description: 'Short human-readable label for the job shown to the user.',
+        },
+        syncWorkspace: {
+          type: 'boolean',
+          default: true,
+          description: 'Incrementally sync modified source files (<=5MB) from /workspace to the remote node before running.',
+        },
+        waitSeconds: {
+          type: 'integer',
+          minimum: 0,
+          maximum: 30,
+          default: 10,
+          description: 'Brief seconds to wait for very short jobs before handing off to the persistent background watchdog.',
+        },
+        pullPaths: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional relative output file paths (e.g. ["results/plot.png", "metrics.csv"]) for the background watchdog to auto-pull into /workspace/compute_outputs upon completion.',
+        },
+        onCompletePrompt: {
+          type: 'string',
+          description: 'Optional short analysis note reminding what to check when the job completes.',
+        },
+      },
+      required: ['kind', 'command'],
+    },
+  },
+  {
+    name: 'compute_job_logs',
+    description: 'Fetch status and incremental stdout/stderr logs for a remote compute job.',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        nodeId: { type: 'string', description: 'Optional compute nodeId (defaults to preferred node).' },
+        jobId: { type: 'string', description: 'Job ID returned by compute_run.' },
+        offset: { type: 'integer', minimum: 0, default: 0, description: 'Byte offset for incremental tailing.' },
+      },
+      required: ['jobId'],
+    },
+  },
+  {
+    name: 'compute_kill_job',
+    description: 'Terminate a running remote compute job and its full process tree cleanly.',
+    readOnly: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        nodeId: { type: 'string', description: 'Optional compute nodeId (defaults to preferred node).' },
+        jobId: { type: 'string', description: 'Job ID to terminate.' },
+      },
+      required: ['jobId'],
+    },
+  },
+  {
+    name: 'compute_sync_pull',
+    description:
+      'Pull small result files (figures, CSVs, summaries, <=25MB each) from the remote compute workspace back into /workspace/compute_outputs (auto-registered as Artifacts for user preview). Never pull giant raw datasets.',
+    readOnly: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        nodeId: { type: 'string', description: 'Optional compute nodeId (defaults to preferred node).' },
+        paths: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Relative file paths inside the remote workspace (e.g. ["results/plot.png", "metrics.csv"]).',
+        },
+        destDir: {
+          type: 'string',
+          default: 'compute_outputs',
+          description: 'Destination subdirectory inside /workspace.',
+        },
+      },
+      required: ['paths'],
+    },
+  },
 ];
 
 /**
@@ -281,6 +397,9 @@ export class LocalMcpBridgeHandler {
     }
     if (!this.ctx.dispatchPeer || !this.ctx.getPeerRunStatus) {
       tools = tools.filter((t) => t.name !== 'peer_dispatch' && t.name !== 'peer_dispatch_status');
+    }
+    if (!this.ctx.computeBridge || this.ctx.computeBridge.policy === 'local-only') {
+      tools = tools.filter((t) => !t.name.startsWith('compute_'));
     }
     return tools;
   }
@@ -482,6 +601,55 @@ export class LocalMcpBridgeHandler {
           break;
         case 'peer_dispatch_status':
           result = this.toolPeerDispatchStatus(args);
+          break;
+        case 'compute_status':
+          if (!this.ctx.computeBridge) throw new Error('Compute nodes are not enabled for this run.');
+          result = await this.ctx.computeBridge.getStatus(
+            typeof args.nodeId === 'string' && args.nodeId.trim() ? args.nodeId.trim() : undefined,
+          );
+          break;
+        case 'compute_run': {
+          if (!this.ctx.computeBridge) throw new Error('Compute nodes are not enabled for this run.');
+          const kindRaw = String(args.kind ?? 'shell');
+          const kind: ComputeJobKind =
+            kindRaw === 'matlab' || kindRaw === 'python' ? kindRaw : 'shell';
+          result = await this.ctx.computeBridge.runJob({
+            kind,
+            command: String(args.command ?? ''),
+            nodeId: typeof args.nodeId === 'string' && args.nodeId.trim() ? args.nodeId.trim() : undefined,
+            label: typeof args.label === 'string' && args.label.trim() ? args.label.trim() : undefined,
+            syncWorkspace: args.syncWorkspace !== false,
+            waitSeconds: typeof args.waitSeconds === 'number' ? args.waitSeconds : 10,
+            pullPaths: Array.isArray(args.pullPaths) ? args.pullPaths.map((x) => String(x)) : undefined,
+            onCompletePrompt:
+              typeof args.onCompletePrompt === 'string' && args.onCompletePrompt.trim()
+                ? args.onCompletePrompt.trim()
+                : undefined,
+          });
+          break;
+        }
+        case 'compute_job_logs':
+          if (!this.ctx.computeBridge) throw new Error('Compute nodes are not enabled for this run.');
+          result = await this.ctx.computeBridge.getJobLogs({
+            nodeId: typeof args.nodeId === 'string' && args.nodeId.trim() ? args.nodeId.trim() : undefined,
+            jobId: String(args.jobId ?? ''),
+            offset: typeof args.offset === 'number' ? args.offset : 0,
+          });
+          break;
+        case 'compute_kill_job':
+          if (!this.ctx.computeBridge) throw new Error('Compute nodes are not enabled for this run.');
+          result = await this.ctx.computeBridge.killJob({
+            nodeId: typeof args.nodeId === 'string' && args.nodeId.trim() ? args.nodeId.trim() : undefined,
+            jobId: String(args.jobId ?? ''),
+          });
+          break;
+        case 'compute_sync_pull':
+          if (!this.ctx.computeBridge) throw new Error('Compute nodes are not enabled for this run.');
+          result = await this.ctx.computeBridge.syncPull({
+            nodeId: typeof args.nodeId === 'string' && args.nodeId.trim() ? args.nodeId.trim() : undefined,
+            paths: Array.isArray(args.paths) ? args.paths.map((x) => String(x)) : [],
+            destDir: typeof args.destDir === 'string' && args.destDir.trim() ? args.destDir.trim() : undefined,
+          });
           break;
         default:
           throw new Error(`Unsupported tool: ${toolName}`);

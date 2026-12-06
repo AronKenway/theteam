@@ -1,0 +1,780 @@
+#!/usr/bin/env python3
+"""
+The Team — Zero-Dependency Compute Agent (Python 3.9+ stdlib only).
+Runs on Windows, Linux, or macOS workstations (e.g. lab GPU machines).
+- Auth: constant-time Bearer token check on every request.
+- Sandbox: strictly confines workspaces, datasets, and jobs inside --work-root.
+- Telemetry: live CPU, RAM, Disk, NVIDIA GPU (nvidia-smi), and runtimes.
+- Jobs: detached long-running MATLAB (-batch), Python, and Shell execution with
+  persistent log files and full process-tree termination (zero zombie GPU leaks).
+- Sync: SHA-256 incremental file push/pull between local PC and compute node.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import ctypes
+import datetime
+import hashlib
+import hmac
+import json
+import os
+import platform
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import uuid
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+AGENT_VERSION = "1.0.0"
+IS_WINDOWS = os.name == "nt"
+CREATE_NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
+CREATE_NEW_PROCESS_GROUP = 0x00000200 if IS_WINDOWS else 0
+
+
+def utc_now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def run_hidden(cmd: List[str], timeout: float = 8.0) -> Tuple[int, str, str]:
+    kwargs: Dict[str, Any] = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "timeout": timeout,
+    }
+    if IS_WINDOWS:
+        kwargs["creationflags"] = CREATE_NO_WINDOW
+    try:
+        proc = subprocess.run(cmd, **kwargs)
+        out = proc.stdout.decode("utf-8", errors="replace").strip()
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        return proc.returncode, out, err
+    except Exception as exc:
+        return 1, "", str(exc)
+
+
+# ---- Hardware & Runtime Telemetry ----
+
+
+def get_memory_mb() -> Tuple[Optional[int], Optional[int]]:
+    if IS_WINDOWS:
+        try:
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                total_mb = int(stat.ullTotalPhys // (1024 * 1024))
+                used_mb = int((stat.ullTotalPhys - stat.ullAvailPhys) // (1024 * 1024))
+                return used_mb, total_mb
+        except Exception:
+            pass
+    else:
+        try:
+            meminfo: Dict[str, int] = {}
+            with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+                for line in fh:
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        parts = v.strip().split()
+                        if parts and parts[0].isdigit():
+                            meminfo[k.strip()] = int(parts[0])
+            if "MemTotal" in meminfo:
+                total_kb = meminfo["MemTotal"]
+                avail_kb = meminfo.get("MemAvailable", meminfo.get("MemFree", 0))
+                return int((total_kb - avail_kb) // 1024), int(total_kb // 1024)
+        except Exception:
+            pass
+    return None, None
+
+
+class CpuSampler:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._last_sample: Optional[Tuple[int, int, int]] = None
+        self._last_pct: Optional[float] = None
+
+    def _read_windows_times(self) -> Optional[Tuple[int, int, int]]:
+        try:
+            class FILETIME(ctypes.Structure):
+                _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+            idle, kernel, user = FILETIME(), FILETIME(), FILETIME()
+            if not ctypes.windll.kernel32.GetSystemTimes(
+                ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)
+            ):
+                return None
+
+            def to_int(ft: FILETIME) -> int:
+                return (ft.dwHighDateTime << 32) | ft.dwLowDateTime
+
+            return to_int(idle), to_int(kernel), to_int(user)
+        except Exception:
+            return None
+
+    def _read_linux_times(self) -> Optional[Tuple[int, int, int]]:
+        try:
+            with open("/proc/stat", "r", encoding="utf-8") as fh:
+                first = fh.readline().strip().split()
+            if first and first[0] == "cpu":
+                nums = [int(x) for x in first[1:9]]
+                idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
+                total = sum(nums)
+                return idle, total, 0
+        except Exception:
+            return None
+        return None
+
+    def sample_percent(self) -> Optional[float]:
+        with self._lock:
+            now_sample = self._read_windows_times() if IS_WINDOWS else self._read_linux_times()
+            if now_sample is None:
+                return self._last_pct
+            if self._last_sample is None:
+                self._last_sample = now_sample
+                time.sleep(0.12)
+                now_sample = self._read_windows_times() if IS_WINDOWS else self._read_linux_times()
+                if now_sample is None:
+                    return self._last_pct
+
+            prev = self._last_sample
+            self._last_sample = now_sample
+            if IS_WINDOWS:
+                idle_d = now_sample[0] - prev[0]
+                total_d = (now_sample[1] - prev[1]) + (now_sample[2] - prev[2])
+            else:
+                idle_d = now_sample[0] - prev[0]
+                total_d = now_sample[1] - prev[1]
+            if total_d > 0:
+                pct = max(0.0, min(100.0, round((1.0 - idle_d / total_d) * 100.0, 1)))
+                self._last_pct = pct
+            return self._last_pct
+
+
+def query_nvidia_gpus() -> List[Dict[str, Any]]:
+    smi = shutil.which("nvidia-smi")
+    if not smi and IS_WINDOWS:
+        candidate = Path(r"C:\Windows\System32\nvidia-smi.exe")
+        if candidate.exists():
+            smi = str(candidate)
+    if not smi:
+        return []
+    code, out, _ = run_hidden(
+        [
+            smi,
+            "--query-gpu=index,name,memory.used,memory.total,utilization.gpu,temperature.gpu,driver_version",
+            "--format=csv,noheader,nounits",
+        ],
+        timeout=5.0,
+    )
+    if code != 0 or not out:
+        return []
+    gpus: List[Dict[str, Any]] = []
+    for raw_line in out.splitlines():
+        parts = [p.strip() for p in raw_line.split(",")]
+        if len(parts) < 5:
+            continue
+        try:
+            gpu: Dict[str, Any] = {
+                "index": int(parts[0]),
+                "name": parts[1],
+                "memoryUsedMiB": int(float(parts[2])),
+                "memoryTotalMiB": int(float(parts[3])),
+                "utilizationPct": int(float(parts[4])),
+            }
+            if len(parts) > 5 and parts[5].replace(".", "", 1).isdigit():
+                gpu["temperatureC"] = int(float(parts[5]))
+            if len(parts) > 6 and parts[6]:
+                gpu["driverVersion"] = parts[6]
+            gpus.append(gpu)
+        except Exception:
+            continue
+    return gpus
+
+
+def find_matlab_binary() -> Optional[str]:
+    found = shutil.which("matlab")
+    if found:
+        return found
+    if IS_WINDOWS:
+        for drive in ("C", "D", "E", "F"):
+            base = Path(f"{drive}:\\Program Files\\MATLAB")
+            if base.exists():
+                versions = sorted(base.iterdir(), reverse=True)
+                for ver_dir in versions:
+                    cand = ver_dir / "bin" / "matlab.exe"
+                    if cand.exists():
+                        return str(cand)
+    return None
+
+
+def discover_runtimes() -> Dict[str, str]:
+    runtimes: Dict[str, str] = {
+        "python": f"Python {platform.python_version()} ({sys.executable})",
+    }
+    matlab_bin = find_matlab_binary()
+    if matlab_bin:
+        runtimes["matlab"] = matlab_bin
+    node_bin = shutil.which("node")
+    if node_bin:
+        code, out, _ = run_hidden([node_bin, "-v"], timeout=3.0)
+        runtimes["node"] = f"{out} ({node_bin})" if code == 0 and out else node_bin
+    return runtimes
+
+
+# ---- Sandboxed Compute State & Job Manager ----
+
+
+class ComputeAgentState:
+    def __init__(self, work_root: Path, auth_token: str) -> None:
+        self.work_root = work_root.resolve()
+        self.workspaces_dir = self.work_root / "workspaces"
+        self.datasets_dir = self.work_root / "datasets"
+        self.jobs_dir = self.work_root / "jobs"
+        for d in (self.work_root, self.workspaces_dir, self.datasets_dir, self.jobs_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+        self.auth_token = auth_token
+        self.cpu_sampler = CpuSampler()
+        self._runtimes_cache: Tuple[float, Dict[str, str]] = (0.0, {})
+        self._jobs_lock = threading.Lock()
+        self._jobs: Dict[str, Dict[str, Any]] = {}
+        self._procs: Dict[str, subprocess.Popen[bytes]] = {}
+        self._load_persisted_jobs()
+
+    def get_runtimes(self) -> Dict[str, str]:
+        now = time.time()
+        if now - self._runtimes_cache[0] > 300:
+            self._runtimes_cache = (now, discover_runtimes())
+        return dict(self._runtimes_cache[1])
+
+    def safe_resolve(self, rel_path: str, must_stay_under: Optional[Path] = None) -> Path:
+        root = (must_stay_under or self.work_root).resolve()
+        cleaned = rel_path.replace("\\", "/").lstrip("/")
+        target = (root / cleaned).resolve()
+        try:
+            target.relative_to(root)
+        except ValueError as exc:
+            raise ValueError(f"Path escapes sandbox root: {rel_path}") from exc
+        return target
+
+    def _meta_path(self, job_id: str) -> Path:
+        return self.jobs_dir / job_id / "meta.json"
+
+    def _log_path(self, job_id: str) -> Path:
+        return self.jobs_dir / job_id / "output.log"
+
+    def _persist_job_locked(self, job: Dict[str, Any]) -> None:
+        mp = self._meta_path(job["id"])
+        mp.parent.mkdir(parents=True, exist_ok=True)
+        tmp = mp.with_suffix(".tmp")
+        tmp.write_text(json.dumps(job, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(mp)
+
+    def _is_pid_alive(self, pid: int) -> bool:
+        if pid <= 0:
+            return False
+        if IS_WINDOWS:
+            code, out, _ = run_hidden(["tasklist", "/FI", f"PID eq {pid}", "/NH"], timeout=4.0)
+            return code == 0 and str(pid) in out
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+
+    def _load_persisted_jobs(self) -> None:
+        if not self.jobs_dir.exists():
+            return
+        for entry in self.jobs_dir.iterdir():
+            mp = entry / "meta.json"
+            if not mp.is_file():
+                continue
+            try:
+                meta = json.loads(mp.read_text(encoding="utf-8"))
+                if meta.get("status") == "running":
+                    pid = int(meta.get("pid") or 0)
+                    if not self._is_pid_alive(pid):
+                        meta["status"] = "completed" if meta.get("exitCode") == 0 else "failed"
+                        meta["finishedAt"] = meta.get("finishedAt") or utc_now_iso()
+                        self._persist_job_locked(meta)
+                self._jobs[meta["id"]] = meta
+            except Exception:
+                continue
+
+    def list_jobs(self) -> List[Dict[str, Any]]:
+        with self._jobs_lock:
+            items = list(self._jobs.values())
+        items.sort(key=lambda x: x.get("startedAt", ""), reverse=True)
+        return items[:50]
+
+    def active_jobs_count(self) -> int:
+        with self._jobs_lock:
+            return sum(1 for j in self._jobs.values() if j.get("status") == "running")
+
+    def get_metrics(self) -> Dict[str, Any]:
+        used_mb, total_mb = get_memory_mb()
+        usage = shutil.disk_usage(self.work_root)
+        return {
+            "online": True,
+            "agentVersion": AGENT_VERSION,
+            "hostname": socket.gethostname(),
+            "platform": f"{platform.system()} {platform.release()} ({platform.machine()})",
+            "cpuCores": os.cpu_count() or 0,
+            "cpuPercent": self.cpu_sampler.sample_percent(),
+            "memoryUsedMB": used_mb,
+            "memoryTotalMB": total_mb,
+            "diskFreeGB": round(usage.free / (1024 ** 3), 1),
+            "diskTotalGB": round(usage.total / (1024 ** 3), 1),
+            "workRoot": str(self.work_root),
+            "gpus": query_nvidia_gpus(),
+            "runtimes": self.get_runtimes(),
+            "activeJobsCount": self.active_jobs_count(),
+            "checkedAt": utc_now_iso(),
+        }
+
+    def start_job(
+        self,
+        kind: str,
+        command: str,
+        label: Optional[str] = None,
+        subdir: Optional[str] = None,
+        extra_env: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        cmd_text = (command or "").strip()
+        if not cmd_text:
+            raise ValueError("command is required")
+        norm_kind = kind if kind in ("matlab", "python", "shell") else "shell"
+        rel_cwd = (subdir or "workspaces/default").strip() or "workspaces/default"
+        cwd_path = self.safe_resolve(rel_cwd)
+        cwd_path.mkdir(parents=True, exist_ok=True)
+
+        job_id = uuid.uuid4().hex[:12]
+        job_dir = self.jobs_dir / job_id
+        job_dir.mkdir(parents=True, exist_ok=True)
+        log_path = self._log_path(job_id)
+
+        argv: List[str]
+        if norm_kind == "matlab":
+            matlab_bin = find_matlab_binary()
+            if not matlab_bin:
+                raise RuntimeError("未在此算力机上找到 matlab 可执行文件")
+            argv = [matlab_bin, "-batch", cmd_text]
+        elif norm_kind == "python":
+            if cmd_text.endswith(".py") or ".py " in cmd_text:
+                parts = shlex.split(cmd_text, posix=not IS_WINDOWS)
+                if parts and parts[0].lower() in ("python", "python3", "py", "python.exe"):
+                    parts = parts[1:]
+                argv = [sys.executable, "-u", *parts]
+            else:
+                argv = [sys.executable, "-u", "-c", cmd_text]
+        else:
+            if IS_WINDOWS:
+                ps_script = (
+                    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+                    "$OutputEncoding = [System.Text.Encoding]::UTF8; "
+                    + cmd_text
+                )
+                argv = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script]
+            else:
+                argv = ["/bin/bash", "-lc", cmd_text]
+
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["THETEAM_WORK_ROOT"] = str(self.work_root)
+        env["THETEAM_DATASETS_DIR"] = str(self.datasets_dir)
+        env["THETEAM_JOB_ID"] = job_id
+        if extra_env:
+            for k, v in extra_env.items():
+                if isinstance(k, str) and isinstance(v, str):
+                    env[k] = v
+
+        log_fh = open(log_path, "wb")
+        header = (
+            f"[The Team Compute Agent] Job {job_id} ({norm_kind})\n"
+            f"[CWD] {cwd_path}\n"
+            f"[CMD] {cmd_text}\n"
+            f"[START] {utc_now_iso()}\n"
+            + ("-" * 60)
+            + "\n"
+        )
+        log_fh.write(header.encode("utf-8"))
+        log_fh.flush()
+
+        popen_kwargs: Dict[str, Any] = {
+            "cwd": str(cwd_path),
+            "env": env,
+            "stdout": log_fh,
+            "stderr": subprocess.STDOUT,
+            "stdin": subprocess.DEVNULL,
+        }
+        if IS_WINDOWS:
+            popen_kwargs["creationflags"] = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+        else:
+            popen_kwargs["start_new_session"] = True
+
+        try:
+            proc = subprocess.Popen(argv, **popen_kwargs)
+        except Exception:
+            log_fh.close()
+            raise
+
+        meta: Dict[str, Any] = {
+            "id": job_id,
+            "label": (label or cmd_text.splitlines()[0])[:80],
+            "kind": norm_kind,
+            "command": cmd_text,
+            "cwd": str(cwd_path),
+            "status": "running",
+            "pid": proc.pid,
+            "exitCode": None,
+            "startedAt": utc_now_iso(),
+            "finishedAt": None,
+        }
+
+        with self._jobs_lock:
+            self._jobs[job_id] = meta
+            self._procs[job_id] = proc
+            self._persist_job_locked(meta)
+
+        def waiter() -> None:
+            rc = proc.wait()
+            try:
+                footer = f"\n" + ("-" * 60) + f"\n[EXIT] code={rc} at {utc_now_iso()}\n"
+                log_fh.write(footer.encode("utf-8"))
+                log_fh.flush()
+            except Exception:
+                pass
+            finally:
+                try:
+                    log_fh.close()
+                except Exception:
+                    pass
+            with self._jobs_lock:
+                cur = self._jobs.get(job_id)
+                self._procs.pop(job_id, None)
+                if cur:
+                    cur["exitCode"] = rc
+                    if cur.get("status") != "killed":
+                        cur["status"] = "completed" if rc == 0 else "failed"
+                    cur["finishedAt"] = utc_now_iso()
+                    self._persist_job_locked(cur)
+
+        threading.Thread(target=waiter, daemon=True).start()
+        return dict(meta)
+
+    def read_job_logs(self, job_id: str, offset: int = 0, limit: int = 65536) -> Dict[str, Any]:
+        with self._jobs_lock:
+            meta = self._jobs.get(job_id)
+            if not meta:
+                raise KeyError(f"Job not found: {job_id}")
+            meta_copy = dict(meta)
+
+        lp = self._log_path(job_id)
+        if not lp.exists():
+            return {"job": meta_copy, "offset": 0, "nextOffset": 0, "content": ""}
+
+        file_size = lp.stat().st_size
+        safe_offset = max(0, min(offset, file_size))
+        safe_limit = max(1024, min(limit, 262144))
+        with open(lp, "rb") as fh:
+            fh.seek(safe_offset)
+            chunk = fh.read(safe_limit)
+        return {
+            "job": meta_copy,
+            "offset": safe_offset,
+            "nextOffset": safe_offset + len(chunk),
+            "content": chunk.decode("utf-8", errors="replace"),
+            "truncated": (safe_offset + len(chunk)) < file_size,
+        }
+
+    def kill_job(self, job_id: str) -> Dict[str, Any]:
+        with self._jobs_lock:
+            meta = self._jobs.get(job_id)
+            if not meta:
+                raise KeyError(f"Job not found: {job_id}")
+            pid = int(meta.get("pid") or 0)
+            proc = self._procs.get(job_id)
+            meta["status"] = "killed"
+            meta["finishedAt"] = utc_now_iso()
+            self._persist_job_locked(meta)
+            meta_copy = dict(meta)
+
+        if pid > 0:
+            if IS_WINDOWS:
+                run_hidden(["taskkill", "/PID", str(pid), "/T", "/F"], timeout=8.0)
+            else:
+                try:
+                    os.killpg(pid, signal.SIGTERM)
+                    time.sleep(0.5)
+                    os.killpg(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        elif proc and proc.poll() is None:
+            proc.terminate()
+        return meta_copy
+
+    def manifest(self, subdir: str) -> Dict[str, Any]:
+        base = self.safe_resolve(subdir or "workspaces/default")
+        files: Dict[str, Dict[str, Any]] = {}
+        if base.exists():
+            for p in base.rglob("*"):
+                if not p.is_file():
+                    continue
+                rel = p.relative_to(base).as_posix()
+                st = p.stat()
+                if st.st_size > 20 * 1024 * 1024:
+                    files[rel] = {"size": st.st_size, "mtime": int(st.st_mtime), "sha256": None}
+                    continue
+                h = hashlib.sha256()
+                with open(p, "rb") as fh:
+                    for block in iter(lambda: fh.read(65536), b""):
+                        h.update(block)
+                files[rel] = {"size": st.st_size, "mtime": int(st.st_mtime), "sha256": h.hexdigest()}
+        return {"subdir": subdir, "root": str(base), "files": files}
+
+    def push_files(self, subdir: str, files: List[Dict[str, Any]]) -> Dict[str, Any]:
+        rel_sub = (subdir or "workspaces/default").replace("\\", "/").lstrip("/")
+        if not rel_sub.startswith("workspaces/"):
+            rel_sub = f"workspaces/{rel_sub}"
+        base = self.safe_resolve(rel_sub)
+        try:
+            base.relative_to(self.workspaces_dir.resolve())
+        except ValueError as exc:
+            raise ValueError(f"Push subdir must stay under workspaces/: {subdir}") from exc
+        base.mkdir(parents=True, exist_ok=True)
+        written: List[str] = []
+        total_bytes = 0
+        for item in files:
+            rel = str(item.get("path") or "").strip()
+            b64 = str(item.get("contentBase64") or "")
+            if not rel:
+                continue
+            target = self.safe_resolve(rel, must_stay_under=base)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            raw = base64.b64decode(b64)
+            target.write_bytes(raw)
+            written.append(rel)
+            total_bytes += len(raw)
+        return {"ok": True, "writtenCount": len(written), "totalBytes": total_bytes, "files": written}
+
+    def pull_files(self, subdir: str, paths: List[str], max_bytes_per_file: int = 25 * 1024 * 1024) -> Dict[str, Any]:
+        base = self.safe_resolve(subdir or "workspaces/default")
+        results: List[Dict[str, Any]] = []
+        for rel in paths:
+            clean = str(rel or "").strip()
+            if not clean:
+                continue
+            target = self.safe_resolve(clean, must_stay_under=base)
+            if not target.is_file():
+                results.append({"path": clean, "ok": False, "error": "not_found"})
+                continue
+            size = target.stat().st_size
+            if size > max_bytes_per_file:
+                results.append({"path": clean, "ok": False, "size": size, "error": "too_large"})
+                continue
+            raw = target.read_bytes()
+            results.append(
+                {
+                    "path": clean,
+                    "ok": True,
+                    "size": size,
+                    "contentBase64": base64.b64encode(raw).decode("ascii"),
+                }
+            )
+        return {"ok": True, "files": results}
+
+
+# ---- HTTP Server ----
+
+
+def make_handler(state: ComputeAgentState):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            # Keep stdout quiet except startup banner
+            return
+
+        def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _check_auth(self) -> bool:
+            header = self.headers.get("Authorization", "")
+            if not header.startswith("Bearer "):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
+                return False
+            provided = header[7:].strip()
+            if not hmac.compare_digest(provided, state.auth_token):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid token"})
+                return False
+            return True
+
+        def _read_json(self) -> Dict[str, Any]:
+            length = int(self.headers.get("Content-Length") or "0")
+            if length > 64 * 1024 * 1024:
+                raise ValueError("Request body too large (max 64MB)")
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            parsed = json.loads(raw.decode("utf-8") or "{}")
+            return parsed if isinstance(parsed, dict) else {}
+
+        def do_GET(self) -> None:
+            if not self._check_auth():
+                return
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            qs = urllib.parse.parse_qs(parsed.query)
+            try:
+                if path == "/health":
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "agentVersion": AGENT_VERSION, "hostname": socket.gethostname()},
+                    )
+                    return
+                if path == "/metrics":
+                    self._send_json(HTTPStatus.OK, state.get_metrics())
+                    return
+                if path == "/jobs":
+                    self._send_json(HTTPStatus.OK, {"jobs": state.list_jobs()})
+                    return
+                if path.startswith("/jobs/") and path.endswith("/logs"):
+                    parts = path.split("/")
+                    if len(parts) == 4:
+                        job_id = parts[2]
+                        offset = int(qs.get("offset", ["0"])[0])
+                        limit = int(qs.get("limit", ["65536"])[0])
+                        self._send_json(HTTPStatus.OK, state.read_job_logs(job_id, offset=offset, limit=limit))
+                        return
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+            except KeyError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+
+        def do_POST(self) -> None:
+            if not self._check_auth():
+                return
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            try:
+                body = self._read_json()
+                if path == "/jobs/run":
+                    job = state.start_job(
+                        kind=str(body.get("kind") or "shell"),
+                        command=str(body.get("command") or ""),
+                        label=body.get("label"),
+                        subdir=body.get("subdir"),
+                        extra_env=body.get("env") if isinstance(body.get("env"), dict) else None,
+                    )
+                    self._send_json(HTTPStatus.CREATED, {"job": job})
+                    return
+                if path.startswith("/jobs/") and path.endswith("/kill"):
+                    parts = path.split("/")
+                    if len(parts) == 4:
+                        job = state.kill_job(parts[2])
+                        self._send_json(HTTPStatus.OK, {"job": job})
+                        return
+                if path == "/sync/manifest":
+                    self._send_json(HTTPStatus.OK, state.manifest(str(body.get("subdir") or "workspaces/default")))
+                    return
+                if path == "/sync/push":
+                    res = state.push_files(
+                        str(body.get("subdir") or "workspaces/default"),
+                        body.get("files") if isinstance(body.get("files"), list) else [],
+                    )
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+                if path == "/sync/pull":
+                    res = state.pull_files(
+                        str(body.get("subdir") or "workspaces/default"),
+                        body.get("paths") if isinstance(body.get("paths"), list) else [],
+                    )
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+            except KeyError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+
+    return Handler
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="The Team Compute Agent")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=47921, help="Bind port (default 47921)")
+    parser.add_argument(
+        "--work-root",
+        default=os.environ.get("THETEAM_WORK_ROOT", str(Path.home() / "TheTeamCompute")),
+        help="Sandboxed root directory for workspaces, datasets, and jobs",
+    )
+    parser.add_argument(
+        "--token",
+        default=os.environ.get("THETEAM_AGENT_TOKEN", ""),
+        help="Bearer auth token",
+    )
+    parser.add_argument("--token-file", default="", help="Optional path to read bearer auth token from")
+    args = parser.parse_args()
+
+    token = (args.token or "").strip()
+    if not token and args.token_file:
+        token = Path(args.token_file).read_text(encoding="utf-8").strip()
+    if not token:
+        print("[compute-agent] ERROR: --token, --token-file, or THETEAM_AGENT_TOKEN is required", file=sys.stderr)
+        sys.exit(2)
+
+    state = ComputeAgentState(Path(args.work_root), token)
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(state))
+    print(
+        json.dumps(
+            {
+                "ready": True,
+                "agentVersion": AGENT_VERSION,
+                "host": args.host,
+                "port": args.port,
+                "workRoot": str(state.work_root),
+                "hostname": socket.gethostname(),
+            },
+            ensure_ascii=False,
+        ),
+        flush=True,
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,1536 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Activity,
+  Check,
+  Copy,
+  Cpu,
+  Download,
+  HardDrive,
+  Laptop,
+  Loader2,
+  Pencil,
+  Play,
+  Plus,
+  RefreshCw,
+  Server,
+  ShieldCheck,
+  Square,
+  Terminal,
+  Trash2,
+  Wifi,
+  WifiOff,
+  X,
+} from 'lucide-react';
+import type {
+  ComputeConnectionMode,
+  ComputeDeployBundle,
+  ComputeJobKind,
+  ComputeJobRecord,
+  ComputeNode,
+  ComputeNodeMetrics,
+  ComputeOsHint,
+  ComputePolicy,
+  VpsProfile,
+} from '@theteam/shared';
+import { daemonApi } from '../lib/api';
+
+interface ComputeNodesModalProps {
+  open: boolean;
+  onClose: () => void;
+  vpsProfiles: VpsProfile[];
+  computePolicy: ComputePolicy;
+  onChangeComputePolicy: (policy: ComputePolicy) => void;
+  preferredNodeId?: string;
+  onChangePreferredNodeId: (nodeId: string) => void;
+  onNodesSummaryChange?: (summary: { total: number; onlineCount: number; runningJobs: number }) => void;
+}
+
+type NodeDetailTab = 'status' | 'deploy' | 'jobs';
+
+interface NodeFormState {
+  id?: string;
+  name: string;
+  connectionMode: ComputeConnectionMode;
+  vpsProfileId: string;
+  relayPort: number;
+  tunnelUser: string;
+  directHost: string;
+  agentPort: number;
+  workRoot: string;
+  osHint: ComputeOsHint;
+}
+
+function formatMemoryGB(mb?: number): string {
+  if (mb === undefined || !Number.isFinite(mb)) return '-';
+  return `${(mb / 1024).toFixed(1)} GB`;
+}
+
+function formatTimeShort(iso?: string): string {
+  if (!iso) return '';
+  try {
+    return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  } catch {
+    return iso;
+  }
+}
+
+export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
+  open,
+  onClose,
+  vpsProfiles,
+  computePolicy,
+  onChangeComputePolicy,
+  preferredNodeId,
+  onChangePreferredNodeId,
+  onNodesSummaryChange,
+}) => {
+  const [nodes, setNodes] = useState<ComputeNode[]>([]);
+  const [localMetrics, setLocalMetrics] = useState<ComputeNodeMetrics | null>(null);
+  const [metricsByNode, setMetricsByNode] = useState<Record<string, ComputeNodeMetrics>>({});
+  const [probingIds, setProbingIds] = useState<Record<string, boolean>>({});
+  const [selectedId, setSelectedId] = useState<'local' | string>('local');
+  const [detailTab, setDetailTab] = useState<NodeDetailTab>('status');
+  const [editingForm, setEditingForm] = useState<NodeFormState | null>(null);
+  const [savingForm, setSavingForm] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  // Deploy tab state
+  const [provisioning, setProvisioning] = useState(false);
+  const [provisionMsg, setProvisionMsg] = useState<string | null>(null);
+  const [provisionErr, setProvisionErr] = useState<string | null>(null);
+  const [deployBundle, setDeployBundle] = useState<ComputeDeployBundle | null>(null);
+  const [deployOsTab, setDeployOsTab] = useState<'windows' | 'posix'>('windows');
+  const [copiedScript, setCopiedScript] = useState(false);
+
+  // Jobs tab state
+  const [jobs, setJobs] = useState<ComputeJobRecord[]>([]);
+  const [loadingJobs, setLoadingJobs] = useState(false);
+  const [jobKind, setJobKind] = useState<ComputeJobKind>('matlab');
+  const [jobCmd, setJobCmd] = useState('disp(gpuDevice)');
+  const [jobLabel, setJobLabel] = useState('');
+  const [startingJob, setStartingJob] = useState(false);
+  const [jobError, setJobError] = useState<string | null>(null);
+  const [activeLogJobId, setActiveLogJobId] = useState<string | null>(null);
+  const [logContent, setLogContent] = useState('');
+  const [logOffset, setLogOffset] = useState(0);
+  const logBoxRef = useRef<HTMLPreElement>(null);
+
+  const selectedNode = useMemo(
+    () => (selectedId === 'local' ? null : nodes.find((n) => n.id === selectedId) ?? null),
+    [nodes, selectedId],
+  );
+
+  const probeNode = useCallback(async (nodeId: string) => {
+    setProbingIds((prev) => ({ ...prev, [nodeId]: true }));
+    try {
+      const { metrics } = await daemonApi.getComputeNodeMetrics(nodeId);
+      setMetricsByNode((prev) => ({ ...prev, [nodeId]: metrics }));
+      return metrics;
+    } catch (err) {
+      const fallback: ComputeNodeMetrics = {
+        nodeId,
+        name: nodeId,
+        online: false,
+        route: 'offline',
+        gpus: [],
+        runtimes: {},
+        activeJobsCount: 0,
+        error: err instanceof Error ? err.message : String(err),
+        checkedAt: new Date().toISOString(),
+      };
+      setMetricsByNode((prev) => ({ ...prev, [nodeId]: fallback }));
+      return fallback;
+    } finally {
+      setProbingIds((prev) => ({ ...prev, [nodeId]: false }));
+    }
+  }, []);
+
+  const refreshAll = useCallback(async () => {
+    try {
+      const [localRes, nodesRes] = await Promise.all([
+        daemonApi.getLocalComputeMetrics(),
+        daemonApi.listComputeNodes(),
+      ]);
+      setLocalMetrics(localRes.metrics);
+      setNodes(nodesRes.nodes);
+      // Probe remote nodes in parallel without blocking initial render
+      void Promise.all(nodesRes.nodes.map((n) => probeNode(n.id)));
+    } catch {
+      // ignore transient daemon error
+    }
+  }, [probeNode]);
+
+  useEffect(() => {
+    if (!open) return;
+    void refreshAll();
+  }, [open, refreshAll]);
+
+  // Auto-refresh live CPU / RAM / GPU metrics every 5s while the panel is open
+  useEffect(() => {
+    if (!open || editingForm) return;
+    const timer = window.setInterval(() => {
+      if (selectedId === 'local') {
+        void daemonApi
+          .getLocalComputeMetrics()
+          .then(({ metrics }) => setLocalMetrics(metrics))
+          .catch(() => {});
+      } else if (selectedId) {
+        const cur = metricsByNode[selectedId];
+        if (cur?.online) {
+          void probeNode(selectedId);
+        }
+      }
+    }, 5000);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, editingForm, selectedId, probeNode]);
+
+  // Report summary upward for topbar indicator dot/count
+  useEffect(() => {
+    let onlineCount = 0;
+    let runningJobs = 0;
+    for (const n of nodes) {
+      const m = metricsByNode[n.id];
+      if (m?.online) {
+        onlineCount += 1;
+        runningJobs += m.activeJobsCount || 0;
+      }
+    }
+    onNodesSummaryChange?.({ total: nodes.length, onlineCount, runningJobs });
+  }, [nodes, metricsByNode, onNodesSummaryChange]);
+
+  // Load deploy bundle when viewing deploy tab
+  const loadDeployBundle = useCallback(async (nodeId: string) => {
+    try {
+      const { bundle } = await daemonApi.getComputeDeployBundle(nodeId);
+      setDeployBundle(bundle);
+      setDeployOsTab(bundle.osHint === 'windows' ? 'windows' : 'posix');
+    } catch {
+      setDeployBundle(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (open && selectedNode && detailTab === 'deploy') {
+      void loadDeployBundle(selectedNode.id);
+    }
+  }, [open, selectedNode, detailTab, loadDeployBundle]);
+
+  // Load jobs when viewing jobs tab
+  const refreshJobs = useCallback(async (nodeId: string) => {
+    setLoadingJobs(true);
+    setJobError(null);
+    try {
+      const { jobs: list } = await daemonApi.listComputeJobs(nodeId);
+      setJobs(list);
+      const runningCount = list.filter((j) => j.status === 'running').length;
+      setMetricsByNode((prev) =>
+        prev[nodeId] ? { ...prev, [nodeId]: { ...prev[nodeId], activeJobsCount: runningCount } } : prev,
+      );
+    } catch (err) {
+      setJobError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingJobs(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (open && selectedNode && detailTab === 'jobs') {
+      void refreshJobs(selectedNode.id);
+    }
+  }, [open, selectedNode, detailTab, refreshJobs]);
+
+  // Live incremental log polling for selected job
+  useEffect(() => {
+    if (!open || !selectedNode || detailTab !== 'jobs' || !activeLogJobId) return;
+    let cancelled = false;
+    let finishedNotified = false;
+    let curOffset = logOffset;
+    let timer: number | null = null;
+
+    const poll = async () => {
+      try {
+        const res = await daemonApi.getComputeJobLogs(selectedNode.id, activeLogJobId, curOffset);
+        if (cancelled) return;
+        if (res.content) {
+          setLogContent((prev) => prev + res.content);
+          curOffset = res.nextOffset;
+          setLogOffset(res.nextOffset);
+          window.setTimeout(() => {
+            if (logBoxRef.current) {
+              logBoxRef.current.scrollTop = logBoxRef.current.scrollHeight;
+            }
+          }, 20);
+        }
+        setJobs((prev) => {
+          const nextList = prev.map((j) => (j.id === res.job.id ? res.job : j));
+          const runningCount = nextList.filter((j) => j.status === 'running').length;
+          setMetricsByNode((mPrev) =>
+            mPrev[selectedNode.id]
+              ? { ...mPrev, [selectedNode.id]: { ...mPrev[selectedNode.id], activeJobsCount: runningCount } }
+              : mPrev,
+          );
+          return nextList;
+        });
+        if (res.job.status !== 'running' && !res.truncated) {
+          if (timer !== null) {
+            window.clearInterval(timer);
+            timer = null;
+          }
+          if (!finishedNotified) {
+            finishedNotified = true;
+            void probeNode(selectedNode.id);
+          }
+        }
+      } catch {
+        // ignore transient poll errors
+      }
+    };
+
+    void poll();
+    timer = window.setInterval(() => void poll(), 1800);
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, selectedNode?.id, detailTab, activeLogJobId]);
+
+  const openCreateForm = () => {
+    const defaultVps = vpsProfiles[0]?.id ?? '';
+    setEditingForm({
+      name: nodes.length === 0 ? '实验室算力机' : `算力节点 ${nodes.length + 1}`,
+      connectionMode: defaultVps ? 'vps-relay' : 'direct',
+      vpsProfileId: defaultVps,
+      relayPort: 17921 + nodes.length,
+      tunnelUser: 'theteam-tunnel',
+      directHost: '',
+      agentPort: 47921,
+      workRoot: 'D:\\TheTeamCompute',
+      osHint: 'windows',
+    });
+    setFormError(null);
+  };
+
+  const openEditForm = (node: ComputeNode) => {
+    setEditingForm({
+      id: node.id,
+      name: node.name,
+      connectionMode: node.connectionMode,
+      vpsProfileId: node.vpsProfileId ?? vpsProfiles[0]?.id ?? '',
+      relayPort: node.relayPort,
+      tunnelUser: node.tunnelUser,
+      directHost: node.directHost ?? '',
+      agentPort: node.agentPort,
+      workRoot: node.workRoot,
+      osHint: node.osHint,
+    });
+    setFormError(null);
+  };
+
+  const handleSaveForm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingForm || savingForm) return;
+    if (!editingForm.name.trim()) {
+      setFormError('请填写算力设备名称');
+      return;
+    }
+    if (editingForm.connectionMode === 'vps-relay' && !editingForm.vpsProfileId) {
+      setFormError('VPS 中继模式需要先在设置中配置并选择一个 VPS');
+      return;
+    }
+    if (editingForm.connectionMode === 'direct' && !editingForm.directHost.trim()) {
+      setFormError('直连模式请填写算力机的 IP 或域名（如局域网 IP / Tailscale IP）');
+      return;
+    }
+    setSavingForm(true);
+    setFormError(null);
+    try {
+      const { node } = await daemonApi.saveComputeNode({
+        id: editingForm.id,
+        name: editingForm.name.trim(),
+        connectionMode: editingForm.connectionMode,
+        vpsProfileId: editingForm.connectionMode === 'vps-relay' ? editingForm.vpsProfileId : null,
+        relayPort: Number(editingForm.relayPort) || 17921,
+        tunnelUser: editingForm.tunnelUser.trim() || 'theteam-tunnel',
+        directHost: editingForm.directHost.trim() || undefined,
+        agentPort: Number(editingForm.agentPort) || 47921,
+        workRoot: editingForm.workRoot.trim() || (editingForm.osHint === 'windows' ? 'D:\\TheTeamCompute' : '~/theteam_compute'),
+        osHint: editingForm.osHint,
+      });
+      setNodes((prev) => {
+        const exists = prev.some((x) => x.id === node.id);
+        return exists ? prev.map((x) => (x.id === node.id ? node : x)) : [node, ...prev];
+      });
+      setEditingForm(null);
+      setSelectedId(node.id);
+      setDetailTab(node.connectionMode === 'vps-relay' && !node.relayProvisionedAt ? 'deploy' : 'status');
+      void probeNode(node.id);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingForm(false);
+    }
+  };
+
+  const handleDeleteNode = async (node: ComputeNode) => {
+    if (!window.confirm(`确定删除算力节点「${node.name}」吗？（不会删除算力机硬盘上的文件）`)) return;
+    await daemonApi.deleteComputeNode(node.id);
+    setNodes((prev) => prev.filter((x) => x.id !== node.id));
+    setMetricsByNode((prev) => {
+      const next = { ...prev };
+      delete next[node.id];
+      return next;
+    });
+    if (selectedId === node.id) {
+      setSelectedId('local');
+    }
+  };
+
+  const handleProvisionRelay = async () => {
+    if (!selectedNode || provisioning) return;
+    setProvisioning(true);
+    setProvisionMsg(null);
+    setProvisionErr(null);
+    try {
+      const { result, node } = await daemonApi.provisionComputeRelay(selectedNode.id);
+      if (node) {
+        setNodes((prev) => prev.map((x) => (x.id === node.id ? node : x)));
+      }
+      setProvisionMsg(result.message);
+      await loadDeployBundle(selectedNode.id);
+    } catch (err) {
+      setProvisionErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProvisioning(false);
+    }
+  };
+
+  const handleCopyScript = async () => {
+    if (!deployBundle) return;
+    const text =
+      deployOsTab === 'windows' ? deployBundle.windowsInstallScript : deployBundle.posixInstallScript;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedScript(true);
+      window.setTimeout(() => setCopiedScript(false), 1800);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleDownloadScript = () => {
+    if (!deployBundle) return;
+    const isWin = deployOsTab === 'windows';
+    const text = isWin ? deployBundle.windowsInstallScript : deployBundle.posixInstallScript;
+    const filename = isWin ? 'setup-theteam-compute.ps1' : 'setup-theteam-compute.sh';
+    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleRunJob = async () => {
+    if (!selectedNode || !jobCmd.trim() || startingJob) return;
+    setStartingJob(true);
+    setJobError(null);
+    try {
+      const { job } = await daemonApi.runComputeJob(selectedNode.id, {
+        kind: jobKind,
+        command: jobCmd.trim(),
+        label: jobLabel.trim() || undefined,
+      });
+      setJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
+      setActiveLogJobId(job.id);
+      setLogContent('');
+      setLogOffset(0);
+      void probeNode(selectedNode.id);
+    } catch (err) {
+      setJobError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setStartingJob(false);
+    }
+  };
+
+  const handleKillJob = async (jobId: string) => {
+    if (!selectedNode) return;
+    try {
+      const { job } = await daemonApi.killComputeJob(selectedNode.id, jobId);
+      setJobs((prev) => prev.map((j) => (j.id === job.id ? job : j)));
+      void probeNode(selectedNode.id);
+    } catch (err) {
+      setJobError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  if (!open) return null;
+
+  const activeMetrics = selectedId === 'local' ? localMetrics : metricsByNode[selectedId] ?? null;
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm">
+      <div className="flex h-[84vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-popover)] shadow-2xl">
+        {/* Header */}
+        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent)]">
+              <Server className="h-4 w-4" />
+            </div>
+            <div>
+              <div className="text-sm font-semibold text-[var(--text-primary)]">算力设备与远程计算节点</div>
+              <div className="text-[11px] text-[var(--text-muted)]">
+                统一管理本机与实验室/云端 GPU 算力机 · 实时查看显存占用、隔离中继穿透与后台长任务
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void refreshAll()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span>刷新全部</span>
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* AI Compute Routing Policy Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-card)]/45 px-5 py-2.5">
+          <div className="flex items-center gap-2 text-xs">
+            <span className="font-medium text-[var(--text-secondary)]">AI 计算调度策略</span>
+            <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 text-[11px]">
+              {(
+                [
+                  { id: 'local-only', label: '仅本机', title: 'AI 仅使用本机设备，不调用远程算力节点' },
+                  { id: 'ask', label: '询问我（推荐）', title: 'AI 知道远程算力机，发起计算时在对话流里弹窗让你选本机或远程' },
+                  { id: 'prefer-remote', label: '优先算力机', title: '自动增量同步代码并直接调度到默认远程算力机' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  title={opt.title}
+                  onClick={() => onChangeComputePolicy(opt.id)}
+                  className={`rounded-md px-2.5 py-1 font-medium transition ${
+                    computePolicy === opt.id
+                      ? 'bg-[var(--accent-solid)] text-white shadow-sm'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+          {nodes.length > 0 && computePolicy !== 'local-only' && (
+            <div className="flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
+              <span>默认远程算力机：</span>
+              <select
+                value={preferredNodeId || nodes[0]?.id || ''}
+                onChange={(e) => onChangePreferredNodeId(e.target.value)}
+                className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+              >
+                {nodes.map((n) => (
+                  <option key={n.id} value={n.id}>
+                    {n.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+        </div>
+
+        {/* Body */}
+        <div className="flex min-h-0 flex-1">
+          {/* Left Device List */}
+          <aside className="flex w-72 shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/70 p-3">
+            <div className="mb-2 px-1 text-[11px] font-medium text-[var(--text-muted)]">本机设备</div>
+            <button
+              type="button"
+              onClick={() => {
+                setEditingForm(null);
+                setSelectedId('local');
+              }}
+              className={`mb-3 flex w-full flex-col rounded-xl border p-3 text-left transition ${
+                !editingForm && selectedId === 'local'
+                  ? 'border-[var(--accent)]/60 bg-[var(--bg-active)]'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-card)]/70 hover:bg-[var(--bg-hover)]'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Laptop className="h-4 w-4 text-[var(--accent)]" />
+                  <span className="text-xs font-semibold text-[var(--text-primary)]">本机设备</span>
+                </div>
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-400">
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                  LOCAL
+                </span>
+              </div>
+              <div className="mt-1.5 truncate text-[11px] text-[var(--text-muted)]">
+                {localMetrics
+                  ? `CPU ${localMetrics.cpuCores ?? '?'}核${localMetrics.cpuPercent !== undefined ? ` (${localMetrics.cpuPercent}%)` : ''} · 内存 ${formatMemoryGB(localMetrics.memoryUsedMB)}/${formatMemoryGB(localMetrics.memoryTotalMB)}`
+                  : '正在读取硬件信息...'}
+              </div>
+              {localMetrics?.gpus?.[0] && (
+                <div className="mt-1 truncate text-[10px] text-[var(--text-secondary)]">
+                  GPU: {localMetrics.gpus[0].name}
+                </div>
+              )}
+            </button>
+
+            <div className="mb-2 flex items-center justify-between px-1">
+              <span className="text-[11px] font-medium text-[var(--text-muted)]">
+                远程算力节点 ({nodes.length})
+              </span>
+            </div>
+
+            <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-0.5">
+              {nodes.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-card)]/40 p-3.5 text-center text-[11px] leading-relaxed text-[var(--text-muted)]">
+                  还没有添加远程算力机。
+                  <br />
+                  支持实验室 Windows/Linux GPU 机器通过 VPS 隔离隧道或局域网直连。
+                </div>
+              ) : (
+                nodes.map((node) => {
+                  const m = metricsByNode[node.id];
+                  const probing = Boolean(probingIds[node.id]);
+                  const isSelected = !editingForm && selectedId === node.id;
+                  const primaryGpu = m?.gpus?.[0];
+                  return (
+                    <button
+                      key={node.id}
+                      type="button"
+                      onClick={() => {
+                        setEditingForm(null);
+                        setSelectedId(node.id);
+                        setProvisionMsg(null);
+                        setProvisionErr(null);
+                      }}
+                      className={`flex w-full flex-col rounded-xl border p-3 text-left transition ${
+                        isSelected
+                          ? 'border-[var(--accent)]/60 bg-[var(--bg-active)]'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-card)]/70 hover:bg-[var(--bg-hover)]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                          {node.name}
+                        </span>
+                        {probing ? (
+                          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
+                        ) : m?.online ? (
+                          <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-400">
+                            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                            在线
+                          </span>
+                        ) : (
+                          <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-zinc-500/15 px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
+                            离线
+                          </span>
+                        )}
+                      </div>
+                      <div className="mt-1 flex items-center gap-1.5 text-[10px] text-[var(--text-muted)]">
+                        <span>{node.connectionMode === 'vps-relay' ? 'VPS 加密中继' : '直连'}</span>
+                        <span>·</span>
+                        <span className="uppercase">{node.osHint}</span>
+                        {m?.activeJobsCount ? (
+                          <span className="ml-auto rounded-full bg-amber-500/20 px-1.5 py-0.2 font-medium text-amber-300">
+                            {m.activeJobsCount} 任务运行中
+                          </span>
+                        ) : null}
+                      </div>
+                      {m?.online && (
+                        <div className="mt-2 space-y-1.5">
+                          <div className="flex items-center justify-between text-[10px] text-[var(--text-secondary)]">
+                            <span>CPU {m.cpuCores ?? '?'}核</span>
+                            <span className="font-mono">
+                              {m.cpuPercent !== undefined ? `${m.cpuPercent}%` : '-'} · 内存 {formatMemoryGB(m.memoryUsedMB)}/{formatMemoryGB(m.memoryTotalMB)}
+                            </span>
+                          </div>
+                          <div className="h-1 w-full overflow-hidden rounded-full bg-white/10">
+                            <div
+                              className="h-full rounded-full bg-[#5CC6FC] transition-all"
+                              style={{ width: `${Math.min(100, Math.round(m.cpuPercent ?? 0))}%` }}
+                            />
+                          </div>
+                          {primaryGpu && (
+                            <div>
+                              <div className="flex items-center justify-between text-[10px] text-[var(--text-secondary)]">
+                                <span className="truncate">{primaryGpu.name}</span>
+                                <span className="shrink-0 font-mono">
+                                  {(primaryGpu.memoryUsedMiB / 1024).toFixed(1)}/{(primaryGpu.memoryTotalMiB / 1024).toFixed(0)}G · {primaryGpu.utilizationPct}%
+                                </span>
+                              </div>
+                              <div className="mt-0.5 h-1 w-full overflow-hidden rounded-full bg-white/10">
+                                <div
+                                  className="h-full rounded-full bg-gradient-to-r from-[#5CC6FC] to-[#9B72CB] transition-all"
+                                  style={{
+                                    width: `${Math.min(100, Math.round((primaryGpu.memoryUsedMiB / Math.max(1, primaryGpu.memoryTotalMiB)) * 100))}%`,
+                                  }}
+                                />
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </button>
+                  );
+                })
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={openCreateForm}
+              className="mt-3 inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-[var(--accent-solid)] px-3 py-2 text-xs font-semibold text-white transition hover:opacity-90"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>添加算力服务器</span>
+            </button>
+          </aside>
+
+          {/* Right Detail / Form Area */}
+          <div className="min-w-0 flex-1 overflow-y-auto p-5">
+            {editingForm ? (
+              <form onSubmit={(e) => void handleSaveForm(e)} className="mx-auto max-w-2xl space-y-4">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                    {editingForm.id ? '编辑算力服务器配置' : '新增远程算力服务器'}
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => setEditingForm(null)}
+                    className="text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  >
+                    取消
+                  </button>
+                </div>
+
+                {formError && (
+                  <div className="rounded-xl border border-rose-500/35 bg-rose-500/12 px-3 py-2 text-xs text-rose-300">
+                    {formError}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="mb-1 block text-xs text-[var(--text-secondary)]">设备名称</label>
+                    <input
+                      value={editingForm.name}
+                      onChange={(e) => setEditingForm({ ...editingForm, name: e.target.value })}
+                      placeholder="例如：实验室 RTX A4000"
+                      className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs text-[var(--text-secondary)]">算力机操作系统</label>
+                    <select
+                      value={editingForm.osHint}
+                      onChange={(e) => {
+                        const os = e.target.value as ComputeOsHint;
+                        setEditingForm({
+                          ...editingForm,
+                          osHint: os,
+                          workRoot:
+                            editingForm.id
+                              ? editingForm.workRoot
+                              : os === 'windows'
+                                ? 'D:\\TheTeamCompute'
+                                : '~/theteam_compute',
+                        });
+                      }}
+                      className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                    >
+                      <option value="windows">Windows（Python 3 + MATLAB / PyTorch）</option>
+                      <option value="linux">Linux（Ubuntu / Debian / CentOS）</option>
+                      <option value="macos">macOS</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="mb-1.5 block text-xs text-[var(--text-secondary)]">连接穿透方式</label>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setEditingForm({ ...editingForm, connectionMode: 'vps-relay' })}
+                      className={`rounded-xl border p-3 text-left transition ${
+                        editingForm.connectionMode === 'vps-relay'
+                          ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-card)] hover:bg-[var(--bg-hover)]'
+                      }`}
+                    >
+                      <div className="text-xs font-semibold text-[var(--text-primary)]">
+                        VPS 加密反向中继（推荐）
+                      </div>
+                      <div className="mt-1 text-[11px] leading-relaxed text-[var(--text-muted)]">
+                        适合校园网/路由器后无公网 IP 的算力机；通过独立无 Shell 转发账号穿墙，绝不触碰 Claude。
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditingForm({ ...editingForm, connectionMode: 'direct' })}
+                      className={`rounded-xl border p-3 text-left transition ${
+                        editingForm.connectionMode === 'direct'
+                          ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-card)] hover:bg-[var(--bg-hover)]'
+                      }`}
+                    >
+                      <div className="text-xs font-semibold text-[var(--text-primary)]">
+                        局域网 / Tailscale / 公网直连
+                      </div>
+                      <div className="mt-1 text-[11px] leading-relaxed text-[var(--text-muted)]">
+                        无需 VPS，适合同局域网、Tailscale/ZeroTier 组网或自带公网 IP 的云算力机。
+                      </div>
+                    </button>
+                  </div>
+                </div>
+
+                {editingForm.connectionMode === 'vps-relay' ? (
+                  <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/60 p-3.5">
+                    <div>
+                      <label className="mb-1 block text-xs text-[var(--text-secondary)]">
+                        选择用于加密中继的 VPS
+                      </label>
+                      <select
+                        value={editingForm.vpsProfileId}
+                        onChange={(e) => setEditingForm({ ...editingForm, vpsProfileId: e.target.value })}
+                        className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                      >
+                        <option value="">-- 请选择已配置的 VPS --</option>
+                        {vpsProfiles.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name} ({p.host}:{p.port})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="mb-1 block text-xs text-[var(--text-secondary)]">
+                          VPS 隔离转发账号（自动建无 Shell 账号）
+                        </label>
+                        <input
+                          value={editingForm.tunnelUser}
+                          onChange={(e) => setEditingForm({ ...editingForm, tunnelUser: e.target.value })}
+                          className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-xs text-[var(--text-secondary)]">
+                          VPS 本地回环中继端口（仅 127.0.0.1）
+                        </label>
+                        <input
+                          type="number"
+                          value={editingForm.relayPort}
+                          onChange={(e) =>
+                            setEditingForm({ ...editingForm, relayPort: Number(e.target.value) || 17921 })
+                          }
+                          className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs text-[var(--text-secondary)]">
+                        可选：局域网 / Tailscale 优先直连 IP（留空则纯走 VPS 隧道）
+                      </label>
+                      <input
+                        value={editingForm.directHost}
+                        onChange={(e) => setEditingForm({ ...editingForm, directHost: e.target.value })}
+                        placeholder="可选，例如 192.168.3.37 或 100.x.x.x（直连不通会自动无缝回落 VPS）"
+                        className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                      />
+                    </div>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-2 gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/60 p-3.5">
+                    <div>
+                      <label className="mb-1 block text-xs text-[var(--text-secondary)]">
+                        算力机 IP / 域名
+                      </label>
+                      <input
+                        value={editingForm.directHost}
+                        onChange={(e) => setEditingForm({ ...editingForm, directHost: e.target.value })}
+                        placeholder="例如 192.168.3.37 或 100.64.0.8"
+                        className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs text-[var(--text-secondary)]">
+                        Agent 监听端口
+                      </label>
+                      <input
+                        type="number"
+                        value={editingForm.agentPort}
+                        onChange={(e) =>
+                          setEditingForm({ ...editingForm, agentPort: Number(e.target.value) || 47921 })
+                        }
+                        className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-3 gap-3">
+                  <div className="col-span-2">
+                    <label className="mb-1 block text-xs text-[var(--text-secondary)]">
+                      算力机专属计算根目录（沙箱隔离，自动建 workspaces 与 datasets）
+                    </label>
+                    <input
+                      value={editingForm.workRoot}
+                      onChange={(e) => setEditingForm({ ...editingForm, workRoot: e.target.value })}
+                      placeholder="例如 D:\TheTeamCompute 或 ~/theteam_compute"
+                      className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs text-[var(--text-secondary)]">
+                      算力机本地端口
+                    </label>
+                    <input
+                      type="number"
+                      value={editingForm.agentPort}
+                      onChange={(e) =>
+                        setEditingForm({ ...editingForm, agentPort: Number(e.target.value) || 47921 })
+                      }
+                      className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditingForm(null)}
+                    className="rounded-xl border border-[var(--border-subtle)] px-4 py-2 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingForm}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent-solid)] px-4 py-2 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50"
+                  >
+                    {savingForm && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    <span>保存配置并生成部署脚本</span>
+                  </button>
+                </div>
+              </form>
+            ) : selectedId === 'local' ? (
+              <div className="space-y-4">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h3 className="text-base font-semibold text-[var(--text-primary)]">本机设备（默认本地执行）</h3>
+                    <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+                      日常改代码、文档预览、轻量脚本直接在本机执行；重型 MATLAB/Python 算力任务可随时调度到右侧已连接的远程算力机。
+                    </p>
+                  </div>
+                </div>
+                {renderMetricsCards(localMetrics)}
+              </div>
+            ) : selectedNode ? (
+              <div className="space-y-4">
+                {/* Node Top Header & Actions */}
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] pb-3">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <h3 className="text-base font-semibold text-[var(--text-primary)]">
+                        {selectedNode.name}
+                      </h3>
+                      {activeMetrics?.online ? (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-400">
+                          <Wifi className="h-3 w-3" />
+                          {activeMetrics.route === 'direct' ? '直连在线' : 'VPS 加密中继在线'}
+                          {activeMetrics.latencyMs !== undefined ? ` · ${activeMetrics.latencyMs}ms` : ''}
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-zinc-500/15 px-2 py-0.5 text-[11px] text-[var(--text-muted)]">
+                          <WifiOff className="h-3 w-3" />
+                          尚未上线
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-1 font-mono text-[11px] text-[var(--text-muted)]">
+                      计算目录：{selectedNode.workRoot}
+                      {selectedNode.connectionMode === 'vps-relay'
+                        ? ` · 中继端口 127.0.0.1:${selectedNode.relayPort} (${selectedNode.tunnelUser})`
+                        : ` · 直连 ${selectedNode.directHost}:${selectedNode.agentPort}`}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={Boolean(probingIds[selectedNode.id])}
+                      onClick={() => void probeNode(selectedNode.id)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${probingIds[selectedNode.id] ? 'animate-spin' : ''}`}
+                      />
+                      <span>检测连接</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openEditForm(selectedNode)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                      <span>编辑</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteNode(selectedNode)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1.5 text-xs text-rose-400 hover:border-rose-500/40 hover:bg-rose-500/10"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Sub-Tabs */}
+                <div className="flex items-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/60 p-1">
+                  {(
+                    [
+                      { id: 'status', label: '硬件状态与体检', icon: Activity },
+                      { id: 'deploy', label: '连接部署向导', icon: ShieldCheck },
+                      { id: 'jobs', label: '远程试跑与后台任务', icon: Terminal },
+                    ] as const
+                  ).map((t) => {
+                    const Icon = t.icon;
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => setDetailTab(t.id)}
+                        className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                          detailTab === t.id
+                            ? 'bg-[var(--bg-active)] text-[var(--text-primary)] shadow-sm'
+                            : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        <Icon className="h-3.5 w-3.5" />
+                        <span>{t.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Tab 1: Hardware Status */}
+                {detailTab === 'status' && (
+                  <div className="space-y-4">
+                    {activeMetrics && !activeMetrics.online && (
+                      <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3.5 text-xs text-amber-200">
+                        <div className="font-semibold text-amber-300">算力机当前未连线</div>
+                        <div className="mt-1 leading-relaxed opacity-90">{activeMetrics.error}</div>
+                        <button
+                          type="button"
+                          onClick={() => setDetailTab('deploy')}
+                          className="mt-2.5 inline-flex items-center gap-1 rounded-lg bg-amber-500/20 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/30"
+                        >
+                          前往「连接部署向导」获取一键上线脚本 →
+                        </button>
+                      </div>
+                    )}
+                    {renderMetricsCards(activeMetrics)}
+                  </div>
+                )}
+
+                {/* Tab 2: Deployment Wizard */}
+                {detailTab === 'deploy' && (
+                  <div className="space-y-4">
+                    {selectedNode.connectionMode === 'vps-relay' && (
+                      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/70 p-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
+                              <span>第 1 步：在 VPS 上初始化隔离转发账号</span>
+                              {selectedNode.relayProvisionedAt && (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-400">
+                                  <Check className="h-3 w-3" />
+                                  已就绪
+                                </span>
+                              )}
+                            </div>
+                            <p className="mt-1 text-[11px] leading-relaxed text-[var(--text-muted)]">
+                              自动在你的 VPS 上创建无 Shell 专用账号{' '}
+                              <code className="font-mono text-[var(--text-secondary)]">
+                                {selectedNode.tunnelUser}
+                              </code>
+                              ，仅允许绑定回环端口{' '}
+                              <code className="font-mono text-[var(--text-secondary)]">
+                                127.0.0.1:{selectedNode.relayPort}
+                              </code>
+                              ，与 Claude 账号/进程彻底隔离，不修改任何外网路由。
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={provisioning}
+                            onClick={() => void handleProvisionRelay()}
+                            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[var(--accent-solid)] px-3.5 py-2 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50"
+                          >
+                            {provisioning ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <ShieldCheck className="h-3.5 w-3.5" />
+                            )}
+                            <span>
+                              {selectedNode.relayProvisionedAt ? '重新生成密钥并更新' : '一键初始化 VPS 隔离中继'}
+                            </span>
+                          </button>
+                        </div>
+                        {provisionMsg && (
+                          <div className="mt-2.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-300">
+                            {provisionMsg}
+                          </div>
+                        )}
+                        {provisionErr && (
+                          <div className="mt-2.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-300">
+                            {provisionErr}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/70 p-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="text-xs font-semibold text-[var(--text-primary)]">
+                            {selectedNode.connectionMode === 'vps-relay'
+                              ? '第 2 步：在算力机上运行一键上线脚本（零第三方依赖）'
+                              : '在算力机上运行一键上线脚本（零第三方依赖）'}
+                          </div>
+                          <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+                            打开算力机终端（如 ToDesk 里的 PowerShell），粘贴或下载运行即可自动释放 Python Agent 并建立断线重连隧道。
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 text-[11px]">
+                            <button
+                              type="button"
+                              onClick={() => setDeployOsTab('windows')}
+                              className={`rounded-md px-2.5 py-1 ${
+                                deployOsTab === 'windows'
+                                  ? 'bg-[var(--bg-active)] font-medium text-[var(--text-primary)]'
+                                  : 'text-[var(--text-muted)]'
+                              }`}
+                            >
+                              Windows PowerShell
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setDeployOsTab('posix')}
+                              className={`rounded-md px-2.5 py-1 ${
+                                deployOsTab === 'posix'
+                                  ? 'bg-[var(--bg-active)] font-medium text-[var(--text-primary)]'
+                                  : 'text-[var(--text-muted)]'
+                              }`}
+                            >
+                              Linux / macOS Bash
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
+                      {deployBundle?.notes?.length ? (
+                        <ul className="mt-2.5 space-y-1 text-[11px] text-[var(--text-secondary)]">
+                          {deployBundle.notes.map((n, i) => (
+                            <li key={i}>• {n}</li>
+                          ))}
+                        </ul>
+                      ) : null}
+
+                      <div className="mt-3 flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={!deployBundle || (selectedNode.connectionMode === 'vps-relay' && !deployBundle.vpsRelayReady)}
+                          onClick={() => void handleCopyScript()}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:border-[var(--accent)] disabled:opacity-45"
+                        >
+                          {copiedScript ? (
+                            <Check className="h-3.5 w-3.5 text-emerald-400" />
+                          ) : (
+                            <Copy className="h-3.5 w-3.5" />
+                          )}
+                          <span>{copiedScript ? '已复制到剪贴板' : '复制完整部署脚本'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!deployBundle || (selectedNode.connectionMode === 'vps-relay' && !deployBundle.vpsRelayReady)}
+                          onClick={handleDownloadScript}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--text-primary)] disabled:opacity-45"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          <span>下载脚本文件</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const m = await probeNode(selectedNode.id);
+                            if (m.online) setDetailTab('status');
+                          }}
+                          className="ml-auto inline-flex items-center gap-1.5 rounded-lg bg-emerald-500/20 px-3 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/30"
+                        >
+                          <Wifi className="h-3.5 w-3.5" />
+                          <span>运行后点此验证上线</span>
+                        </button>
+                      </div>
+
+                      <pre className="mt-3 max-h-56 overflow-auto rounded-xl border border-[var(--border-subtle)] bg-black/45 p-3 font-mono text-[10.5px] leading-relaxed text-zinc-300">
+                        {deployBundle
+                          ? deployOsTab === 'windows'
+                            ? deployBundle.windowsInstallScript
+                            : deployBundle.posixInstallScript
+                          : '正在生成部署脚本...'}
+                      </pre>
+                    </div>
+                  </div>
+                )}
+
+                {/* Tab 3: Remote Jobs & Quick Test */}
+                {detailTab === 'jobs' && (
+                  <div className="space-y-4">
+                    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/70 p-3.5">
+                      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-[var(--text-primary)]">
+                          快捷下发远程任务（脱离会话后台运行，关本机不断）
+                        </span>
+                        <div className="flex items-center gap-1.5 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setJobKind('matlab');
+                              setJobCmd('disp(gpuDevice)');
+                              setJobLabel('MATLAB GPU 检测');
+                            }}
+                            className="rounded-md border border-[var(--border-subtle)] px-2 py-0.5 text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--text-primary)]"
+                          >
+                            测 MATLAB GPU
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setJobKind('python');
+                              setJobCmd('import platform, os; print(platform.node(), os.cpu_count())');
+                              setJobLabel('Python 环境检测');
+                            }}
+                            className="rounded-md border border-[var(--border-subtle)] px-2 py-0.5 text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--text-primary)]"
+                          >
+                            测 Python
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap gap-2">
+                        <select
+                          value={jobKind}
+                          onChange={(e) => setJobKind(e.target.value as ComputeJobKind)}
+                          className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-2 text-xs text-[var(--text-primary)] outline-none"
+                        >
+                          <option value="matlab">MATLAB (-batch)</option>
+                          <option value="python">Python</option>
+                          <option value="shell">PowerShell / Shell</option>
+                        </select>
+                        <input
+                          value={jobCmd}
+                          onChange={(e) => setJobCmd(e.target.value)}
+                          placeholder={
+                            jobKind === 'matlab'
+                              ? 'MATLAB 表达式，如 disp(gpuDevice) 或 run("main.m")'
+                              : jobKind === 'python'
+                                ? 'Python 代码或脚本，如 train.py --epochs 10'
+                                : 'Shell 命令'
+                          }
+                          className="min-w-0 flex-1 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                        />
+                        <button
+                          type="button"
+                          disabled={startingJob || !jobCmd.trim()}
+                          onClick={() => void handleRunJob()}
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent-solid)] px-3.5 py-2 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-45"
+                        >
+                          {startingJob ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Play className="h-3.5 w-3.5" />
+                          )}
+                          <span>远程运行</span>
+                        </button>
+                      </div>
+
+                      {jobError && (
+                        <div className="mt-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-300">
+                          {jobError}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Jobs List + Live Log */}
+                    <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+                      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/60 p-3">
+                        <div className="mb-2 flex items-center justify-between">
+                          <span className="text-xs font-semibold text-[var(--text-primary)]">
+                            作业记录 ({jobs.length})
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void refreshJobs(selectedNode.id)}
+                            className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                          >
+                            <RefreshCw className={`h-3 w-3 ${loadingJobs ? 'animate-spin' : ''}`} />
+                            刷新
+                          </button>
+                        </div>
+                        <div className="max-h-64 space-y-1.5 overflow-y-auto">
+                          {jobs.length === 0 ? (
+                            <div className="py-8 text-center text-[11px] text-[var(--text-muted)]">
+                              暂无远程作业记录
+                            </div>
+                          ) : (
+                            jobs.map((job) => (
+                              <div
+                                key={job.id}
+                                onClick={() => {
+                                  setActiveLogJobId(job.id);
+                                  setLogContent('');
+                                  setLogOffset(0);
+                                }}
+                                className={`cursor-pointer rounded-lg border p-2.5 transition ${
+                                  activeLogJobId === job.id
+                                    ? 'border-[var(--accent)]/60 bg-[var(--bg-active)]'
+                                    : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 hover:bg-[var(--bg-hover)]'
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="truncate text-xs font-medium text-[var(--text-primary)]">
+                                    {job.label}
+                                  </span>
+                                  <span
+                                    className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                                      job.status === 'running'
+                                        ? 'bg-amber-500/20 text-amber-300'
+                                        : job.status === 'completed'
+                                          ? 'bg-emerald-500/15 text-emerald-400'
+                                          : 'bg-rose-500/15 text-rose-300'
+                                    }`}
+                                  >
+                                    {job.status === 'running'
+                                      ? '运行中'
+                                      : job.status === 'completed'
+                                        ? '已完成'
+                                        : job.status === 'killed'
+                                          ? '已终止'
+                                          : `失败 (${job.exitCode ?? '?'})`}
+                                  </span>
+                                </div>
+                                <div className="mt-1 flex items-center justify-between text-[10px] text-[var(--text-muted)]">
+                                  <span className="font-mono uppercase">
+                                    {job.kind} · {formatTimeShort(job.startedAt)}
+                                  </span>
+                                  {job.status === 'running' && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        void handleKillJob(job.id);
+                                      }}
+                                      className="inline-flex items-center gap-0.5 rounded bg-rose-500/15 px-1.5 py-0.5 text-rose-300 hover:bg-rose-500/25"
+                                    >
+                                      <Square className="h-2.5 w-2.5 fill-current" />
+                                      终止
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-col rounded-xl border border-[var(--border-subtle)] bg-black/45 p-3">
+                        <div className="mb-1.5 flex items-center justify-between text-[11px] text-zinc-400">
+                          <span>实时输出日志 {activeLogJobId ? `(#${activeLogJobId})` : ''}</span>
+                        </div>
+                        <pre
+                          ref={logBoxRef}
+                          className="h-64 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-zinc-200"
+                        >
+                          {activeLogJobId
+                            ? logContent || '等待远程输出...'
+                            : '点击左侧任意任务查看实时日志'}
+                        </pre>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : null}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+function renderMetricsCards(metrics: ComputeNodeMetrics | null) {
+  if (!metrics) {
+    return (
+      <div className="flex items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/40 py-10 text-xs text-[var(--text-muted)]">
+        <Loader2 className="mr-2 h-4 w-4 animate-spin text-[var(--accent)]" />
+        正在采集硬件状态...
+      </div>
+    );
+  }
+
+  const memPct =
+    metrics.memoryUsedMB && metrics.memoryTotalMB
+      ? Math.min(100, Math.round((metrics.memoryUsedMB / metrics.memoryTotalMB) * 100))
+      : 0;
+
+  return (
+    <div className="space-y-4">
+      {/* GPU Cards */}
+      {metrics.gpus.length > 0 ? (
+        <div className="space-y-2.5">
+          {metrics.gpus.map((gpu) => {
+            const vramPct = Math.min(
+              100,
+              Math.round((gpu.memoryUsedMiB / Math.max(1, gpu.memoryTotalMiB)) * 100),
+            );
+            return (
+              <div
+                key={gpu.index}
+                className="rounded-xl border border-[var(--border-strong)] bg-gradient-to-br from-[#5CC6FC]/10 via-[var(--bg-card)] to-[#9B72CB]/10 p-4"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="rounded-md bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--accent)]">
+                      GPU {gpu.index}
+                    </span>
+                    <span className="text-sm font-semibold text-[var(--text-primary)]">{gpu.name}</span>
+                  </div>
+                  <div className="flex items-center gap-3 font-mono text-[11px] text-[var(--text-secondary)]">
+                    <span>利用率 {gpu.utilizationPct}%</span>
+                    {gpu.temperatureC !== undefined && <span>{gpu.temperatureC}°C</span>}
+                    {gpu.driverVersion && (
+                      <span className="text-[var(--text-muted)]">驱动 {gpu.driverVersion}</span>
+                    )}
+                  </div>
+                </div>
+                <div className="mt-3">
+                  <div className="mb-1 flex items-center justify-between text-[11px]">
+                    <span className="text-[var(--text-muted)]">显存占用</span>
+                    <span className="font-mono text-[var(--text-primary)]">
+                      {(gpu.memoryUsedMiB / 1024).toFixed(2)} GB / {(gpu.memoryTotalMiB / 1024).toFixed(1)} GB ({vramPct}%)
+                    </span>
+                  </div>
+                  <div className="h-2 w-full overflow-hidden rounded-full bg-white/10">
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-[#5CC6FC] to-[#9B72CB] transition-all"
+                      style={{ width: `${vramPct}%` }}
+                    />
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        metrics.online && (
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/50 px-4 py-3 text-xs text-[var(--text-muted)]">
+            未检测到 NVIDIA GPU（或未安装 nvidia-smi），可作为多核 CPU 算力节点运行。
+          </div>
+        )
+      )}
+
+      {/* CPU / Memory / Disk Grid */}
+      {metrics.online && (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/70 p-3.5">
+            <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+              <Cpu className="h-3.5 w-3.5 text-[#5CC6FC]" />
+              <span>CPU</span>
+            </div>
+            <div className="mt-1.5 text-sm font-semibold text-[var(--text-primary)]">
+              {metrics.cpuCores ?? '-'} 逻辑核心
+            </div>
+            <div className="mt-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
+              {metrics.cpuPercent !== undefined ? `当前占用 ${metrics.cpuPercent}%` : metrics.hostname || ''}
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/70 p-3.5">
+            <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+              <Activity className="h-3.5 w-3.5 text-[#9B72CB]" />
+              <span>系统内存</span>
+            </div>
+            <div className="mt-1.5 text-sm font-semibold text-[var(--text-primary)]">
+              {formatMemoryGB(metrics.memoryUsedMB)} / {formatMemoryGB(metrics.memoryTotalMB)}
+            </div>
+            <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+              <div
+                className="h-full rounded-full bg-[#9B72CB]"
+                style={{ width: `${memPct}%` }}
+              />
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/70 p-3.5">
+            <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+              <HardDrive className="h-3.5 w-3.5 text-emerald-400" />
+              <span>计算盘剩余空间</span>
+            </div>
+            <div className="mt-1.5 text-sm font-semibold text-[var(--text-primary)]">
+              {metrics.diskFreeGB !== undefined ? `${metrics.diskFreeGB} GB 可用` : '本地工作区'}
+            </div>
+            <div className="mt-0.5 truncate font-mono text-[10px] text-[var(--text-muted)]">
+              {metrics.diskTotalGB !== undefined ? `总容量 ${metrics.diskTotalGB} GB` : metrics.platform || ''}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Runtimes */}
+      {metrics.online && (
+        <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/70 p-3.5">
+          <div className="mb-2 text-xs font-semibold text-[var(--text-primary)]">已探测计算运行环境</div>
+          <div className="space-y-1.5 font-mono text-[11px]">
+            <div className="flex items-center gap-2">
+              <span className="w-16 shrink-0 text-[var(--text-muted)]">MATLAB</span>
+              <span className={metrics.runtimes.matlab ? 'truncate text-emerald-400' : 'text-[var(--text-muted)]'}>
+                {metrics.runtimes.matlab || '未检测到'}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="w-16 shrink-0 text-[var(--text-muted)]">Python</span>
+              <span className={metrics.runtimes.python ? 'truncate text-[#5CC6FC]' : 'text-[var(--text-muted)]'}>
+                {metrics.runtimes.python || '未检测到'}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="w-16 shrink-0 text-[var(--text-muted)]">Node</span>
+              <span className={metrics.runtimes.node ? 'truncate text-[var(--text-secondary)]' : 'text-[var(--text-muted)]'}>
+                {metrics.runtimes.node || '未检测到（无需安装）'}
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

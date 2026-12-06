@@ -1,6 +1,8 @@
 import type {
   ApprovalDecision,
   ApprovalRequest,
+  ComputeJobKind,
+  ComputePolicy,
   NormalizedEvent,
   ProviderHealth,
   ProviderId,
@@ -10,7 +12,7 @@ import type {
 } from '@theteam/shared';
 
 export interface PeerConsultRequest {
-  peer: 'codex-local' | 'gemini-local';
+  peer: ProviderId;
   question: string;
   files?: string[];
   includeGitDiff?: boolean;
@@ -28,7 +30,7 @@ export interface PeerConsultResult {
 export type PeerConsultHandler = (req: PeerConsultRequest) => Promise<PeerConsultResult>;
 
 export interface PeerDispatchRequest {
-  peer: 'codex-local' | 'gemini-local';
+  peer: ProviderId;
   instruction: string;
   sessionStrategy?: 'fresh' | 'resume';
 }
@@ -52,6 +54,25 @@ export interface PeerRunStatus {
 
 export type PeerRunStatusHandler = (runId: string) => PeerRunStatus | null;
 
+export interface ComputeToolBridge {
+  policy: ComputePolicy;
+  preferredNodeId?: string;
+  getStatus: (nodeId?: string) => Promise<string>;
+  runJob: (req: {
+    kind: ComputeJobKind;
+    command: string;
+    nodeId?: string;
+    label?: string;
+    syncWorkspace?: boolean;
+    waitSeconds?: number;
+    pullPaths?: string[];
+    onCompletePrompt?: string;
+  }) => Promise<string>;
+  getJobLogs: (req: { nodeId?: string; jobId: string; offset?: number }) => Promise<string>;
+  killJob: (req: { nodeId?: string; jobId: string }) => Promise<string>;
+  syncPull: (req: { nodeId?: string; paths: string[]; destDir?: string }) => Promise<string>;
+}
+
 export interface RunExecutionContext {
   workspace: WorkspaceConfig;
   attachmentsDir?: string;
@@ -69,6 +90,7 @@ export interface RunExecutionContext {
   consultPeer?: PeerConsultHandler;
   dispatchPeer?: PeerDispatchHandler;
   getPeerRunStatus?: PeerRunStatusHandler;
+  computeBridge?: ComputeToolBridge;
 }
 
 export interface WorkerRunResult {

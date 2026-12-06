@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { NormalizedEvent, ProviderHealth, RunRequest } from '@theteam/shared';
-import { buildEnrichedCliEnv, killProcessTree, probeCliVersion, resolveCliBinary, spawnCli } from '../process-utils.js';
+import { buildEnrichedCliEnv, detectAntigravityDesktopInstalled, killProcessTree, probeCliVersion, resolveCliBinary, spawnCli } from '../process-utils.js';
 import { readAgyLocalQuota } from '../runtime/quota-reader.js';
 import { JsonLineParser } from './jsonl-parser.js';
 import type { RunExecutionContext, WorkerAdapter, WorkerRunResult } from './types.js';
@@ -428,11 +428,21 @@ export class LocalGeminiAdapter implements WorkerAdapter {
     }
 
     const version = await probeCliVersion('gemini', ['--version']);
+    if (version) {
+      return {
+        provider: this.id,
+        available: true,
+        version,
+        detail: `Gemini CLI (v${version})`,
+      };
+    }
+    const hasDesktop = detectAntigravityDesktopInstalled();
     return {
       provider: this.id,
-      available: Boolean(version),
-      version: version ?? undefined,
-      detail: version ? `Gemini CLI (v${version})` : '未检测到本地 agy 或 gemini CLI',
+      available: false,
+      detail: hasDesktop
+        ? '已检测到 Antigravity 桌面端，但尚未安装 agy 命令行工具（点击「一键安装 agy CLI」即可）'
+        : '未检测到本地 agy 或 gemini CLI（可点击「一键安装 agy CLI」）',
     };
   }
 
