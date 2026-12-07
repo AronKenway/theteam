@@ -1556,7 +1556,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <ShieldCheck className="mt-0.5 h-5 w-5 shrink-0 text-emerald-400" />
                       <div>
                         <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
-                          <span>The Team（内置本地脱敏桥接 · CMCP 架构）</span>
+                          <span>The Team 内置本地脱敏桥接</span>
                           <span className="rounded-full bg-emerald-500/20 px-2 py-0.2 font-mono text-[10px] text-emerald-300">
                             BUILT-IN · 10 TOOLS
                           </span>
