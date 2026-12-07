@@ -118,6 +118,10 @@ interface DispatchChainState {
   maxDispatches: number;
   totalDispatches: number;
   aborted: boolean;
+  computeDecision?: {
+    route: 'remote' | 'local';
+    notifyMode: ComputeWatchNotifyMode;
+  };
 }
 
 function extractSyncedDocMarkdown(raw: string): string | null {
@@ -1391,6 +1395,8 @@ export class HarnessOrchestrator extends EventEmitter {
         model: peerPrefs.model,
         effort: dispatchEffort,
         permission: parentRequest.permission,
+        computePolicy: parentRequest.computePolicy,
+        preferredComputeNodeId: parentRequest.preferredComputeNodeId,
         sessionStrategy: req.sessionStrategy ?? 'fresh',
         userMessage: formatDispatchMessage(fromDisplay, req.instruction, false),
         // Exclude bulky imported verbatim history (often 50KB+) from cold fresh dispatched tasks;
@@ -1868,6 +1874,7 @@ export class HarnessOrchestrator extends EventEmitter {
               effectiveComputePolicy,
               emit,
               abortController.signal,
+              dispatchChain,
             )
           : undefined;
       if (computeBridge) {
@@ -2032,9 +2039,11 @@ export class HarnessOrchestrator extends EventEmitter {
     policy: ComputePolicy,
     emit: (ev: NormalizedEvent) => void,
     abortSignal: AbortSignal,
+    dispatchChain?: DispatchChainState,
   ): ComputeToolBridge {
-    let rememberedRoute: 'remote' | 'local' | null = null;
-    let rememberedNotifyMode: ComputeWatchNotifyMode = 'notify';
+    let rememberedRoute: 'remote' | 'local' | null = dispatchChain?.computeDecision?.route ?? null;
+    let rememberedNotifyMode: ComputeWatchNotifyMode = dispatchChain?.computeDecision?.notifyMode ?? 'notify';
+    let routingGate: Promise<void> = Promise.resolve();
     const remoteSubdir = computeWorkspaceSubdir(workspace.id, workspace.name);
 
     const resolveNode = (nodeId?: string) => {
@@ -2096,95 +2105,128 @@ export class HarnessOrchestrator extends EventEmitter {
 
         let route: 'remote' | 'local';
         let notifyMode: ComputeWatchNotifyMode = rememberedNotifyMode;
+        const getRemembered = () =>
+          rememberedRoute
+            ? { route: rememberedRoute, notifyMode: rememberedNotifyMode }
+            : dispatchChain?.computeDecision ?? null;
+
+        const existingDecision = getRemembered();
         if (!targetNode || policy === 'local-only') {
           route = 'local';
-        } else if (rememberedRoute) {
-          route = rememberedRoute;
+        } else if (existingDecision) {
+          route = existingDecision.route;
+          notifyMode = existingDecision.notifyMode;
         } else if (policy === 'prefer-remote') {
           route = 'remote';
         } else {
-          // policy === 'ask': fetch live sanitized hardware snapshot and ask user right in timeline!
-          const [local, remote] = await Promise.all([
-            this.compute.getLocalMetrics(),
-            this.compute.getCachedOrFreshMetrics(targetNode.id, 20_000),
-          ]);
-          const localGpu = local.gpus[0];
-          const remoteGpu = remote.gpus[0];
+          // policy === 'ask': serialize concurrent calls in the same turn so parallel compute_run
+          // tool calls only prompt the user ONCE, and subsequent calls reuse the remembered route!
+          let releaseGate!: () => void;
+          const waitPrev = routingGate;
+          routingGate = new Promise<void>((resolve) => {
+            releaseGate = resolve;
+          });
+          await waitPrev;
+          try {
+            const afterWait = getRemembered();
+            if (afterWait) {
+              route = afterWait.route;
+              notifyMode = afterWait.notifyMode;
+            } else {
+              // Fetch live sanitized hardware snapshot and ask user right in timeline!
+              const [local, remote] = await Promise.all([
+                this.compute.getLocalMetrics(),
+                this.compute.getCachedOrFreshMetrics(targetNode.id, 20_000),
+              ]);
+              const localGpu = local.gpus[0];
+              const remoteGpu = remote.gpus[0];
 
-          const decision = await this.approvals.request(
-            {
-              runId: request.runId,
-              provider: request.provider,
-              toolName: 'compute_run',
-              riskLevel: 'medium',
-              summary: `[${req.kind.toUpperCase()}] ${req.label || cmd.slice(0, 80)}`,
-              payload: {
-                kind: 'compute-routing',
-                jobKind: req.kind,
-                command: cmd,
-                label: req.label || cmd.slice(0, 60),
-                syncWorkspace: req.syncWorkspace !== false,
-                local: {
-                  cpuCores: local.cpuCores,
-                  cpuPercent: local.cpuPercent,
-                  memoryUsedMB: local.memoryUsedMB,
-                  memoryTotalMB: local.memoryTotalMB,
-                  gpuName: localGpu?.name,
-                  gpuMemFreeGB: localGpu
-                    ? Number(((localGpu.memoryTotalMiB - localGpu.memoryUsedMiB) / 1024).toFixed(1))
-                    : undefined,
-                  gpuMemTotalGB: localGpu
-                    ? Number((localGpu.memoryTotalMiB / 1024).toFixed(0))
-                    : undefined,
+              const decision = await this.approvals.request(
+                {
+                  runId: request.runId,
+                  provider: request.provider,
+                  toolName: 'compute_run',
+                  riskLevel: 'medium',
+                  summary: `[${req.kind.toUpperCase()}] ${req.label || cmd.slice(0, 80)}`,
+                  payload: {
+                    kind: 'compute-routing',
+                    jobKind: req.kind,
+                    command: cmd,
+                    label: req.label || cmd.slice(0, 60),
+                    syncWorkspace: req.syncWorkspace !== false,
+                    local: {
+                      cpuCores: local.cpuCores,
+                      cpuPercent: local.cpuPercent,
+                      memoryUsedMB: local.memoryUsedMB,
+                      memoryTotalMB: local.memoryTotalMB,
+                      gpuName: localGpu?.name,
+                      gpuMemFreeGB: localGpu
+                        ? Number(((localGpu.memoryTotalMiB - localGpu.memoryUsedMiB) / 1024).toFixed(1))
+                        : undefined,
+                      gpuMemTotalGB: localGpu
+                        ? Number((localGpu.memoryTotalMiB / 1024).toFixed(0))
+                        : undefined,
+                    },
+                    remote: {
+                      nodeId: targetNode.id,
+                      nodeName: targetNode.name,
+                      online: remote.online,
+                      cpuCores: remote.cpuCores,
+                      cpuPercent: remote.cpuPercent,
+                      memoryUsedMB: remote.memoryUsedMB,
+                      memoryTotalMB: remote.memoryTotalMB,
+                      gpuName: remoteGpu?.name,
+                      gpuMemFreeGB: remoteGpu
+                        ? Number(((remoteGpu.memoryTotalMiB - remoteGpu.memoryUsedMiB) / 1024).toFixed(1))
+                        : undefined,
+                      gpuMemTotalGB: remoteGpu
+                        ? Number((remoteGpu.memoryTotalMiB / 1024).toFixed(0))
+                        : undefined,
+                      gpuUtilPct: remoteGpu?.utilizationPct,
+                      activeJobsCount: remote.activeJobsCount,
+                    },
+                  },
                 },
-                remote: {
-                  nodeId: targetNode.id,
-                  nodeName: targetNode.name,
-                  online: remote.online,
-                  cpuCores: remote.cpuCores,
-                  cpuPercent: remote.cpuPercent,
-                  memoryUsedMB: remote.memoryUsedMB,
-                  memoryTotalMB: remote.memoryTotalMB,
-                  gpuName: remoteGpu?.name,
-                  gpuMemFreeGB: remoteGpu
-                    ? Number(((remoteGpu.memoryTotalMiB - remoteGpu.memoryUsedMiB) / 1024).toFixed(1))
-                    : undefined,
-                  gpuMemTotalGB: remoteGpu
-                    ? Number((remoteGpu.memoryTotalMiB / 1024).toFixed(0))
-                    : undefined,
-                  gpuUtilPct: remoteGpu?.utilizationPct,
-                  activeJobsCount: remote.activeJobsCount,
-                },
-              },
-            },
-            emit,
-            abortSignal,
-          );
+                emit,
+                abortSignal,
+              );
 
-          if (decision === 'deny') {
-            return JSON.stringify({
-              ok: false,
-              cancelled: true,
-              message: '用户取消了本次计算任务执行。',
-            });
-          }
-          if (decision === 'compute-local' || decision === 'compute-local-run') {
-            if (decision === 'compute-local-run') rememberedRoute = 'local';
-            route = 'local';
-          } else {
-            notifyMode =
-              decision === 'compute-remote-wake' || decision === 'compute-remote-wake-run'
-                ? 'wake-ai'
-                : 'notify';
-            if (
-              decision === 'compute-remote-run' ||
-              decision === 'compute-remote-wake-run' ||
-              decision === 'allow-run'
-            ) {
-              rememberedRoute = 'remote';
-              rememberedNotifyMode = notifyMode;
+              if (decision === 'deny') {
+                return JSON.stringify({
+                  ok: false,
+                  cancelled: true,
+                  message: '用户取消了本次计算任务执行。',
+                });
+              }
+              if (decision === 'compute-local' || decision === 'compute-local-run') {
+                if (decision === 'compute-local-run') {
+                  rememberedRoute = 'local';
+                  if (dispatchChain) {
+                    dispatchChain.computeDecision = { route: 'local', notifyMode: 'notify' };
+                  }
+                }
+                route = 'local';
+              } else {
+                notifyMode =
+                  decision === 'compute-remote-wake' || decision === 'compute-remote-wake-run'
+                    ? 'wake-ai'
+                    : 'notify';
+                if (
+                  decision === 'compute-remote-run' ||
+                  decision === 'compute-remote-wake-run' ||
+                  decision === 'allow-run'
+                ) {
+                  rememberedRoute = 'remote';
+                  rememberedNotifyMode = notifyMode;
+                  if (dispatchChain) {
+                    dispatchChain.computeDecision = { route: 'remote', notifyMode };
+                  }
+                }
+                route = 'remote';
+              }
             }
-            route = 'remote';
+          } finally {
+            releaseGate();
           }
         }
 

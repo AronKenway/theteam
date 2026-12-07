@@ -397,6 +397,34 @@ function sanitizeRuntimeLabel(kind: 'matlab' | 'python' | 'node', raw?: string):
   return verMatch ? `Node ${verMatch[0]}` : 'Node';
 }
 
+export function decodeMixedBuffer(buf: Buffer): string {
+  if (!buf.length) return '';
+  const utf8Fatal = new TextDecoder('utf-8', { fatal: true });
+  try {
+    return utf8Fatal.decode(buf);
+  } catch {
+    // Mixed-encoding output (e.g., UTF-8 lines + GB18030/CP936 Windows MATLAB stdout)
+  }
+  const gbDecoder = new TextDecoder('gb18030', { fatal: false });
+  const parts: string[] = [];
+  let start = 0;
+  for (let i = 0; i <= buf.length; i += 1) {
+    if (i === buf.length || buf[i] === 0x0a) {
+      const end = i < buf.length ? i + 1 : i;
+      if (end > start) {
+        const slice = buf.subarray(start, end);
+        try {
+          parts.push(utf8Fatal.decode(slice));
+        } catch {
+          parts.push(gbDecoder.decode(slice));
+        }
+      }
+      start = end;
+    }
+  }
+  return parts.join('');
+}
+
 export class ComputeManager {
   private readonly store: HarnessStore;
   private readonly tunnels = new Map<string, ActiveForwardTunnel>();
@@ -1308,14 +1336,16 @@ export class ComputeManager {
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
       });
-      let stdout = '';
-      let stderr = '';
+      const stdoutChunks: Buffer[] = [];
+      const stderrChunks: Buffer[] = [];
       let settled = false;
       const finish = (exitCode: number) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
         abortSignal?.removeEventListener('abort', onAbort);
+        const stdout = decodeMixedBuffer(Buffer.concat(stdoutChunks));
+        const stderr = decodeMixedBuffer(Buffer.concat(stderrChunks));
         resolve({
           ok: exitCode === 0,
           exitCode,
@@ -1331,18 +1361,18 @@ export class ComputeManager {
       abortSignal?.addEventListener('abort', onAbort, { once: true });
       const timer = setTimeout(() => {
         killProcessTree(child);
-        stderr += `\n[Timeout after ${Math.round(timeoutMs / 1000)}s]`;
+        stderrChunks.push(Buffer.from(`\n[Timeout after ${Math.round(timeoutMs / 1000)}s]`, 'utf8'));
         finish(124);
       }, timeoutMs);
 
       child.stdout?.on('data', (d: Buffer) => {
-        stdout += d.toString('utf8');
+        stdoutChunks.push(d);
       });
       child.stderr?.on('data', (d: Buffer) => {
-        stderr += d.toString('utf8');
+        stderrChunks.push(d);
       });
       child.on('error', (err) => {
-        stderr += `\n${err.message}`;
+        stderrChunks.push(Buffer.from(`\n${err.message}`, 'utf8'));
         finish(1);
       });
       child.on('close', (code) => finish(code ?? 1));

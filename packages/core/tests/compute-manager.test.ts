@@ -4,7 +4,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { ComputeManager, buildVpsRelayProvisionScript } from '../src/bridge/compute-manager.js';
+import { ComputeManager, buildVpsRelayProvisionScript, decodeMixedBuffer } from '../src/bridge/compute-manager.js';
 import { killProcessTree } from '../src/process-utils.js';
 import { HarnessStore } from '../src/storage/workspace-store.js';
 
@@ -212,6 +212,23 @@ describe('ComputeManager & Python Compute Agent', () => {
         await new Promise((r) => setTimeout(r, 150));
       }
 
+      // Run a detached Python job that emits raw GBK/CP936 Chinese bytes (simulating Windows MATLAB stdout)
+      const gbkJob = await mgr.runNodeJob(node.id, {
+        kind: 'python',
+        command:
+          'import sys; sys.stdout.buffer.write("正问题资产：光线追踪进度 70/70 完成\\n".encode("gb18030")); sys.stdout.buffer.flush()',
+        label: 'GBK MATLAB Sim',
+      });
+      let gbkLogs = '';
+      for (let i = 0; i < 30; i++) {
+        const logRes = await mgr.getNodeJobLogs(node.id, gbkJob.id, 0);
+        gbkLogs = logRes.content;
+        if (logRes.job.status === 'completed') break;
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      expect(gbkLogs).toContain('正问题资产：光线追踪进度 70/70 完成');
+      expect(gbkLogs).not.toContain('\ufffd');
+
       const pulled = await mgr.pullFilesFromNode(
         node.id,
         localWs,
@@ -229,5 +246,14 @@ describe('ComputeManager & Python Compute Agent', () => {
       mgr.closeAll();
       store.close();
     }
+  });
+
+  it('decodeMixedBuffer cleanly decodes mixed UTF-8 and GB18030/CP936 Chinese lines without replacement diamonds', () => {
+    const utf8Line = Buffer.from('[The Team] 启动任务：测试\n', 'utf8');
+    // GBK bytes for "计算完成\n": BC C6 CB E3 CD EA B3 C9 0A
+    const gbkLine = Buffer.from([0xbc, 0xc6, 0xcb, 0xe3, 0xcd, 0xea, 0xb3, 0xc9, 0x0a]);
+    const decoded = decodeMixedBuffer(Buffer.concat([utf8Line, gbkLine]));
+    expect(decoded).toBe('[The Team] 启动任务：测试\n计算完成\n');
+    expect(decoded).not.toContain('\ufffd');
   });
 });

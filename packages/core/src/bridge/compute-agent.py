@@ -36,7 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-AGENT_VERSION = "1.0.0"
+AGENT_VERSION = "1.1.0"
 IS_WINDOWS = os.name == "nt"
 CREATE_NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
 CREATE_NEW_PROCESS_GROUP = 0x00000200 if IS_WINDOWS else 0
@@ -44,6 +44,23 @@ CREATE_NEW_PROCESS_GROUP = 0x00000200 if IS_WINDOWS else 0
 
 def utc_now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def decode_mixed_bytes(raw: bytes) -> str:
+    """Decode bytes that may mix UTF-8 (agent headers/Python) and GB18030/CP936 (Windows MATLAB/CMD)."""
+    if not raw:
+        return ""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    out: List[str] = []
+    for line in raw.splitlines(keepends=True):
+        try:
+            out.append(line.decode("utf-8"))
+        except UnicodeDecodeError:
+            out.append(line.decode("gb18030", errors="replace"))
+    return "".join(out)
 
 
 def run_hidden(cmd: List[str], timeout: float = 8.0) -> Tuple[int, str, str]:
@@ -56,8 +73,8 @@ def run_hidden(cmd: List[str], timeout: float = 8.0) -> Tuple[int, str, str]:
         kwargs["creationflags"] = CREATE_NO_WINDOW
     try:
         proc = subprocess.run(cmd, **kwargs)
-        out = proc.stdout.decode("utf-8", errors="replace").strip()
-        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        out = decode_mixed_bytes(proc.stdout).strip()
+        err = decode_mixed_bytes(proc.stderr).strip()
         return proc.returncode, out, err
     except Exception as exc:
         return 1, "", str(exc)
@@ -502,11 +519,18 @@ class ComputeAgentState:
         with open(lp, "rb") as fh:
             fh.seek(safe_offset)
             chunk = fh.read(safe_limit)
+        truncated = (safe_offset + len(chunk)) < file_size
+        # When more bytes remain, align chunk end to a newline boundary if possible so we never
+        # split a multi-byte UTF-8 or GB18030 Chinese character across incremental log polls.
+        if truncated and chunk:
+            last_nl = chunk.rfind(b"\n")
+            if last_nl >= len(chunk) // 2:
+                chunk = chunk[: last_nl + 1]
         return {
             "job": meta_copy,
             "offset": safe_offset,
             "nextOffset": safe_offset + len(chunk),
-            "content": chunk.decode("utf-8", errors="replace"),
+            "content": decode_mixed_bytes(chunk),
             "truncated": (safe_offset + len(chunk)) < file_size,
         }
 

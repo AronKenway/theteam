@@ -35,7 +35,7 @@ export const ComputeRoutingApprovalCard: React.FC<ComputeRoutingApprovalCardProp
   decision,
   onResolve,
 }) => {
-  const [rememberForRun, setRememberForRun] = useState(false);
+  const [rememberForRun, setRememberForRun] = useState(true);
   const [autoWakeOnComplete, setAutoWakeOnComplete] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
@@ -229,7 +229,7 @@ export const ComputeRoutingApprovalCard: React.FC<ComputeRoutingApprovalCardProp
             onChange={(e) => setRememberForRun(e.target.checked)}
             className="h-3.5 w-3.5 rounded accent-[#5CC6FC]"
           />
-          <span>本轮对话记住选择</span>
+          <span>本轮对话仅问一次（后续自动沿用，不打断思考）</span>
         </label>
 
         <div className="flex flex-wrap items-center gap-1.5">

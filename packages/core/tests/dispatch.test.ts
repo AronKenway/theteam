@@ -496,4 +496,114 @@ describe('peer_dispatch end to end', () => {
       finalText: '中国计量大学前身创办于 1978 年。',
     });
   });
+
+  it('asks compute routing approval at most once per turn across parallel, sequential, and peer-dispatched calls', async () => {
+    const dataDir = makeTempDir('myharness-compute-once-data-');
+    const repoDir = makeTempDir('myharness-compute-once-repo-');
+    const store = new HarnessStore(dataDir);
+    stores.push(store);
+    const events: NormalizedEvent[] = [];
+
+    store.saveComputeNode({
+      name: 'Lab A4000',
+      connectionMode: 'direct',
+      directHost: '127.0.0.1',
+      agentPort: 47921,
+      workRoot: 'F:\\Compute',
+      osHint: 'windows',
+    });
+
+    let approvalPrompts = 0;
+    let localExecCount = 0;
+
+    const claude: WorkerAdapter = {
+      id: 'claude-vps',
+      async checkHealth(): Promise<ProviderHealth> {
+        return { provider: 'claude-vps', available: true };
+      },
+      async run(_request: RunRequest, ctx: RunExecutionContext): Promise<WorkerRunResult> {
+        expect(ctx.computeBridge).toBeTruthy();
+        // Fire 2 parallel compute_run calls first -> must serialize and only trigger ONE approval!
+        await Promise.all([
+          ctx.computeBridge!.runJob({ kind: 'shell', command: 'echo one', label: 'job-1' }),
+          ctx.computeBridge!.runJob({ kind: 'shell', command: 'echo two', label: 'job-2' }),
+        ]);
+        // Sequential 3rd call in the same turn -> reuses remembered route without asking!
+        await ctx.computeBridge!.runJob({ kind: 'shell', command: 'echo three', label: 'job-3' });
+        // Peer-dispatched child in the same turn -> inherits chain.computeDecision without asking!
+        const child = await ctx.dispatchPeer!({ peer: 'gemini-local', instruction: 'run job 4' });
+        await waitUntil(() => ctx.getPeerRunStatus!(child.runId)?.status === 'completed', 5000);
+        return { finalText: 'all 4 jobs ran with 1 prompt', exitCode: 0 };
+      },
+    };
+
+    const gemini: WorkerAdapter = {
+      id: 'gemini-local',
+      async checkHealth(): Promise<ProviderHealth> {
+        return { provider: 'gemini-local', available: true };
+      },
+      async run(_request: RunRequest, ctx: RunExecutionContext): Promise<WorkerRunResult> {
+        expect(ctx.computeBridge).toBeTruthy();
+        await ctx.computeBridge!.runJob({ kind: 'shell', command: 'echo four', label: 'job-4' });
+        return { finalText: 'child done', exitCode: 0 };
+      },
+    };
+
+    const orchestrator = new HarnessOrchestrator(store, [claude, gemini]);
+    // Stub telemetry + local execution so test runs fast without touching external network or spawning shells
+    orchestrator.compute.buildSanitizedComputeSummary = async () => null;
+    orchestrator.compute.getLocalMetrics = async () => ({
+      nodeId: 'local',
+      name: 'Local',
+      online: true,
+      os: 'win32',
+      cpuCores: 16,
+      gpus: [],
+      runtimes: {},
+      collectedAt: new Date().toISOString(),
+    });
+    orchestrator.compute.getCachedOrFreshMetrics = async (nodeId: string) => ({
+      nodeId,
+      name: 'Lab A4000',
+      online: true,
+      os: 'windows',
+      cpuCores: 80,
+      gpus: [],
+      runtimes: {},
+      collectedAt: new Date().toISOString(),
+    });
+    orchestrator.compute.runLocalComputeJob = async () => {
+      localExecCount += 1;
+      return { ok: true, exitCode: 0, durationMs: 5, stdout: 'ok', stderr: '' };
+    };
+
+    orchestrator.on('event', (ev: NormalizedEvent) => {
+      events.push(ev);
+      if (ev.type === 'approval.required' && ev.request.toolName === 'compute_run') {
+        approvalPrompts += 1;
+        // Default UI decision (rememberForRun=true) resolves as compute-local-run / compute-remote-run
+        setTimeout(() => {
+          orchestrator.approvals.resolve(ev.request.approvalId, 'compute-local-run');
+        }, 25);
+      }
+    });
+
+    const ws = store.createWorkspace({ name: 'ComputeOnceRepo', rootPath: repoDir });
+    const task = store.createTask(ws.id, 'Compute Once');
+
+    const parent = await orchestrator.startRun({
+      workspaceId: ws.id,
+      taskId: task.id,
+      provider: 'claude-vps',
+      permission: 'full-auto',
+      computePolicy: 'ask',
+      sessionStrategy: 'fresh',
+      userMessage: '连续跑 4 个计算脚本',
+      requireStructuredHandoff: false,
+    });
+
+    await waitUntil(() => events.some((e) => e.type === 'run.completed' && e.runId === parent.id), 5000);
+    expect(approvalPrompts).toBe(1);
+    expect(localExecCount).toBe(4);
+  });
 });
