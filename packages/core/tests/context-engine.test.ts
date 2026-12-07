@@ -220,4 +220,54 @@ describe('ContextEngine & HarnessStore', () => {
       memory: null,
     });
   });
+
+  it('soft-deletes tasks into the Recycle Bin, restores them losslessly, and permanently deletes on confirmation', () => {
+    const dataDir = makeTempDir('myharness-trash-data-');
+    const repoDir = makeTempDir('myharness-trash-repo-');
+    const store = new HarnessStore(dataDir);
+    stores.push(store);
+
+    const ws = store.createWorkspace({ name: 'TrashLab', rootPath: repoDir });
+    const task = store.createTask(ws.id, '重要实验推进', '# Spec\n核心目标');
+    store.createRunRecord({
+      id: 'run-keep-1',
+      workspaceId: ws.id,
+      taskId: task.id,
+      provider: 'claude-vps',
+      permission: 'guided',
+      sessionStrategy: 'fresh',
+      userMessage: '第 1 轮实验',
+      finalText: '实验完成',
+      status: 'completed',
+      startedAt: '2026-12-07T10:00:00.000Z',
+      finishedAt: '2026-12-07T10:01:00.000Z',
+    });
+
+    // Default deleteTask moves to Recycle Bin (soft delete)
+    store.deleteTask(task.id);
+    expect(store.listTasks(ws.id).some((t) => t.id === task.id)).toBe(false);
+    const trashed = store.listTrashedTasks();
+    expect(trashed).toHaveLength(1);
+    expect(trashed[0].id).toBe(task.id);
+    expect(trashed[0].workspaceName).toBe('TrashLab');
+    expect(trashed[0].runCount).toBe(1);
+    expect(trashed[0].deletedAt).toBeTruthy();
+    expect(fs.existsSync(task.specPath)).toBe(true);
+
+    // Restore brings back task, runs, and docs intact
+    const restored = store.restoreTask(task.id);
+    expect(restored?.status).toBe('active');
+    expect(restored?.deletedAt).toBeUndefined();
+    expect(store.listTasks(ws.id).some((t) => t.id === task.id)).toBe(true);
+    expect(store.listTrashedTasks()).toHaveLength(0);
+    expect(store.listRuns(task.id)).toHaveLength(1);
+
+    // Move back to trash and permanently delete
+    store.trashTask(task.id);
+    store.permanentlyDeleteTask(task.id);
+    expect(store.getTask(task.id)).toBeNull();
+    expect(store.listRuns(task.id)).toHaveLength(0);
+    expect(store.listTrashedTasks()).toHaveLength(0);
+    expect(fs.existsSync(path.dirname(task.specPath))).toBe(false);
+  });
 });

@@ -258,6 +258,9 @@ export class HarnessStore {
     if (!taskCols.some((c) => c.name === 'provider_context_hashes')) {
       this.db.exec("ALTER TABLE tasks ADD COLUMN provider_context_hashes TEXT NOT NULL DEFAULT '{}'");
     }
+    if (!taskCols.some((c) => c.name === 'deleted_at')) {
+      this.db.exec('ALTER TABLE tasks ADD COLUMN deleted_at TEXT');
+    }
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS research_stages (
         id TEXT PRIMARY KEY,
@@ -864,7 +867,7 @@ export class HarnessStore {
   getResearchGraph(workspaceId: string): ResearchGraph {
     const ws = this.getWorkspace(workspaceId);
     const taskRows = this.db
-      .prepare('SELECT id, node_id FROM tasks WHERE workspace_id = ? AND node_id IS NOT NULL ORDER BY created_at ASC, id ASC')
+      .prepare("SELECT id, node_id FROM tasks WHERE workspace_id = ? AND node_id IS NOT NULL AND status != 'trashed' ORDER BY created_at ASC, id ASC")
       .all(workspaceId) as Array<{ id: string; node_id: string }>;
     const nodeTasks: Record<string, string[]> = {};
     for (const r of taskRows) (nodeTasks[r.node_id] ??= []).push(r.id);
@@ -1029,9 +1032,28 @@ export class HarnessStore {
 
   listTasks(workspaceId: string): TaskState[] {
     const rows = this.db
-      .prepare('SELECT * FROM tasks WHERE workspace_id = ? ORDER BY updated_at DESC')
+      .prepare("SELECT * FROM tasks WHERE workspace_id = ? AND status != 'trashed' ORDER BY updated_at DESC")
       .all(workspaceId) as Record<string, unknown>[];
     return rows.map(rowToTask);
+  }
+
+  listTrashedTasks(): import('@theteam/shared').TrashedTaskItem[] {
+    const rows = this.db
+      .prepare(
+        `SELECT t.*,
+                COALESCE(w.name, '未知项目') AS workspace_name,
+                (SELECT COUNT(*) FROM runs r WHERE r.task_id = t.id) AS run_count
+         FROM tasks t
+         LEFT JOIN workspaces w ON w.id = t.workspace_id
+         WHERE t.status = 'trashed'
+         ORDER BY COALESCE(t.deleted_at, t.updated_at) DESC`,
+      )
+      .all() as Record<string, unknown>[];
+    return rows.map((row) => ({
+      ...rowToTask(row),
+      workspaceName: String(row.workspace_name ?? '未知项目'),
+      runCount: Number(row.run_count ?? 0),
+    }));
   }
 
   getTask(taskId: string): TaskState | null {
@@ -1205,10 +1227,58 @@ export class HarnessStore {
     return this.getTask(taskId);
   }
 
+  /** Soft-delete: moves conversation to Recycle Bin while keeping all runs, sessions, and docs intact. */
+  trashTask(taskId: string): TaskState | null {
+    const task = this.getTask(taskId);
+    if (!task) return null;
+    const now = new Date().toISOString();
+    this.db
+      .prepare("UPDATE tasks SET status = 'trashed', deleted_at = ?, updated_at = ? WHERE id = ?")
+      .run(now, now, taskId);
+    return this.getTask(taskId);
+  }
+
+  /** Restore a soft-deleted conversation from Recycle Bin back to active status. */
+  restoreTask(taskId: string): TaskState | null {
+    const task = this.getTask(taskId);
+    if (!task) return null;
+    const now = new Date().toISOString();
+    this.db
+      .prepare("UPDATE tasks SET status = 'active', deleted_at = NULL, updated_at = ? WHERE id = ?")
+      .run(now, taskId);
+    return this.getTask(taskId);
+  }
+
+  /** Soft-delete alias so default deletion always goes to Recycle Bin. */
   deleteTask(taskId: string): void {
+    this.trashTask(taskId);
+  }
+
+  /** Hard-delete: permanently removes DB rows and local task docs folder (only called after explicit confirmation). */
+  permanentlyDeleteTask(taskId: string): void {
+    const task = this.getTask(taskId);
     this.db.prepare('DELETE FROM run_events WHERE run_id IN (SELECT id FROM runs WHERE task_id = ?)').run(taskId);
     this.db.prepare('DELETE FROM runs WHERE task_id = ?').run(taskId);
     this.db.prepare('DELETE FROM tasks WHERE id = ?').run(taskId);
+    if (task?.specPath) {
+      try {
+        const taskDir = path.resolve(path.dirname(task.specPath));
+        const expectedRoot = path.resolve(path.join(this.dataDir, 'workspaces'));
+        if (taskDir.startsWith(expectedRoot + path.sep) && path.basename(taskDir) === taskId) {
+          fs.rmSync(taskDir, { recursive: true, force: true });
+        }
+      } catch {
+        // ignore disk cleanup errors
+      }
+    }
+  }
+
+  emptyTrash(): number {
+    const trashed = this.listTrashedTasks();
+    for (const t of trashed) {
+      this.permanentlyDeleteTask(t.id);
+    }
+    return trashed.length;
   }
 
   // ---- MCP Servers & Skill Prefs ----
@@ -1809,12 +1879,13 @@ function rowToTask(row: Record<string, unknown>): TaskState {
     id: String(row.id),
     workspaceId: String(row.workspace_id),
     title: String(row.title),
-    status: row.status === 'archived' ? 'archived' : 'active',
+    status: row.status === 'trashed' ? 'trashed' : row.status === 'archived' ? 'archived' : 'active',
     specPath: String(row.spec_path),
     memoryPath: String(row.memory_path),
     handoffPath: String(row.handoff_path),
     providerSessions,
     nodeId: row.node_id ? String(row.node_id) : undefined,
+    deletedAt: row.deleted_at ? String(row.deleted_at) : undefined,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   };

@@ -42,6 +42,7 @@ import type {
   SkillItem,
   TaskState,
   TeamRoleMode,
+  TrashedTaskItem,
   UserProfile,
   VpsBrowserSessionInfo,
   VpsClaudeLoginState,
@@ -69,6 +70,7 @@ import {
   type SettingsTabId,
 } from './components/SettingsModal';
 import { TimelinePanel, type CollabModeId, type LiveRunView } from './components/TimelinePanel';
+import { TrashModal } from './components/TrashModal';
 import { VpsBrowserFloat } from './components/VpsBrowserFloat';
 import {
   ResearchBreadcrumb,
@@ -397,6 +399,8 @@ export function App() {
   const [mcpServers, setMcpServers] = useState<McpServerConfig[]>([]);
   const [importOpen, setImportOpen] = useState(false);
   const [computeModalOpen, setComputeModalOpen] = useState(false);
+  const [trashModalOpen, setTrashModalOpen] = useState(false);
+  const [trashedTasks, setTrashedTasks] = useState<TrashedTaskItem[]>([]);
   const [computePolicy, setComputePolicy] = useState<ComputePolicy>(() => {
     try {
       const saved = localStorage.getItem('myharness.computePolicy');
@@ -713,6 +717,10 @@ export function App() {
         map[wid] = list;
       }
       setTasksByWorkspace(map);
+      daemonApi
+        .listTrashedTasks()
+        .then((r) => setTrashedTasks(r.tasks))
+        .catch(() => {});
 
       // Preload research graphs for workspaces that have research mode enabled
       const researchWorkspaces = wsRes.workspaces.filter((w) => w.researchEnabled);
@@ -1220,6 +1228,15 @@ export function App() {
     await refreshWorkspaceData(wsId);
   };
 
+  const refreshTrashedTasks = useCallback(async () => {
+    try {
+      const res = await daemonApi.listTrashedTasks();
+      setTrashedTasks(res.tasks);
+    } catch {
+      // ignore transient error
+    }
+  }, []);
+
   const handleDeleteTask = async (wsId: string, taskId: string) => {
     await daemonApi.deleteTask(taskId);
     const { tasks: nextTasks } = await daemonApi.listTasks(wsId);
@@ -1227,6 +1244,28 @@ export function App() {
     if (activeTaskId === taskId) {
       setActiveTaskId(nextTasks.find((t) => t.status === 'active')?.id ?? nextTasks[0]?.id ?? null);
     }
+    await refreshTrashedTasks();
+  };
+
+  const handleRestoreTrashedTask = async (trashed: TrashedTaskItem) => {
+    const { task } = await daemonApi.restoreTask(trashed.id);
+    const { tasks: nextTasks } = await daemonApi.listTasks(task.workspaceId);
+    setTasksByWorkspace((prev) => ({ ...prev, [task.workspaceId]: nextTasks }));
+    await refreshTrashedTasks();
+    setExpandedWsIds((prev) => ({ ...prev, [task.workspaceId]: true }));
+    setActiveWorkspaceId(task.workspaceId);
+    setActiveTaskId(task.id);
+    setTrashModalOpen(false);
+  };
+
+  const handlePermanentDeleteTrashedTask = async (taskId: string) => {
+    await daemonApi.deleteTask(taskId, { permanent: true });
+    await refreshTrashedTasks();
+  };
+
+  const handleEmptyTrash = async () => {
+    await daemonApi.emptyTrash();
+    await refreshTrashedTasks();
   };
 
   const handleToggleArchiveTask = async (wsId: string, task: TaskState) => {
@@ -2104,7 +2143,7 @@ export function App() {
                                   <button
                                     type="button"
                                     onClick={() => void handleDeleteTask(ws.id, t.id)}
-                                    title="删除对话"
+                                    title="移至回收站（可随时还原）"
                                     className="rounded p-0.5 text-[var(--text-muted)] hover:text-rose-400"
                                   >
                                     <Trash2 className="h-2.5 w-2.5" />
@@ -2252,6 +2291,26 @@ export function App() {
             {userProfile.preferredTitle?.trim() && (
               <span className="shrink-0 rounded bg-[var(--accent-soft)] px-1.5 py-0.2 text-[10px] text-[var(--accent)]">
                 {userProfile.preferredTitle.trim()}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              void refreshTrashedTasks();
+              setTrashModalOpen(true);
+            }}
+            title="查看已删除的对话，支持一键还原或二次确认彻底删除"
+            className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-xs text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <span className="inline-flex items-center gap-2">
+              <Trash2 className="h-3.5 w-3.5" />
+              回收站
+            </span>
+            {trashedTasks.length > 0 && (
+              <span className="rounded-full bg-rose-500/18 px-1.5 py-0.2 font-mono text-[10px] font-semibold text-rose-300">
+                {trashedTasks.length}
               </span>
             )}
           </button>
@@ -3058,7 +3117,7 @@ export function App() {
                 className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-rose-400 transition hover:bg-rose-500/12"
               >
                 <Trash2 className="h-3.5 w-3.5" />
-                <span>删除对话</span>
+                <span>移至回收站</span>
               </button>
             </div>
           </div>
@@ -3275,6 +3334,16 @@ export function App() {
           </div>
         );
       })()}
+
+      {/* Conversation Recycle Bin Modal */}
+      <TrashModal
+        open={trashModalOpen}
+        tasks={trashedTasks}
+        onClose={() => setTrashModalOpen(false)}
+        onRestore={handleRestoreTrashedTask}
+        onPermanentDelete={handlePermanentDeleteTrashedTask}
+        onEmptyTrash={handleEmptyTrash}
+      />
 
       {/* Compute Devices & Remote GPU Nodes Modal */}
       <ComputeNodesModal

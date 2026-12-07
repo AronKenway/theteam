@@ -114,15 +114,21 @@ export interface TaskState {
   id: string;
   workspaceId: string;
   title: string;
-  status: 'active' | 'archived';
+  status: 'active' | 'archived' | 'trashed';
   specPath: string;
   memoryPath: string;
   handoffPath: string;
   providerSessions: Partial<Record<ProviderId, string>>;
   /** Research DAG node this conversation belongs to (null/undefined for linear tasks). */
   nodeId?: string;
+  deletedAt?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface TrashedTaskItem extends TaskState {
+  workspaceName: string;
+  runCount: number;
 }
 
 export type ContextItemKind =

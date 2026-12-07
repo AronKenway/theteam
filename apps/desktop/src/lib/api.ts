@@ -44,6 +44,7 @@ import type {
   SkillItem,
   StartRunInput,
   TaskState,
+  TrashedTaskItem,
   UpdateTaskDocsInput,
   UpdateWorkspaceInput,
   VpsBrowserSessionInfo,
@@ -390,8 +391,15 @@ export const daemonApi = {
       method: 'PATCH',
       body: JSON.stringify({ title }),
     }),
-  deleteTask: (taskId: string) =>
-    apiFetch<{ ok: boolean }>(`/api/tasks/${encodeURIComponent(taskId)}`, { method: 'DELETE' }),
+  deleteTask: (taskId: string, options?: { permanent?: boolean }) =>
+    apiFetch<{ ok: boolean; permanent?: boolean }>(
+      `/api/tasks/${encodeURIComponent(taskId)}${options?.permanent ? '?permanent=true' : ''}`,
+      { method: 'DELETE' },
+    ),
+  listTrashedTasks: () => apiFetch<{ tasks: TrashedTaskItem[] }>('/api/tasks/trash'),
+  restoreTask: (taskId: string) =>
+    apiFetch<{ task: TaskState }>(`/api/tasks/${encodeURIComponent(taskId)}/restore`, { method: 'POST' }),
+  emptyTrash: () => apiFetch<{ ok: boolean; deleted: number }>('/api/tasks/trash', { method: 'DELETE' }),
   rewindTask: (taskId: string, runId: string) =>
     apiFetch<{ deletedRunIds: string[]; remainingCount: number }>(
       `/api/tasks/${encodeURIComponent(taskId)}/rewind`,

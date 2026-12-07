@@ -642,6 +642,25 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         return sendJson(res, 201, { task });
       }
 
+      // Recycle Bin (soft-deleted conversations)
+      if (pathname === '/api/tasks/trash' && method === 'GET') {
+        return sendJson(res, 200, { tasks: orchestrator.store.listTrashedTasks() });
+      }
+      if (pathname === '/api/tasks/trash' && method === 'DELETE') {
+        const deleted = orchestrator.store.emptyTrash();
+        return sendJson(res, 200, { ok: true, deleted });
+      }
+      const taskRestoreMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/restore$/);
+      if (method === 'POST' && taskRestoreMatch) {
+        const taskId = decodeURIComponent(taskRestoreMatch[1]);
+        const task = orchestrator.store.restoreTask(taskId);
+        if (!task) return sendJson(res, 404, { error: 'Task not found' });
+        if (task.nodeId) {
+          broadcast({ type: 'research.updated', workspaceId: task.workspaceId });
+        }
+        return sendJson(res, 200, { task });
+      }
+
       const taskMatch = pathname.match(/^\/api\/tasks\/([^/]+)$/);
       if (method === 'PATCH' && taskMatch) {
         const taskId = decodeURIComponent(taskMatch[1]);
@@ -670,8 +689,18 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         return sendJson(res, 200, { task });
       }
       if (method === 'DELETE' && taskMatch) {
-        orchestrator.store.deleteTask(decodeURIComponent(taskMatch[1]));
-        return sendJson(res, 200, { ok: true });
+        const taskId = decodeURIComponent(taskMatch[1]);
+        const permanent = url.searchParams.get('permanent') === 'true';
+        const existing = orchestrator.store.getTask(taskId);
+        if (permanent) {
+          orchestrator.store.permanentlyDeleteTask(taskId);
+        } else {
+          orchestrator.store.trashTask(taskId);
+        }
+        if (existing?.nodeId) {
+          broadcast({ type: 'research.updated', workspaceId: existing.workspaceId });
+        }
+        return sendJson(res, 200, { ok: true, permanent });
       }
 
       // ---- Research DAG (科研进度树) ----
