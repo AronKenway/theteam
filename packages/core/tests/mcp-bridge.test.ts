@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -185,4 +186,77 @@ describe('LocalMcpBridgeHandler', () => {
     expect(String(result.content[1]?.text ?? '')).toContain('/workspace/output/sigshare.png');
     expect(String(result.content[1]?.text ?? '')).not.toContain(root);
   });
+
+  it('auto-extracts metadata and visual keyframes for video files in workspace_read and direct attachments', async () => {
+    let hasFfmpeg = false;
+    try {
+      execFileSync('ffmpeg', ['-version'], { stdio: 'ignore', windowsHide: true });
+      hasFfmpeg = true;
+    } catch {
+      hasFfmpeg = false;
+    }
+    if (!hasFfmpeg) return;
+
+    const root = makeTempDir();
+    const externalDir = makeTempDir();
+    fs.mkdirSync(path.join(root, 'clips'), { recursive: true });
+    const wsVideo = path.join(root, 'clips', 'camera.mp4');
+    const extVideo = path.join(externalDir, 'large-recording.mp4');
+
+    execFileSync(
+      'ffmpeg',
+      ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc=duration=1.5:size=320x240:rate=10', '-pix_fmt', 'yuv420p', wsVideo],
+      { windowsHide: true },
+    );
+    fs.copyFileSync(wsVideo, extVideo);
+
+    const handler = new LocalMcpBridgeHandler({
+      runId: 'run-vid',
+      provider: 'claude-vps',
+      workspaceRoot: root,
+      attachments: [
+        {
+          id: 'vid12345-large-recording.mp4',
+          name: 'large-recording.mp4',
+          localPath: extVideo,
+          mimeType: 'video/mp4',
+          size: fs.statSync(extVideo).size,
+          isImage: false,
+        },
+      ],
+      permission: 'read-only',
+      emit: () => {},
+      requestApproval: async () => 'deny',
+    });
+
+    const wsResp = await handler.handleJsonRpc({
+      jsonrpc: '2.0',
+      id: 30,
+      method: 'tools/call',
+      params: { name: 'workspace_read', arguments: { path: '/workspace/clips/camera.mp4', frameCount: 3 } },
+    });
+    const wsRes = wsResp?.result as { isError: boolean; content: Array<Record<string, unknown>> };
+    expect(wsRes.isError).toBe(false);
+    expect(String(wsRes.content[0]?.text ?? '')).toContain('320x240');
+    expect(String(wsRes.content[0]?.text ?? '')).not.toContain(root);
+    const wsImages = wsRes.content.filter((b) => b.type === 'image' && b.mimeType === 'image/jpeg');
+    expect(wsImages).toHaveLength(3);
+
+    // Direct-referenced attachment (like >50MB local videos not copied into attachmentsDir)
+    const attResp = await handler.handleJsonRpc({
+      jsonrpc: '2.0',
+      id: 31,
+      method: 'tools/call',
+      params: {
+        name: 'workspace_read_attachment',
+        arguments: { filename: 'vid12345-large-recording.mp4', frameCount: 2, startSec: 0.2, endSec: 1.2 },
+      },
+    });
+    const attRes = attResp?.result as { isError: boolean; content: Array<Record<string, unknown>> };
+    expect(attRes.isError).toBe(false);
+    expect(String(attRes.content[0]?.text ?? '')).toContain('large-recording.mp4');
+    expect(String(attRes.content[0]?.text ?? '')).not.toContain(externalDir);
+    const attImages = attRes.content.filter((b) => b.type === 'image' && b.mimeType === 'image/jpeg');
+    expect(attImages).toHaveLength(2);
+  }, 30_000);
 });

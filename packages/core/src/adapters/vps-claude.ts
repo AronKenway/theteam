@@ -721,6 +721,7 @@ export class VpsClaudeAdapter implements WorkerAdapter {
       provider: this.id,
       workspaceRoot: ctx.workspace.rootPath,
       attachmentsDir: ctx.attachmentsDir,
+      attachments: request.attachments,
       permission: request.permission,
       emit: ctx.emit,
       requestApproval: ctx.requestApproval,
@@ -736,7 +737,7 @@ export class VpsClaudeAdapter implements WorkerAdapter {
     const systemAppend = [
       'You are operating inside The Team (奇迹小组) on a bridged project workspace mounted at /workspace via the local workspace MCP server (`myharness`).',
       'Always use mcp__myharness__workspace_* tools (workspace_tree, workspace_read, workspace_search, workspace_write, workspace_edit, workspace_git_status, workspace_git_diff, workspace_shell) to inspect and edit files under /workspace/.',
-      'workspace_read natively supports viewing PNG/JPG/WEBP/GIF image files under /workspace/ (e.g. MATLAB/Python figures and screenshots) as visual image blocks — inspect them directly instead of claiming you cannot view images.',
+      'workspace_read natively supports viewing PNG/JPG/WEBP/GIF image files AND video files (MP4/MOV/AVI/MKV/WEBM via auto-extracted metadata + timestamped keyframe images, even in read-only mode without shell) under /workspace/ — inspect them directly instead of claiming you cannot view images or videos.',
       'All file paths must start with /workspace/. Never assume project files exist on the remote Linux host outside /workspace.',
       'When running MATLAB or external tools via workspace_shell, always use non-interactive exit flags (e.g. `matlab -batch "..."`) and clean up any temporary background processes before finishing so no orphan MATLAB or tool instances remain open.',
       'If workspace tools are unavailable or fail, refer to this workspace as "The Team 本地工作区" (never call it "MyHarness").',
@@ -747,7 +748,7 @@ export class VpsClaudeAdapter implements WorkerAdapter {
         ? 'When the user wants another model to actually do work (write code, run tests, package), call `mcp__myharness__peer_dispatch` instead of asking the user to @-mention it; it starts a real run for that model with your permission level and returns a runId (check it with `mcp__myharness__peer_dispatch_status`). Writing "@gemini" or "@codex" in your reply does NOT dispatch anything.'
         : '',
       request.attachments?.length
-        ? 'The user attached local files/screenshots in <attached_files>. For image attachments, call `mcp__myharness__workspace_read_attachment` with the given filename to inspect the image directly.'
+        ? 'The user attached local files/screenshots/videos in <attached_files>. For image or video attachments, call `mcp__myharness__workspace_read_attachment` with the given filename to inspect images or auto-extracted video metadata + keyframes directly (works even in read-only mode).'
         : '',
       ctx.computeBridge && ctx.computeBridge.policy !== 'local-only'
         ? 'Remote compute node tools (`mcp__myharness__compute_status`, `compute_run`, `compute_job_logs`, `compute_kill_job`, `compute_sync_pull`) are available per <compute_nodes>. Use `compute_run` for heavy MATLAB/Python calculations so the user can route them to their compute server.'

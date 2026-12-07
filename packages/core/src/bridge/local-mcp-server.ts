@@ -2,9 +2,18 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { promisify } from 'node:util';
-import type { ApprovalDecision, ApprovalRequest, ComputeJobKind, NormalizedEvent, PermissionTier, ProviderId } from '@theteam/shared';
+import type {
+  ApprovalDecision,
+  ApprovalRequest,
+  AttachmentItem,
+  ComputeJobKind,
+  NormalizedEvent,
+  PermissionTier,
+  ProviderId,
+} from '@theteam/shared';
 import type { ComputeToolBridge, PeerConsultHandler, PeerDispatchHandler, PeerRunStatusHandler } from '../adapters/types.js';
 import { killProcessTree } from '../process-utils.js';
+import { inspectVideoWithFrames, isVideoFilePath } from './video-frames.js';
 import { VirtualPathMapper } from './virtual-fs.js';
 
 const execFileAsync = promisify(execFile);
@@ -23,6 +32,7 @@ export interface McpBridgeContext {
   provider: ProviderId;
   workspaceRoot: string;
   attachmentsDir?: string;
+  attachments?: AttachmentItem[];
   permission: PermissionTier;
   emit: (event: NormalizedEvent) => void;
   requestApproval: (
@@ -75,17 +85,33 @@ const ALL_TOOLS: McpToolDef[] = [
   {
     name: 'workspace_read',
     description:
-      'Read a file under /workspace: returns UTF-8 text (with optional line range) for text/code files, or visual image content (PNG/JPG/WEBP/GIF) so you can directly inspect charts, plots, and screenshots in /workspace.',
+      'Read a file under /workspace: returns UTF-8 text (with optional line range) for text/code files, visual image content for PNG/JPG/WEBP/GIF files, or auto-extracted metadata + timestamped visual keyframes for video files (MP4/MOV/AVI/MKV/WEBM) even in read-only mode.',
     readOnly: true,
     inputSchema: {
       type: 'object',
       properties: {
         path: {
           type: 'string',
-          description: 'Virtual file path, e.g. /workspace/src/index.ts or /workspace/output/plot.png',
+          description: 'Virtual file path, e.g. /workspace/src/index.ts, /workspace/output/plot.png, or /workspace/demo.mp4',
         },
         startLine: { type: 'integer', minimum: 1 },
         endLine: { type: 'integer', minimum: 1 },
+        frameCount: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 12,
+          description: 'For video files only: number of evenly spaced keyframes to extract (default 6, max 12).',
+        },
+        startSec: {
+          type: 'number',
+          minimum: 0,
+          description: 'For video files only: optional start timestamp in seconds to zoom into.',
+        },
+        endSec: {
+          type: 'number',
+          minimum: 0,
+          description: 'For video files only: optional end timestamp in seconds to zoom into.',
+        },
       },
       required: ['path'],
     },
@@ -236,7 +262,7 @@ const ALL_TOOLS: McpToolDef[] = [
   {
     name: 'workspace_read_attachment',
     description:
-      'Read a user-attached screenshot, image, or file from the current chat turn (returns visual image content for screenshots/images or UTF-8 text for text files).',
+      'Read a user-attached screenshot, image, video, or file from the current chat turn. Returns visual image content for images, auto-extracted metadata + timestamped keyframes for videos (MP4/MOV/AVI/MKV/WEBM, works even in read-only mode), or UTF-8 text for text files.',
     readOnly: true,
     inputSchema: {
       type: 'object',
@@ -244,6 +270,22 @@ const ALL_TOOLS: McpToolDef[] = [
         filename: {
           type: 'string',
           description: 'Single-segment attachment filename (id) provided in <attached_files>.',
+        },
+        frameCount: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 12,
+          description: 'For video attachments only: number of keyframes to extract (default 6, max 12).',
+        },
+        startSec: {
+          type: 'number',
+          minimum: 0,
+          description: 'For video attachments only: optional start timestamp in seconds.',
+        },
+        endSec: {
+          type: 'number',
+          minimum: 0,
+          description: 'For video attachments only: optional end timestamp in seconds.',
         },
       },
       required: ['filename'],
@@ -758,6 +800,14 @@ export class LocalMcpBridgeHandler {
       };
     }
 
+    if (isVideoFilePath(hostPath)) {
+      return inspectVideoWithFrames(hostPath, virtPath, {
+        frameCount: typeof args.frameCount === 'number' ? args.frameCount : undefined,
+        startSec: typeof args.startSec === 'number' ? args.startSec : undefined,
+        endSec: typeof args.endSec === 'number' ? args.endSec : undefined,
+      });
+    }
+
     const content = await fs.readFile(hostPath, 'utf8');
     const lines = content.split(/\r?\n/);
     const start = Math.max(1, Number(args.startLine ?? 1));
@@ -1031,57 +1081,87 @@ export class LocalMcpBridgeHandler {
   }
 
   private async toolReadAttachment(args: Record<string, unknown>): Promise<Array<Record<string, unknown>>> {
-    if (!this.ctx.attachmentsDir) {
-      throw new Error('Attachments directory is not configured for this run.');
-    }
     const rawName = String(args.filename ?? '').trim();
     if (!rawName || rawName.includes('/') || rawName.includes('\\') || rawName.includes('..')) {
       throw new Error('Invalid attachment filename: must be a single-segment filename.');
     }
-    let targetName = rawName;
-    let resolved = path.resolve(path.join(this.ctx.attachmentsDir, targetName));
-    if (!resolved.startsWith(path.resolve(this.ctx.attachmentsDir))) {
-      throw new Error('Attachment path escapes sandbox.');
-    }
-    let buf: Buffer;
-    try {
-      buf = await fs.readFile(resolved);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
-      // Fallback: if model passed the display name (e.g. "image.png") instead of "<uuid8>-image.png",
-      // look up stored files in attachmentsDir so it never needs to shell out to discover filenames.
-      let entries: string[] = [];
+
+    // 1. First check current-turn explicit attachment metadata (also handles >50MB local files referenced directly without copying into attachmentsDir).
+    const directAtt = (this.ctx.attachments ?? []).find(
+      (a) => a.id === rawName || a.name.toLowerCase() === rawName.toLowerCase(),
+    );
+    let targetName = directAtt?.id ?? rawName;
+    let resolved: string | null = directAtt?.localPath ? path.resolve(directAtt.localPath) : null;
+
+    if (resolved) {
       try {
-        entries = await fs.readdir(this.ctx.attachmentsDir);
+        await fs.access(resolved);
       } catch {
-        entries = [];
-      }
-      const suffix = `-${rawName}`.toLowerCase();
-      const matches = entries.filter((f) => f.toLowerCase().endsWith(suffix));
-      if (matches.length === 1) {
-        targetName = matches[0];
-        resolved = path.resolve(path.join(this.ctx.attachmentsDir, targetName));
-        buf = await fs.readFile(resolved);
-      } else {
-        const withMtime = await Promise.all(
-          (matches.length > 0 ? matches : entries).map(async (name) => {
-            try {
-              const st = await fs.stat(path.join(this.ctx.attachmentsDir!, name));
-              return { name, mtimeMs: st.mtimeMs };
-            } catch {
-              return { name, mtimeMs: 0 };
-            }
-          }),
-        );
-        withMtime.sort((a, b) => b.mtimeMs - a.mtimeMs);
-        const recent = withMtime.slice(0, 10).map((x) => x.name);
-        throw new Error(
-          recent.length > 0
-            ? `Attachment "${rawName}" not found directly. Available stored attachment filenames (newest first): ${recent.join(', ')}. Call workspace_read_attachment with one of these exact filenames.`
-            : `Attachment "${rawName}" not found (attachments directory is empty).`,
-        );
+        resolved = null;
       }
     }
+
+    // 2. Fall back to workspace attachmentsDir lookup
+    if (!resolved) {
+      if (!this.ctx.attachmentsDir) {
+        throw new Error('Attachments directory is not configured for this run.');
+      }
+      targetName = rawName;
+      const candidate = path.resolve(path.join(this.ctx.attachmentsDir, targetName));
+      if (!candidate.startsWith(path.resolve(this.ctx.attachmentsDir))) {
+        throw new Error('Attachment path escapes sandbox.');
+      }
+      try {
+        await fs.access(candidate);
+        resolved = candidate;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+        // Fallback: if model passed the display name (e.g. "image.png") instead of "<uuid8>-image.png",
+        // look up stored files in attachmentsDir so it never needs to shell out to discover filenames.
+        let entries: string[] = [];
+        try {
+          entries = await fs.readdir(this.ctx.attachmentsDir);
+        } catch {
+          entries = [];
+        }
+        const suffix = `-${rawName}`.toLowerCase();
+        const matches = entries.filter((f) => f.toLowerCase().endsWith(suffix));
+        if (matches.length === 1) {
+          targetName = matches[0];
+          resolved = path.resolve(path.join(this.ctx.attachmentsDir, targetName));
+        } else {
+          const withMtime = await Promise.all(
+            (matches.length > 0 ? matches : entries).map(async (name) => {
+              try {
+                const st = await fs.stat(path.join(this.ctx.attachmentsDir!, name));
+                return { name, mtimeMs: st.mtimeMs };
+              } catch {
+                return { name, mtimeMs: 0 };
+              }
+            }),
+          );
+          withMtime.sort((a, b) => b.mtimeMs - a.mtimeMs);
+          const recent = withMtime.slice(0, 10).map((x) => x.name);
+          throw new Error(
+            recent.length > 0
+              ? `Attachment "${rawName}" not found directly. Available stored attachment filenames (newest first): ${recent.join(', ')}. Call workspace_read_attachment with one of these exact filenames.`
+              : `Attachment "${rawName}" not found (attachments directory is empty).`,
+          );
+        }
+      }
+    }
+
+    const displayName = directAtt?.name ?? targetName;
+    if (isVideoFilePath(resolved) || isVideoFilePath(displayName)) {
+      const { blocks } = await inspectVideoWithFrames(resolved, displayName, {
+        frameCount: typeof args.frameCount === 'number' ? args.frameCount : undefined,
+        startSec: typeof args.startSec === 'number' ? args.startSec : undefined,
+        endSec: typeof args.endSec === 'number' ? args.endSec : undefined,
+      });
+      return blocks;
+    }
+
+    const buf = await fs.readFile(resolved);
     const ext = path.extname(targetName).toLowerCase();
     const mimeType = IMAGE_MIME_BY_EXT[ext];
     if (mimeType) {

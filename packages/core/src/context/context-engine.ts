@@ -13,6 +13,7 @@ import {
 } from '@theteam/shared';
 import type { HarnessStore } from '../storage/workspace-store.js';
 import { VirtualPathMapper } from '../bridge/virtual-fs.js';
+import { isVideoFilePath } from '../bridge/video-frames.js';
 import {
   ancestorsTopo,
   hashText,
@@ -515,26 +516,39 @@ export class ContextEngine {
             );
           }
         } else {
-          let inlineText: string | null = null;
-          if (att.size <= 80_000 && fsSync.existsSync(att.localPath)) {
-            try {
-              const raw = fsSync.readFileSync(att.localPath);
-              // Treat as UTF-8 text if it contains no NUL bytes
-              if (!raw.includes(0)) {
-                inlineText = raw.toString('utf8');
-              }
-            } catch {
-              inlineText = null;
+          const isVideo = att.mimeType.startsWith('video/') || isVideoFilePath(att.name);
+          if (isVideo) {
+            if (request.provider === 'claude-vps') {
+              attLines.push(
+                `- [Video] ${att.name} (${att.mimeType}, ${att.size} bytes) — Call mcp__myharness__workspace_read_attachment(filename="${att.id}") to inspect video metadata and auto-extracted timestamped keyframes (works even in read-only mode; optional startSec/endSec/frameCount).`,
+              );
+            } else {
+              attLines.push(
+                `- [Video] ${att.name} (${att.mimeType}, ${att.size} bytes) — Local path: ${att.localPath}`,
+              );
             }
-          }
-          if (inlineText !== null) {
-            attLines.push(`### Attached File: ${att.name}\n\`\`\`\n${inlineText.slice(0, 60000)}\n\`\`\``);
-          } else if (request.provider === 'claude-vps') {
-            attLines.push(
-              `- [File] ${att.name} (${att.mimeType}, ${att.size} bytes) — Call mcp__myharness__workspace_read_attachment(filename="${att.id}") if needed.`,
-            );
           } else {
-            attLines.push(`- [File] ${att.name} (${att.mimeType}, ${att.size} bytes) — Local path: ${att.localPath}`);
+            let inlineText: string | null = null;
+            if (att.size <= 80_000 && fsSync.existsSync(att.localPath)) {
+              try {
+                const raw = fsSync.readFileSync(att.localPath);
+                // Treat as UTF-8 text if it contains no NUL bytes
+                if (!raw.includes(0)) {
+                  inlineText = raw.toString('utf8');
+                }
+              } catch {
+                inlineText = null;
+              }
+            }
+            if (inlineText !== null) {
+              attLines.push(`### Attached File: ${att.name}\n\`\`\`\n${inlineText.slice(0, 60000)}\n\`\`\``);
+            } else if (request.provider === 'claude-vps') {
+              attLines.push(
+                `- [File] ${att.name} (${att.mimeType}, ${att.size} bytes) — Call mcp__myharness__workspace_read_attachment(filename="${att.id}") if needed.`,
+              );
+            } else {
+              attLines.push(`- [File] ${att.name} (${att.mimeType}, ${att.size} bytes) — Local path: ${att.localPath}`);
+            }
           }
         }
       }
