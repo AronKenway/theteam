@@ -108,6 +108,10 @@ const PROVIDER_DISPLAY: Record<ProviderId, string> = {
 
 const DOC_SYNC_START = '<!-- THETEAM_DOC_START -->';
 const DOC_SYNC_END = '<!-- THETEAM_DOC_END -->';
+export const DOC_SYNC_SPEC_START = '<!-- THETEAM_SPEC_START -->';
+export const DOC_SYNC_SPEC_END = '<!-- THETEAM_SPEC_END -->';
+export const DOC_SYNC_MEMORY_START = '<!-- THETEAM_MEMORY_START -->';
+export const DOC_SYNC_MEMORY_END = '<!-- THETEAM_MEMORY_END -->';
 const DEFAULT_MAX_DISPATCH_DEPTH = 3;
 const DEFAULT_MAX_CHAIN_DISPATCHES = 4;
 
@@ -124,22 +128,38 @@ interface DispatchChainState {
   };
 }
 
-function extractSyncedDocMarkdown(raw: string): string | null {
-  const start = raw.indexOf(DOC_SYNC_START);
-  const end = start >= 0 ? raw.indexOf(DOC_SYNC_END, start + DOC_SYNC_START.length) : -1;
-  if (start >= 0 && end > start) {
-    const inner = raw.slice(start + DOC_SYNC_START.length, end).trim();
-    return inner || null;
-  }
-  const stripped = raw
+function stripMarkdownFence(text: string): string {
+  return text
     .trim()
     .replace(/^```(?:markdown|md)?\s*/i, '')
     .replace(/\s*```$/i, '')
     .trim();
+}
+
+function extractMarkedBlock(raw: string, startMarker: string, endMarker: string): string | null {
+  const end = raw.lastIndexOf(endMarker);
+  if (end === -1) return null;
+  const start = raw.lastIndexOf(startMarker, end);
+  if (start === -1 || end <= start) return null;
+  const inner = stripMarkdownFence(raw.slice(start + startMarker.length, end));
+  return inner || null;
+}
+
+function extractSyncedDocMarkdown(raw: string): string | null {
+  const marked = extractMarkedBlock(raw, DOC_SYNC_START, DOC_SYNC_END);
+  if (marked) return marked;
+  const stripped = stripMarkdownFence(raw);
   if (stripped.startsWith('#') && stripped.length >= 20) {
     return stripped;
   }
   return null;
+}
+
+export function extractSyncedBothDocs(raw: string): { spec: string | null; memory: string | null } {
+  return {
+    spec: extractMarkedBlock(raw, DOC_SYNC_SPEC_START, DOC_SYNC_SPEC_END),
+    memory: extractMarkedBlock(raw, DOC_SYNC_MEMORY_START, DOC_SYNC_MEMORY_END),
+  };
 }
 
 const HEAVY_CODEX_EFFORTS = new Set<ReasoningEffort>(['high', 'xhigh', 'max', 'ultra']);
@@ -591,16 +611,22 @@ export class HarnessOrchestrator extends EventEmitter {
   }
 
   /**
-   * Manually triggered, silent read-only AI sync for `spec.md` or `memory.md`.
+   * Manually triggered, silent read-only AI sync for `spec.md`, `memory.md`, or both in one call.
    * Runs completely off-thread (never writes a chat bubble or mutates any provider session)
    * so active Prompt Caching stays 100% intact until the user intentionally refreshes the static prefix.
    */
   async syncTaskDoc(
     workspaceId: string,
     taskId: string,
-    target: 'spec' | 'memory',
+    target: 'spec' | 'memory' | 'both',
     preferredProvider?: ProviderId,
-  ): Promise<{ target: 'spec' | 'memory'; provider: ProviderId; content: string; docs: { spec: string; memory: string; handoff: string } }> {
+  ): Promise<{
+    target: 'spec' | 'memory' | 'both';
+    updatedTargets: Array<'spec' | 'memory'>;
+    provider: ProviderId;
+    content: string;
+    docs: { spec: string; memory: string; handoff: string };
+  }> {
     const ws = this.store.getWorkspace(workspaceId);
     const task = this.store.getTask(taskId);
     if (!ws || !task) throw new Error('工作区或对话不存在');
@@ -660,41 +686,31 @@ export class HarnessOrchestrator extends EventEmitter {
       .slice(0, 12000);
 
     const prompt =
-      target === 'spec'
+      target === 'both'
         ? [
-            '你正在为「奇迹小组 · The Team」同步更新当前对话的静态任务规格书 `spec.md`。',
-            '注意：`spec.md` 作为低频静态缓存前缀注入给所有模型，因此必须精炼、准确、聚焦当前最新阶段（建议 250~450 字）。',
-            '要求：',
-            '1. 保留核心总目标与不可违背的边界条件；',
-            '2. 把已经完成的旧阶段精简为 1~2 行「已完成里程碑」，把当前正在推进的最新阶段、核心问题与验收标准写清楚；',
-            '3. 只基于下方真实记录，不要编造任何未出现的文件名、参数或数值；',
-            '4. 严格把更新后的完整 Markdown 放在如下标记之间，不要输出任何额外解释：',
-            DOC_SYNC_START,
+            '你正在为「奇迹小组 · The Team」在单次调用中同时同步更新两份静态上下文文档：`spec.md`（当前对话任务规格书）与 `memory.md`（整个项目共享长期记忆）。',
+            '两者都作为低频静态缓存前缀注入给所有模型，请让两份文档各司其职、避免重复堆砌：',
+            '',
+            '【1. `spec.md` 要求（建议 250~450 字）】',
+            '- 保留当前任务的核心总目标与不可违背的边界条件；',
+            '- 把已经完成的旧阶段精简为 1~2 行「已完成里程碑」，把当前正在推进的最新阶段、核心问题与验收标准写清楚；',
+            '',
+            '【2. `memory.md` 要求（建议 400~800 字）】',
+            '- 完整保留旧版 `memory.md` 中仍然有效的约定，不要无故丢失；',
+            '- 合并近期新确立的长期技术栈、目录结构、硬件/工具约定、已拍板的长期规则与避坑结论，不要写一次性过程日志；',
+            '',
+            '【共同要求】',
+            '- 只基于下方真实记录，不要编造任何未出现的文件名、参数或数值；',
+            '- 严格按以下两对标记分别输出更新后的完整 Markdown，不要输出任何额外解释：',
+            DOC_SYNC_SPEC_START,
             '# Task Spec: ...',
-            DOC_SYNC_END,
+            DOC_SYNC_SPEC_END,
+            DOC_SYNC_MEMORY_START,
+            `# Project Memory — ${ws.name}`,
+            DOC_SYNC_MEMORY_END,
             '',
             '--- 当前旧版 spec.md ---',
             docs.spec || '（空）',
-            '',
-            '--- 当前最新 handoff.md ---',
-            docs.handoff || '（空）',
-            '',
-            handoffLogTail ? `--- 近期 handoff-log.md 尾部 ---\n${handoffLogTail}\n` : '',
-            runDigest ? `--- 最近几轮对话摘要 ---\n${runDigest}` : '',
-          ]
-            .filter(Boolean)
-            .join('\n')
-        : [
-            '你正在为「奇迹小组 · The Team」同步更新整个项目共享的长期记忆 `memory.md`。',
-            '注意：`memory.md` 会跨对话作为低频静态缓存前缀注入给所有模型，只保留长期有效的技术栈、目录结构、工具/环境约定、已拍板的长期规则与避坑记录（建议 400~800 字），不要写一次性过程日志。',
-            '要求：',
-            '1. 完整保留旧版 `memory.md` 中仍然有效的约定，不要无故丢失；',
-            '2. 合并近期新确立的长期决策、关键路径约定与已确认的避坑结论；',
-            '3. 只基于下方真实记录，不要编造任何内容；',
-            '4. 严格把更新后的完整 Markdown 放在如下标记之间，不要输出任何额外解释：',
-            DOC_SYNC_START,
-            `# Project Memory — ${ws.name}`,
-            DOC_SYNC_END,
             '',
             '--- 当前旧版 memory.md ---',
             docs.memory || '（空）',
@@ -706,10 +722,57 @@ export class HarnessOrchestrator extends EventEmitter {
             runDigest ? `--- 最近几轮对话摘要 ---\n${runDigest}` : '',
           ]
             .filter(Boolean)
-            .join('\n');
+            .join('\n')
+        : target === 'spec'
+          ? [
+              '你正在为「奇迹小组 · The Team」同步更新当前对话的静态任务规格书 `spec.md`。',
+              '注意：`spec.md` 作为低频静态缓存前缀注入给所有模型，因此必须精炼、准确、聚焦当前最新阶段（建议 250~450 字）。',
+              '要求：',
+              '1. 保留核心总目标与不可违背的边界条件；',
+              '2. 把已经完成的旧阶段精简为 1~2 行「已完成里程碑」，把当前正在推进的最新阶段、核心问题与验收标准写清楚；',
+              '3. 只基于下方真实记录，不要编造任何未出现的文件名、参数或数值；',
+              '4. 严格把更新后的完整 Markdown 放在如下标记之间，不要输出任何额外解释：',
+              DOC_SYNC_START,
+              '# Task Spec: ...',
+              DOC_SYNC_END,
+              '',
+              '--- 当前旧版 spec.md ---',
+              docs.spec || '（空）',
+              '',
+              '--- 当前最新 handoff.md ---',
+              docs.handoff || '（空）',
+              '',
+              handoffLogTail ? `--- 近期 handoff-log.md 尾部 ---\n${handoffLogTail}\n` : '',
+              runDigest ? `--- 最近几轮对话摘要 ---\n${runDigest}` : '',
+            ]
+              .filter(Boolean)
+              .join('\n')
+          : [
+              '你正在为「奇迹小组 · The Team」同步更新整个项目共享的长期记忆 `memory.md`。',
+              '注意：`memory.md` 会跨对话作为低频静态缓存前缀注入给所有模型，只保留长期有效的技术栈、目录结构、工具/环境约定、已拍板的长期规则与避坑记录（建议 400~800 字），不要写一次性过程日志。',
+              '要求：',
+              '1. 完整保留旧版 `memory.md` 中仍然有效的约定，不要无故丢失；',
+              '2. 合并近期新确立的长期决策、关键路径约定与已确认的避坑结论；',
+              '3. 只基于下方真实记录，不要编造任何内容；',
+              '4. 严格把更新后的完整 Markdown 放在如下标记之间，不要输出任何额外解释：',
+              DOC_SYNC_START,
+              `# Project Memory — ${ws.name}`,
+              DOC_SYNC_END,
+              '',
+              '--- 当前旧版 memory.md ---',
+              docs.memory || '（空）',
+              '',
+              '--- 当前最新 handoff.md ---',
+              docs.handoff || '（空）',
+              '',
+              handoffLogTail ? `--- 近期 handoff-log.md 尾部 ---\n${handoffLogTail}\n` : '',
+              runDigest ? `--- 最近几轮对话摘要 ---\n${runDigest}` : '',
+            ]
+              .filter(Boolean)
+              .join('\n');
 
     const abortController = new AbortController();
-    const timeout = setTimeout(() => abortController.abort(), 90000);
+    const timeout = setTimeout(() => abortController.abort(), target === 'both' ? 120000 : 90000);
     const dummyRunId = `doc-sync-${randomUUID()}`;
 
     try {
@@ -746,6 +809,32 @@ export class HarnessOrchestrator extends EventEmitter {
         throw new Error(`AI 同步执行未完成（${PROVIDER_DISPLAY[chosenProvider]} exit=${result.exitCode}）`);
       }
 
+      if (target === 'both') {
+        const extracted = extractSyncedBothDocs(result.finalText);
+        const patch: { spec?: string; memory?: string } = {};
+        const updatedTargets: Array<'spec' | 'memory'> = [];
+        if (extracted.spec) {
+          patch.spec = `${extracted.spec}\n`;
+          updatedTargets.push('spec');
+        }
+        if (extracted.memory) {
+          patch.memory = `${extracted.memory}\n`;
+          updatedTargets.push('memory');
+        }
+        if (updatedTargets.length === 0) {
+          throw new Error('模型未返回规范的 Spec / Memory Markdown 文档内容，请重试。');
+        }
+        this.store.writeTaskDocs(taskId, patch);
+        const updatedDocs = this.store.readTaskDocs(taskId);
+        return {
+          target: 'both',
+          updatedTargets,
+          provider: chosenProvider,
+          content: updatedDocs.spec,
+          docs: updatedDocs,
+        };
+      }
+
       const extracted = extractSyncedDocMarkdown(result.finalText);
       if (!extracted) {
         throw new Error('模型未返回规范的 Markdown 文档内容，请重试。');
@@ -759,6 +848,7 @@ export class HarnessOrchestrator extends EventEmitter {
 
       return {
         target,
+        updatedTargets: [target],
         provider: chosenProvider,
         content: target === 'spec' ? updatedDocs.spec : updatedDocs.memory,
         docs: updatedDocs,

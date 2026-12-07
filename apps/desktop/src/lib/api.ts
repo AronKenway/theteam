@@ -541,9 +541,10 @@ export const daemonApi = {
       method: 'POST',
       body: JSON.stringify({}),
     }),
-  syncTaskDoc: (taskId: string, target: 'spec' | 'memory', provider?: ProviderId) =>
+  syncTaskDoc: (taskId: string, target: 'spec' | 'memory' | 'both', provider?: ProviderId) =>
     apiFetch<{
-      target: 'spec' | 'memory';
+      target: 'spec' | 'memory' | 'both';
+      updatedTargets?: Array<'spec' | 'memory'>;
       provider: ProviderId;
       content: string;
       docs: { spec: string; memory: string; handoff: string };

@@ -4,6 +4,13 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { HANDOFF_END_MARKER, HANDOFF_START_MARKER } from '@theteam/shared';
 import { ContextEngine, estimateTokens, extractHandoffBlock } from '../src/context/context-engine.js';
+import {
+  DOC_SYNC_MEMORY_END,
+  DOC_SYNC_MEMORY_START,
+  DOC_SYNC_SPEC_END,
+  DOC_SYNC_SPEC_START,
+  extractSyncedBothDocs,
+} from '../src/runtime/orchestrator.js';
 import { HarnessStore } from '../src/storage/workspace-store.js';
 
 const tempDirs: string[] = [];
@@ -182,5 +189,35 @@ describe('ContextEngine & HarnessStore', () => {
     const branchAfterPack = await engine.buildPack(ws.id, branched.task.id);
     expect(branchAfterPack.items.some((i) => i.id === 'recent-turns')).toBe(true);
     expect(branchAfterPack.renderedPromptPrefix).toContain('beta=99 已验证通过');
+  });
+
+  it('extracts both spec.md and memory.md from a single joint sync response', () => {
+    const raw = [
+      '（前面就算回显了示例标记也不影响）',
+      DOC_SYNC_SPEC_START,
+      '# Task Spec: 示例',
+      DOC_SYNC_SPEC_END,
+      '',
+      DOC_SYNC_SPEC_START,
+      '```markdown',
+      '# Task Spec: Z15 正问题生产',
+      '- 当前阶段：40 进程续算 C1z15',
+      '```',
+      DOC_SYNC_SPEC_END,
+      DOC_SYNC_MEMORY_START,
+      '# Project Memory — Lab',
+      '- 实验室 80 核机内存上限：最多 40 个 MATLAB 进程',
+      DOC_SYNC_MEMORY_END,
+    ].join('\n');
+
+    const extracted = extractSyncedBothDocs(raw);
+    expect(extracted.spec).toBe('# Task Spec: Z15 正问题生产\n- 当前阶段：40 进程续算 C1z15');
+    expect(extracted.memory).toBe('# Project Memory — Lab\n- 实验室 80 核机内存上限：最多 40 个 MATLAB 进程');
+
+    const partial = `${DOC_SYNC_SPEC_START}\n# Task Spec: Only Spec\n${DOC_SYNC_SPEC_END}`;
+    expect(extractSyncedBothDocs(partial)).toEqual({
+      spec: '# Task Spec: Only Spec',
+      memory: null,
+    });
   });
 });

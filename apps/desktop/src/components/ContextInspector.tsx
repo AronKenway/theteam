@@ -60,7 +60,7 @@ export const ContextInspector: React.FC<ContextInspectorProps> = ({
   const [showFilePicker, setShowFilePicker] = useState(false);
   const [showRenderedPreview, setShowRenderedPreview] = useState(false);
   const [redistilling, setRedistilling] = useState(false);
-  const [syncingDoc, setSyncingDoc] = useState<'spec' | 'memory' | null>(null);
+  const [syncingDoc, setSyncingDoc] = useState<'spec' | 'memory' | 'both' | null>(null);
   const [syncNotice, setSyncNotice] = useState<{ tone: 'success' | 'error'; text: string } | null>(null);
 
   useEffect(() => {
@@ -136,7 +136,7 @@ export const ContextInspector: React.FC<ContextInspectorProps> = ({
     }
   };
 
-  const handleSyncDoc = async (target: 'spec' | 'memory') => {
+  const handleSyncDoc = async (target: 'spec' | 'memory' | 'both') => {
     setSyncingDoc(target);
     setSyncNotice(null);
     try {
@@ -144,9 +144,16 @@ export const ContextInspector: React.FC<ContextInspectorProps> = ({
       setDocs(res.docs);
       setDirty(false);
       await onRefreshPack();
+      const updated = res.updatedTargets ?? (target === 'both' ? ['spec', 'memory'] : [target]);
+      const noticeText =
+        target === 'both'
+          ? updated.length === 2
+            ? '已一次性同步更新 spec.md 与 memory.md（静默只读，未影响活跃会话缓存），现在可以放心点 Fresh。'
+            : `仅解析并更新了 ${updated[0]}.md，另一份可再点一次重试。`
+          : `已根据最新 Handoff 与对话进度同步更新 ${target}.md（静默只读，未影响活跃会话缓存），可继续手动微调。`;
       setSyncNotice({
         tone: 'success',
-        text: `已根据最新 Handoff 与对话进度同步更新 ${target}.md（静默只读，未影响活跃会话缓存），可继续手动微调。`,
+        text: noticeText,
       });
     } catch (err) {
       setSyncNotice({
@@ -235,7 +242,31 @@ export const ContextInspector: React.FC<ContextInspectorProps> = ({
                   刷新
                 </button>
               </div>
+              <div className="mt-2.5 border-t border-[var(--border-subtle)] pt-2.5">
+                <button
+                  type="button"
+                  disabled={syncingDoc !== null || saving}
+                  onClick={() => void handleSyncDoc('both')}
+                  title="Fresh 轻装前点一下：单次静默 AI 调用同时更新 spec.md 与 memory.md（省一半额度，不写聊天记录、不破坏活跃缓存）"
+                  className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#9B72CB]/40 bg-[#9B72CB]/15 px-3 py-1.5 text-[11px] font-medium text-[#C4A6EC] transition hover:bg-[#9B72CB]/25 disabled:opacity-50"
+                >
+                  <Sparkles className={`h-3.5 w-3.5 ${syncingDoc === 'both' ? 'animate-pulse' : ''}`} />
+                  <span>{syncingDoc === 'both' ? '正在同步 Spec + Memory...' : 'AI 一键同步 Spec + Memory'}</span>
+                </button>
+              </div>
             </div>
+
+            {syncNotice && (
+              <div
+                className={`rounded-lg px-2.5 py-1.5 text-[11px] ${
+                  syncNotice.tone === 'success'
+                    ? 'border border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                    : 'border border-rose-500/30 bg-rose-500/10 text-rose-300'
+                }`}
+              >
+                {syncNotice.text}
+              </div>
+            )}
 
             {/* Checklist */}
             <div className="space-y-1.5">
@@ -378,7 +409,7 @@ export const ContextInspector: React.FC<ContextInspectorProps> = ({
 
         {(tab === 'spec' || tab === 'memory' || tab === 'handoff') && (
           <div className="flex h-full flex-col gap-2.5">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
               <span className="text-xs font-medium text-[var(--text-secondary)]">
                 {tab === 'spec'
                   ? 'spec.md · 任务目标与边界'
@@ -386,18 +417,29 @@ export const ContextInspector: React.FC<ContextInspectorProps> = ({
                     ? 'memory.md · 项目约定与协作规范'
                     : 'handoff.md · 自动归档交接摘要'}
               </span>
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
                 {(tab === 'spec' || tab === 'memory') && (
-                  <button
-                    type="button"
-                    disabled={syncingDoc !== null || saving}
-                    onClick={() => void handleSyncDoc(tab)}
-                    title="按最新 Handoff 与近期对话静默提炼更新（不写聊天记录、不破坏活跃缓存）"
-                    className="inline-flex items-center gap-1 rounded-lg border border-[#9B72CB]/40 bg-[#9B72CB]/15 px-2.5 py-1 text-[11px] font-medium text-[#C4A6EC] hover:bg-[#9B72CB]/25 disabled:opacity-50"
-                  >
-                    <Sparkles className="h-3 w-3" />
-                    {syncingDoc === tab ? 'AI 同步中...' : 'AI 同步更新'}
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      disabled={syncingDoc !== null || saving}
+                      onClick={() => void handleSyncDoc('both')}
+                      title="单次静默 AI 调用同时更新 spec.md 与 memory.md（不写聊天记录、不破坏活跃缓存）"
+                      className="inline-flex items-center gap-1 rounded-lg border border-[#9B72CB]/40 bg-[#9B72CB]/15 px-2.5 py-1 text-[11px] font-medium text-[#C4A6EC] hover:bg-[#9B72CB]/25 disabled:opacity-50"
+                    >
+                      <Sparkles className="h-3 w-3" />
+                      {syncingDoc === 'both' ? '双文档同步中...' : '同步 Spec+Memory'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={syncingDoc !== null || saving}
+                      onClick={() => void handleSyncDoc(tab)}
+                      title={`仅按最新 Handoff 与近期对话静默提炼更新 ${tab}.md`}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                    >
+                      {syncingDoc === tab ? '同步中...' : '仅更新当前'}
+                    </button>
+                  </>
                 )}
                 {tab === 'handoff' && (
                   <button

@@ -936,8 +936,9 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         const taskId = decodeURIComponent(taskSyncDocMatch[1]);
         const task = orchestrator.store.getTask(taskId);
         if (!task) return sendJson(res, 404, { error: 'Task not found' });
-        const body = await readJsonBody<{ target?: 'spec' | 'memory'; provider?: ProviderId }>(req);
-        const target = body.target === 'memory' ? 'memory' : 'spec';
+        const body = await readJsonBody<{ target?: 'spec' | 'memory' | 'both'; provider?: ProviderId }>(req);
+        const target: 'spec' | 'memory' | 'both' =
+          body.target === 'both' ? 'both' : body.target === 'memory' ? 'memory' : 'spec';
         const result = await orchestrator.syncTaskDoc(task.workspaceId, taskId, target, body.provider);
         return sendJson(res, 200, result);
       }
