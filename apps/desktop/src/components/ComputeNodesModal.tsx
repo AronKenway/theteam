@@ -122,13 +122,16 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
     [nodes, selectedId],
   );
 
-  const probeNode = useCallback(async (nodeId: string) => {
-    setProbingIds((prev) => ({ ...prev, [nodeId]: true }));
+  const probeNode = useCallback(async (nodeId: string, silent = false) => {
+    if (!silent) {
+      setProbingIds((prev) => ({ ...prev, [nodeId]: true }));
+    }
     try {
       const { metrics } = await daemonApi.getComputeNodeMetrics(nodeId);
       setMetricsByNode((prev) => ({ ...prev, [nodeId]: metrics }));
       return metrics;
     } catch (err) {
+      if (silent) return undefined;
       const fallback: ComputeNodeMetrics = {
         nodeId,
         name: nodeId,
@@ -143,7 +146,9 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
       setMetricsByNode((prev) => ({ ...prev, [nodeId]: fallback }));
       return fallback;
     } finally {
-      setProbingIds((prev) => ({ ...prev, [nodeId]: false }));
+      if (!silent) {
+        setProbingIds((prev) => ({ ...prev, [nodeId]: false }));
+      }
     }
   }, []);
 
@@ -179,7 +184,7 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
       } else if (selectedId) {
         const cur = metricsByNode[selectedId];
         if (cur?.online) {
-          void probeNode(selectedId);
+          void probeNode(selectedId, true);
         }
       }
     }, 5000);
@@ -660,13 +665,13 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                         <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
                           {node.name}
                         </span>
-                        {probing ? (
-                          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
-                        ) : m?.online ? (
+                        {m?.online ? (
                           <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-400">
                             <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
                             在线
                           </span>
+                        ) : probing ? (
+                          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
                         ) : (
                           <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-zinc-500/15 px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
                             离线
@@ -1262,7 +1267,7 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                           type="button"
                           onClick={async () => {
                             const m = await probeNode(selectedNode.id);
-                            if (m.online) setDetailTab('status');
+                            if (m?.online) setDetailTab('status');
                           }}
                           className="ml-auto inline-flex items-center gap-1.5 rounded-lg bg-emerald-500/20 px-3 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/30"
                         >
