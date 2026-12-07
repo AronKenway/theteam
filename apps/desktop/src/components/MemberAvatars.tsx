@@ -258,6 +258,8 @@ interface HeaderQuotaAvatarBarProps {
     creditId?: string,
   ) => Promise<{ outcome: ConsumeResetCreditOutcome; quota: ProviderQuota | null }>;
   onInstallOrUpdateCli?: (target: LocalCliInstallTarget) => Promise<LocalCliInstallResult>;
+  /** Responsive density controlled by parent header width so pills never clip on narrow/zoomed windows. */
+  density?: 'full' | 'tight' | 'icons';
 }
 
 const ORDERED_PROVIDERS: ProviderId[] = ['claude-vps', 'gemini-local', 'codex-local'];
@@ -277,6 +279,7 @@ export const HeaderQuotaAvatarBar: React.FC<HeaderQuotaAvatarBarProps> = ({
   onRefreshQuotas,
   onConsumeResetCredit,
   onInstallOrUpdateCli,
+  density = 'full',
 }) => {
   const [openPopover, setOpenPopover] = useState<ProviderId | null>(null);
   const [customMode, setCustomMode] = useState<Partial<Record<ProviderId, boolean>>>({});
@@ -346,7 +349,11 @@ export const HeaderQuotaAvatarBar: React.FC<HeaderQuotaAvatarBarProps> = ({
   };
 
   return (
-    <div className="relative flex items-center gap-2.5">
+    <div
+      className={`relative flex shrink-0 items-center ${
+        density === 'full' ? 'gap-2.5' : 'gap-1.5'
+      }`}
+    >
       {ORDERED_PROVIDERS.map((pid) => {
         const meta = GROUP_MEMBERS[pid];
         const health = providerHealth.find((h) => h.provider === pid);
@@ -390,7 +397,13 @@ export const HeaderQuotaAvatarBar: React.FC<HeaderQuotaAvatarBarProps> = ({
                   ? `${meta.name} · 实时剩余额度 ${pct}%${resetCreditCount > 0 ? ` · 含 ${resetCreditCount} 张额度重置卡` : ''} · 点击配置模型与思考强度`
                   : `${meta.name} · 暂未上报额度 · 点击配置模型与思考强度`
               }
-              className={`group flex items-center gap-2 rounded-full border py-0.5 pl-1 pr-2.5 transition-all ${
+              className={`group flex items-center rounded-full border py-0.5 transition-all ${
+                density === 'icons'
+                  ? 'gap-0 px-0.5'
+                  : density === 'tight'
+                    ? 'gap-1.5 pl-1 pr-2'
+                    : 'gap-2 pl-1 pr-2.5'
+              } ${
                 isOpen || isSelected
                   ? 'border-[var(--border-strong)] bg-[var(--bg-active)] shadow-[var(--specular-top)]'
                   : 'border-transparent hover:border-[var(--border-subtle)] hover:bg-[var(--bg-hover)]'
@@ -434,30 +447,36 @@ export const HeaderQuotaAvatarBar: React.FC<HeaderQuotaAvatarBarProps> = ({
               </div>
 
               {/* Compact Label + % + Clamped Effort */}
-              <div className="hidden text-left leading-tight sm:block">
-                <div className="flex items-center gap-1 text-[11px] font-semibold text-[var(--text-primary)]">
-                  <span>{meta.shortName}</span>
-                  <span
-                    className="font-mono text-[10px]"
-                    style={{ color: pct !== null ? ringColor : 'var(--text-muted)' }}
-                  >
-                    {pct !== null ? `${pct}%` : '--'}
-                  </span>
-                  {resetCreditCount > 0 && (
+              {density !== 'icons' && (
+                <div className="text-left leading-tight">
+                  <div className="flex items-center gap-1 text-[11px] font-semibold text-[var(--text-primary)]">
+                    <span>{meta.shortName}</span>
                     <span
-                      title={`可用额度重置卡 ×${resetCreditCount}`}
-                      className="inline-flex items-center gap-0.5 rounded-full bg-emerald-500/15 px-1 py-[1px] font-mono text-[9px] font-semibold text-emerald-400 ring-1 ring-emerald-400/30"
+                      className="font-mono text-[10px]"
+                      style={{ color: pct !== null ? ringColor : 'var(--text-muted)' }}
                     >
-                      <Ticket className="h-2.5 w-2.5" />
-                      {resetCreditCount}
+                      {pct !== null ? `${pct}%` : '--'}
                     </span>
-                  )}
+                    {resetCreditCount > 0 && (
+                      <span
+                        title={`可用额度重置卡 ×${resetCreditCount}`}
+                        className="inline-flex items-center gap-0.5 rounded-full bg-emerald-500/15 px-1 py-[1px] font-mono text-[9px] font-semibold text-emerald-400 ring-1 ring-emerald-400/30"
+                      >
+                        <Ticket className="h-2.5 w-2.5" />
+                        {resetCreditCount}
+                      </span>
+                    )}
+                  </div>
+                  <div
+                    className={`truncate font-mono text-[9px] uppercase text-[var(--text-muted)] ${
+                      density === 'tight' ? 'max-w-[76px]' : 'max-w-[110px]'
+                    }`}
+                  >
+                    {activeEffort ? EFFORT_META[activeEffort].label : 'FIXED'}
+                    {cfg.model ? ` · ${cfg.model}` : ''}
+                  </div>
                 </div>
-                <div className="max-w-[110px] truncate font-mono text-[9px] uppercase text-[var(--text-muted)]">
-                  {activeEffort ? EFFORT_META[activeEffort].label : 'FIXED'}
-                  {cfg.model ? ` · ${cfg.model}` : ''}
-                </div>
-              </div>
+              )}
             </button>
 
             {/* Centered Popover directly underneath this member pill */}

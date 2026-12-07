@@ -280,6 +280,8 @@ export function App() {
     loadNumPref('myharness.rightDrawerWidth', 440, 300, 780),
   );
   const [resizingPane, setResizingPane] = useState<'left' | 'right' | null>(null);
+  const headerRef = useRef<HTMLElement | null>(null);
+  const [headerWidth, setHeaderWidth] = useState<number>(1200);
 
   const [daemonConnected, setDaemonConnected] = useState(false);
   const [workspaces, setWorkspaces] = useState<WorkspaceConfig[]>([]);
@@ -506,6 +508,23 @@ export function App() {
   }, [leftSidebarWidth, rightDrawerWidth]);
 
   useEffect(() => {
+    const el = headerRef.current;
+    if (!el) return;
+    const update = () => {
+      const w = Math.round(el.getBoundingClientRect().width);
+      if (w > 0) setHeaderWidth(w);
+    };
+    update();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', update);
+      return () => window.removeEventListener('resize', update);
+    }
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  useEffect(() => {
     const onResize = () => {
       const vw = window.innerWidth;
       const minCenter = 420;
@@ -521,6 +540,7 @@ export function App() {
         });
       }
     };
+    onResize();
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
   }, [leftSidebarWidth, rightDrawerWidth, rightOpen]);
@@ -2266,165 +2286,191 @@ export function App() {
       {/* Main Content + Right Optical Drawer */}
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Top Group Chat Header: Room Title + Member Quota Avatar Rings + Drawer Controls */}
-        <header className="relative z-30 flex h-13 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/85 px-4 backdrop-blur-md">
-          <div className="flex min-w-0 items-center gap-2 text-xs">
-            <span className="truncate text-sm font-semibold text-[var(--text-primary)]">
-              {activeTask?.title || pendingResearchNode?.title || '奇迹小组 · The Team'}
-            </span>
-            <span className="shrink-0 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
-              4 人群
-            </span>
-          </div>
+        {(() => {
+          const showToolbarLabels = headerWidth >= 1060;
+          const showGroupCount = headerWidth >= 1120;
+          const quotaDensity: 'full' | 'tight' | 'icons' =
+            headerWidth >= 1060 ? 'full' : headerWidth >= 680 ? 'tight' : 'icons';
+          const toolbarBtnPad = showToolbarLabels ? 'gap-1.5 px-2.5 py-1' : 'gap-1 px-2 py-1.5';
+          return (
+            <header
+              ref={headerRef}
+              className="relative z-30 flex h-13 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/85 px-3 backdrop-blur-md xl:gap-3 xl:px-4"
+            >
+              <div className="flex min-w-0 flex-1 items-center gap-2 text-xs">
+                <span
+                  title={activeTask?.title || pendingResearchNode?.title || '奇迹小组 · The Team'}
+                  className="truncate text-sm font-semibold text-[var(--text-primary)]"
+                >
+                  {activeTask?.title || pendingResearchNode?.title || '奇迹小组 · The Team'}
+                </span>
+                {showGroupCount && (
+                  <span className="shrink-0 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                    4 人群
+                  </span>
+                )}
+              </div>
 
-          {/* Group Member Avatars with Circular Remaining Quota Rings (click to edit model & effort) */}
-          <HeaderQuotaAvatarBar
-            activeProvider={provider}
-            providerHealth={providerHealth}
-            providerQuotas={providerQuotas}
-            memberConfigs={memberConfigs}
-            onSelectActiveProvider={setProvider}
-            onUpdateMemberConfig={handleUpdateMemberConfig}
-            onRefreshQuotas={handleRefreshQuotas}
-            onConsumeResetCredit={handleConsumeResetCredit}
-            onInstallOrUpdateCli={handleInstallOrUpdateCli}
-          />
+              {/* Group Member Avatars with Circular Remaining Quota Rings (click to edit model & effort) */}
+              <HeaderQuotaAvatarBar
+                activeProvider={provider}
+                providerHealth={providerHealth}
+                providerQuotas={providerQuotas}
+                memberConfigs={memberConfigs}
+                density={quotaDensity}
+                onSelectActiveProvider={setProvider}
+                onUpdateMemberConfig={handleUpdateMemberConfig}
+                onRefreshQuotas={handleRefreshQuotas}
+                onConsumeResetCredit={handleConsumeResetCredit}
+                onInstallOrUpdateCli={handleInstallOrUpdateCli}
+              />
 
-          <div className="flex shrink-0 items-center gap-1.5">
-            {vpsProfiles.length > 0 && (() => {
-              const targetVps =
-                vpsBrowserProfile ??
-                vpsProfiles.find((p) => p.id === activeWorkspace?.vpsProfileId) ??
-                vpsProfiles[0];
-              const hasLiveSession = Boolean(vpsBrowserOpen && vpsBrowserSession?.status === 'ready');
-              return (
+              <div className="flex shrink-0 items-center gap-1">
+                {vpsProfiles.length > 0 && (() => {
+                  const targetVps =
+                    vpsBrowserProfile ??
+                    vpsProfiles.find((p) => p.id === activeWorkspace?.vpsProfileId) ??
+                    vpsProfiles[0];
+                  const hasLiveSession = Boolean(vpsBrowserOpen && vpsBrowserSession?.status === 'ready');
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (vpsBrowserOpen) {
+                          setVpsBrowserMinimized((prev) => !prev);
+                        } else if (targetVps) {
+                          void handleOpenVpsBrowser(targetVps);
+                        }
+                      }}
+                      title={
+                        vpsBrowserOpen
+                          ? vpsBrowserMinimized
+                            ? '恢复后台运行中的 VPS 浏览器浮窗'
+                            : '最小化 VPS 浏览器浮窗（保持后台运行）'
+                          : `打开 ${targetVps?.name || 'VPS'} 内置浏览器（仅人类使用，关闭即释放内存）`
+                      }
+                      className={`relative inline-flex items-center rounded-lg text-xs font-medium transition ${toolbarBtnPad} ${
+                        vpsBrowserOpen && !vpsBrowserMinimized
+                          ? 'bg-[var(--bg-active)] text-[var(--text-primary)] ring-1 ring-[var(--border-strong)]'
+                          : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      <Globe className={`h-3.5 w-3.5 shrink-0 ${hasLiveSession ? 'text-emerald-400' : ''}`} />
+                      {showToolbarLabels && <span>VPS 浏览器</span>}
+                      {hasLiveSession && vpsBrowserMinimized && (
+                        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400 shadow-[0_0_6px_#34d399]" />
+                      )}
+                    </button>
+                  );
+                })()}
+                {(() => {
+                  const activeWatchCount = computeWatches.filter((w) => w.status === 'watching').length;
+                  const badgeCount = Math.max(computeSummary.runningJobs, activeWatchCount);
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => setComputeModalOpen(true)}
+                      title="算力设备：管理本机与远程算力服务器（实验室 GPU / MATLAB / Python），查看实时显存占用与远程任务"
+                      className={`relative inline-flex items-center rounded-lg text-xs font-medium transition ${toolbarBtnPad} ${
+                        computeModalOpen
+                          ? 'bg-[var(--bg-active)] text-[var(--text-primary)] ring-1 ring-[var(--border-strong)]'
+                          : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      <Server
+                        className={`h-3.5 w-3.5 shrink-0 ${computeSummary.onlineCount > 0 || activeWatchCount > 0 ? 'text-emerald-400' : ''}`}
+                      />
+                      {showToolbarLabels && <span>算力设备</span>}
+                      {badgeCount > 0 ? (
+                        <span className="rounded-full bg-amber-500/20 px-1.5 py-0.2 font-mono text-[10px] font-semibold text-amber-300">
+                          {badgeCount}
+                        </span>
+                      ) : computeSummary.onlineCount > 0 ? (
+                        <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_6px_#34d399]" />
+                      ) : null}
+                    </button>
+                  );
+                })()}
+                {activeWorkspace && (() => {
+                  const researchEnabled = activeResearchGraph?.enabled ?? Boolean(activeWorkspace.researchEnabled);
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (researchEnabled) {
+                          setResearchCanvasOpen((prev) => !prev);
+                        } else {
+                          void handleToggleResearchMode(activeWorkspace, true);
+                        }
+                      }}
+                      title={
+                        researchEnabled
+                          ? researchCanvasOpen
+                            ? '收起研究流程图'
+                            : '打开研究流程图'
+                          : '开启研究模式：按阶段管理分叉、淘汰和汇合'
+                      }
+                      className={`inline-flex items-center rounded-lg text-xs font-medium transition ${toolbarBtnPad} ${
+                        researchEnabled && researchCanvasOpen
+                          ? 'bg-[var(--bg-active)] text-[var(--text-primary)] ring-1 ring-[var(--border-strong)]'
+                          : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      <GitBranch className={`h-3.5 w-3.5 shrink-0 ${researchEnabled ? 'text-[var(--accent)]' : ''}`} />
+                      {showToolbarLabels && <span>{researchEnabled ? '流程图' : '研究模式'}</span>}
+                    </button>
+                  );
+                })()}
                 <button
                   type="button"
                   onClick={() => {
-                    if (vpsBrowserOpen) {
-                      setVpsBrowserMinimized((prev) => !prev);
-                    } else if (targetVps) {
-                      void handleOpenVpsBrowser(targetVps);
-                    }
+                    setRightTab('context');
+                    setRightOpen((prev) => (rightTab === 'context' ? !prev : true));
                   }}
-                  title={
-                    vpsBrowserOpen
-                      ? vpsBrowserMinimized
-                        ? '恢复后台运行中的 VPS 浏览器浮窗'
-                        : '最小化 VPS 浏览器浮窗（保持后台运行）'
-                      : `打开 ${targetVps?.name || 'VPS'} 内置浏览器（仅人类使用，关闭即释放内存）`
-                  }
-                  className={`relative inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
-                    vpsBrowserOpen && !vpsBrowserMinimized
+                  title="上下文检查器（Spec / Memory / Handoff / Diff）"
+                  className={`inline-flex items-center rounded-lg text-xs font-medium transition ${toolbarBtnPad} ${
+                    rightOpen && rightTab === 'context'
                       ? 'bg-[var(--bg-active)] text-[var(--text-primary)] ring-1 ring-[var(--border-strong)]'
                       : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                   }`}
                 >
-                  <Globe className={`h-3.5 w-3.5 ${hasLiveSession ? 'text-emerald-400' : ''}`} />
-                  <span>VPS 浏览器</span>
-                  {hasLiveSession && vpsBrowserMinimized && (
-                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400 shadow-[0_0_6px_#34d399]" />
-                  )}
+                  <Layers className="h-3.5 w-3.5 shrink-0" />
+                  {showToolbarLabels && <span>Context</span>}
                 </button>
-              );
-            })()}
-            {(() => {
-              const activeWatchCount = computeWatches.filter((w) => w.status === 'watching').length;
-              const badgeCount = Math.max(computeSummary.runningJobs, activeWatchCount);
-              return (
                 <button
                   type="button"
-                  onClick={() => setComputeModalOpen(true)}
-                  title="管理本机与远程算力服务器（实验室 GPU / MATLAB / Python），查看实时显存占用与远程任务"
-                  className={`relative inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
-                    computeModalOpen
+                  onClick={() => {
+                    setRightTab('artifacts');
+                    setRightOpen((prev) => (rightTab === 'artifacts' ? !prev : true));
+                  }}
+                  title={`产物预览（Artifacts${artifacts.length > 0 ? ` · ${artifacts.length}` : ''}）`}
+                  className={`inline-flex items-center rounded-lg text-xs font-medium transition ${toolbarBtnPad} ${
+                    rightOpen && rightTab === 'artifacts'
                       ? 'bg-[var(--bg-active)] text-[var(--text-primary)] ring-1 ring-[var(--border-strong)]'
                       : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                   }`}
                 >
-                  <Server
-                    className={`h-3.5 w-3.5 ${computeSummary.onlineCount > 0 || activeWatchCount > 0 ? 'text-emerald-400' : ''}`}
-                  />
-                  <span>算力设备</span>
-                  {badgeCount > 0 ? (
-                    <span className="rounded-full bg-amber-500/20 px-1.5 py-0.2 font-mono text-[10px] font-semibold text-amber-300">
-                      {badgeCount}
+                  <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                  {showToolbarLabels ? (
+                    <span>Artifacts {artifacts.length > 0 ? `(${artifacts.length})` : ''}</span>
+                  ) : artifacts.length > 0 ? (
+                    <span className="rounded-full bg-[var(--bg-hover)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-secondary)]">
+                      {artifacts.length}
                     </span>
-                  ) : computeSummary.onlineCount > 0 ? (
-                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_6px_#34d399]" />
                   ) : null}
                 </button>
-              );
-            })()}
-            {activeWorkspace && (() => {
-              const researchEnabled = activeResearchGraph?.enabled ?? Boolean(activeWorkspace.researchEnabled);
-              return (
                 <button
                   type="button"
-                  onClick={() => {
-                    if (researchEnabled) {
-                      setResearchCanvasOpen((prev) => !prev);
-                    } else {
-                      void handleToggleResearchMode(activeWorkspace, true);
-                    }
-                  }}
-                  title={
-                    researchEnabled
-                      ? researchCanvasOpen
-                        ? '收起研究流程图'
-                        : '打开研究流程图'
-                      : '开启研究模式：按阶段管理分叉、淘汰和汇合'
-                  }
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
-                    researchEnabled && researchCanvasOpen
-                      ? 'bg-[var(--bg-active)] text-[var(--text-primary)] ring-1 ring-[var(--border-strong)]'
-                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                  }`}
+                  onClick={() => setRightOpen((o) => !o)}
+                  className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  title="展开/折叠右侧栏"
                 >
-                  <GitBranch className={`h-3.5 w-3.5 ${researchEnabled ? 'text-[var(--accent)]' : ''}`} />
-                  {researchEnabled ? '流程图' : '研究模式'}
+                  <PanelRight className="h-4 w-4" />
                 </button>
-              );
-            })()}
-            <button
-              type="button"
-              onClick={() => {
-                setRightTab('context');
-                setRightOpen((prev) => (rightTab === 'context' ? !prev : true));
-              }}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
-                rightOpen && rightTab === 'context'
-                  ? 'bg-[var(--bg-active)] text-[var(--text-primary)] ring-1 ring-[var(--border-strong)]'
-                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-              }`}
-            >
-              <Layers className="h-3.5 w-3.5" />
-              Context
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setRightTab('artifacts');
-                setRightOpen((prev) => (rightTab === 'artifacts' ? !prev : true));
-              }}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
-                rightOpen && rightTab === 'artifacts'
-                  ? 'bg-[var(--bg-active)] text-[var(--text-primary)] ring-1 ring-[var(--border-strong)]'
-                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-              }`}
-            >
-              <Sparkles className="h-3.5 w-3.5" />
-              Artifacts {artifacts.length > 0 ? `(${artifacts.length})` : ''}
-            </button>
-            <button
-              type="button"
-              onClick={() => setRightOpen((o) => !o)}
-              className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              title="展开/折叠右侧栏"
-            >
-              <PanelRight className="h-4 w-4" />
-            </button>
-          </div>
-        </header>
+              </div>
+            </header>
+          );
+        })()}
 
         {/* Body */}
         <div className="flex min-h-0 flex-1">

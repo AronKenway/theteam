@@ -163,10 +163,10 @@ export const ResearchBreadcrumb: React.FC<ResearchBreadcrumbProps> = ({ graph, c
   if (!node && !summary) return null;
   const status = node?.status ?? 'exploring';
   const stageTitle = summary?.stageTitle ?? graph?.stages.find((stage) => stage.id === node?.stageId)?.title ?? '未分阶段';
-  return <div className="flex shrink-0 items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/80 px-4 py-2 text-xs backdrop-blur-md">
+  return <div className="@container flex shrink-0 items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/80 px-4 py-2 text-xs backdrop-blur-md">
     <button type="button" onClick={onEdit} className="min-w-0 truncate text-left font-medium text-[var(--text-primary)] hover:text-[var(--accent)]">{stageTitle} › {summary?.nodeTitle ?? node?.title}</button>
     <span className="shrink-0 rounded-full border px-2 py-0.5" style={{ borderColor: RESEARCH_STATUS_COLORS[status], color: RESEARCH_STATUS_COLORS[status] }}>{statusLabel(status)}</span>
-    <span className="hidden shrink-0 text-[var(--text-muted)] sm:inline">已注入 {summary?.ancestorCount ?? 0} 个祖先 · {summary?.pitfallCount ?? 0} 条避坑</span>
+    <span className="hidden shrink-0 text-[var(--text-muted)] @[580px]:inline">已注入 {summary?.ancestorCount ?? 0} 个祖先 · {summary?.pitfallCount ?? 0} 条避坑</span>
     <span className="ml-auto flex shrink-0 items-center gap-1"><button type="button" onClick={onOpenCanvas} title="打开研究流程图" className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"><MapIcon className="h-3.5 w-3.5 text-[var(--accent)]" />流程图</button>{onFork && <button type="button" onClick={onFork} className="rounded px-1.5 py-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]">从此分叉</button>}{status === 'rejected' ? <button type="button" onClick={onRevive} className="rounded px-1.5 py-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"><RotateCcw className="mr-1 inline h-3 w-3" />复活</button> : <><button type="button" onClick={onVerify} className="rounded px-1.5 py-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]">验证</button><button type="button" onClick={onReject} className="rounded px-1.5 py-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]">淘汰</button></>}</span>
   </div>;
 };
