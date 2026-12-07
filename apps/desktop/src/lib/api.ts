@@ -4,6 +4,7 @@ import type {
   ArtifactItem,
   AttachmentItem,
   BlindProposalInput,
+  ComputeAgentUpgradeResult,
   ComputeDeployBundle,
   ComputeJobLogsResult,
   ComputeJobRecord,
@@ -715,6 +716,11 @@ export const daemonApi = {
   getComputeDeployBundle: (id: string) =>
     apiFetch<{ bundle: ComputeDeployBundle }>(
       `/api/compute/nodes/${encodeURIComponent(id)}/deploy-bundle`,
+    ),
+  upgradeComputeNodeAgent: (id: string, force = false) =>
+    apiFetch<{ result: ComputeAgentUpgradeResult }>(
+      `/api/compute/nodes/${encodeURIComponent(id)}/upgrade-agent`,
+      { method: 'POST', body: JSON.stringify({ force }) },
     ),
   getComputeNodeMetrics: (id: string) =>
     apiFetch<{ metrics: ComputeNodeMetrics }>(

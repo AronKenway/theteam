@@ -610,6 +610,8 @@ export interface ComputeNodeMetrics {
   nodeId: string;
   name: string;
   online: boolean;
+  agentVersion?: string;
+  bundledAgentVersion?: string;
   route: 'local' | 'direct' | 'vps-relay' | 'offline';
   latencyMs?: number;
   hostname?: string;
@@ -630,6 +632,15 @@ export interface ComputeNodeMetrics {
   activeJobsCount: number;
   error?: string;
   checkedAt: string;
+}
+
+export interface ComputeAgentUpgradeResult {
+  ok: boolean;
+  previousVersion?: string;
+  currentVersion?: string;
+  bundledVersion: string;
+  method: 'native' | 'legacy-bootstrap' | 'already-latest';
+  message: string;
 }
 
 export interface ComputeJobRecord {

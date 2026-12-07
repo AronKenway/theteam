@@ -97,6 +97,176 @@ export interface LiveRunView {
   queuePosition?: number;
 }
 
+// Isolated floating selection toolbar (Copy + Side-Ask).
+// Keeps its own state so highlighting text NEVER re-renders TimelinePanel or collapses browser selection.
+const SelectionSideAskTrigger = memo(function SelectionSideAskTrigger({
+  containerRef,
+  onAsk,
+}: {
+  containerRef: React.RefObject<HTMLDivElement | null>;
+  onAsk: (target: SideAskTarget) => void;
+}) {
+  const [pill, setPill] = useState<{
+    x: number;
+    y: number;
+    text: string;
+    sourceProvider?: ProviderId;
+  } | null>(null);
+  const [copied, setCopied] = useState(false);
+  const pillRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    let timerId: number | null = null;
+    const clearTimer = () => {
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+    };
+
+    const handleMouseDown = (e: MouseEvent) => {
+      if (pillRef.current && e.target instanceof Node && pillRef.current.contains(e.target)) {
+        return;
+      }
+      setPill((prev) => (prev ? null : prev));
+      setCopied(false);
+    };
+
+    const handleMouseUp = (e: MouseEvent) => {
+      if (pillRef.current && e.target instanceof Node && pillRef.current.contains(e.target)) {
+        return;
+      }
+      clearTimer();
+      timerId = window.setTimeout(() => {
+        const container = containerRef.current;
+        const sel = window.getSelection();
+        if (!container || !sel || sel.isCollapsed || sel.rangeCount === 0) {
+          setPill((prev) => (prev ? null : prev));
+          return;
+        }
+        const text = sel.toString().trim();
+        if (text.length < 2 || text.length > 6000) {
+          setPill((prev) => (prev ? null : prev));
+          return;
+        }
+        const anchorNode = sel.anchorNode;
+        const focusNode = sel.focusNode;
+        if (!anchorNode || !container.contains(anchorNode)) {
+          setPill((prev) => (prev ? null : prev));
+          return;
+        }
+        const anchorEl = anchorNode instanceof HTMLElement ? anchorNode : anchorNode.parentElement ?? null;
+        const focusEl = focusNode instanceof HTMLElement ? focusNode : focusNode?.parentElement ?? null;
+        const bubbleEl = (anchorEl?.closest('[data-side-ask-provider]') ??
+          focusEl?.closest('[data-side-ask-provider]')) as HTMLElement | null;
+        if (!bubbleEl) {
+          setPill((prev) => (prev ? null : prev));
+          return;
+        }
+        const rect = sel.getRangeAt(0).getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) {
+          setPill((prev) => (prev ? null : prev));
+          return;
+        }
+        const srcPid = bubbleEl.getAttribute('data-side-ask-provider') as ProviderId | null;
+        setCopied(false);
+        setPill({
+          x: Math.max(96, Math.min(window.innerWidth - 96, rect.left + rect.width / 2)),
+          y: Math.max(12, rect.top - 40),
+          text,
+          sourceProvider: srcPid ?? undefined,
+        });
+      }, 15);
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setPill((prev) => (prev ? null : prev));
+      }
+    };
+
+    const handleScroll = () => {
+      setPill((prev) => (prev ? null : prev));
+    };
+
+    const container = containerRef.current;
+    document.addEventListener('mousedown', handleMouseDown);
+    document.addEventListener('mouseup', handleMouseUp);
+    document.addEventListener('keydown', handleKeyDown);
+    container?.addEventListener('scroll', handleScroll, { passive: true });
+
+    return () => {
+      clearTimer();
+      document.removeEventListener('mousedown', handleMouseDown);
+      document.removeEventListener('mouseup', handleMouseUp);
+      document.removeEventListener('keydown', handleKeyDown);
+      container?.removeEventListener('scroll', handleScroll);
+    };
+  }, [containerRef]);
+
+  if (!pill) return null;
+
+  return createPortal(
+    <div
+      ref={pillRef}
+      style={{
+        left: pill.x,
+        top: pill.y,
+        transform: 'translateX(-50%)',
+      }}
+      onMouseDown={(e) => {
+        // Prevent clicking/hovering the floating pill from collapsing the active blue text selection
+        e.preventDefault();
+        e.stopPropagation();
+      }}
+      className="animate-prism-pop fixed z-[70] inline-flex items-center overflow-hidden rounded-full border border-[var(--accent)]/60 bg-[var(--bg-elevated)] text-[11px] font-semibold text-[var(--text-primary)] shadow-[0_10px_30px_-6px_rgba(0,0,0,0.65)] backdrop-blur-md"
+    >
+      <button
+        type="button"
+        onMouseDown={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const textToCopy = window.getSelection()?.toString() || pill.text;
+          if (navigator.clipboard?.writeText) {
+            void navigator.clipboard.writeText(textToCopy).catch(() => {
+              document.execCommand('copy');
+            });
+          } else {
+            document.execCommand('copy');
+          }
+          setCopied(true);
+          window.setTimeout(() => {
+            setCopied(false);
+            setPill(null);
+          }, 650);
+        }}
+        className="inline-flex items-center gap-1 px-2.5 py-1 text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+      >
+        {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+        <span>{copied ? '已复制' : '复制'}</span>
+      </button>
+      <span className="h-3.5 w-px bg-[var(--border-subtle)]" />
+      <button
+        type="button"
+        onMouseDown={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          onAsk({
+            selectedText: pill.text,
+            sourceProvider: pill.sourceProvider,
+          });
+          setPill(null);
+        }}
+        className="inline-flex items-center gap-1 px-2.5 py-1 text-[var(--text-primary)] transition hover:bg-[var(--accent-solid)] hover:text-white"
+      >
+        <MessageCircleQuestion className="h-3.5 w-3.5" />
+        <span>侧边问</span>
+      </button>
+    </div>,
+    document.body,
+  );
+});
+
 interface TimelinePanelProps {
   workspaceId: string;
   taskId?: string;
@@ -1126,13 +1296,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   const [mcpOpen, setMcpOpen] = useState(false);
   const [roleMenuOpen, setRoleMenuOpen] = useState(false);
 
-  // Selection-triggered Side-Ask floating pill & micro-thread panel
-  const [selectionPill, setSelectionPill] = useState<{
-    x: number;
-    y: number;
-    text: string;
-    sourceProvider?: ProviderId;
-  } | null>(null);
+  // Ephemeral Side-Ask micro-thread target
   const [sideAskTarget, setSideAskTarget] = useState<SideAskTarget | null>(null);
   const [daemonBase, setDaemonBase] = useState('http://127.0.0.1:47821');
   const [lightboxImg, setLightboxImg] = useState<{ url: string; name: string } | null>(null);
@@ -1771,45 +1935,6 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       {/* WeChat-Style Multi-Model Group Chat Stream (Dynamically Paginated for Low Memory) */}
       <div
         ref={scrollContainerRef}
-        onScroll={() => {
-          if (selectionPill) setSelectionPill(null);
-        }}
-        onMouseDown={() => {
-          if (selectionPill) setSelectionPill(null);
-        }}
-        onMouseUp={() => {
-          window.setTimeout(() => {
-            const sel = window.getSelection();
-            if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
-              setSelectionPill(null);
-              return;
-            }
-            const text = sel.toString().trim();
-            if (text.length < 2 || text.length > 6000) {
-              setSelectionPill(null);
-              return;
-            }
-            const anchorEl =
-              sel.anchorNode instanceof HTMLElement ? sel.anchorNode : sel.anchorNode?.parentElement ?? null;
-            const bubbleEl = anchorEl?.closest('[data-side-ask-provider]') as HTMLElement | null;
-            if (!bubbleEl) {
-              setSelectionPill(null);
-              return;
-            }
-            const rect = sel.getRangeAt(0).getBoundingClientRect();
-            if (rect.width === 0 && rect.height === 0) {
-              setSelectionPill(null);
-              return;
-            }
-            const srcPid = bubbleEl.getAttribute('data-side-ask-provider') as ProviderId | null;
-            setSelectionPill({
-              x: Math.max(76, Math.min(window.innerWidth - 76, rect.left + rect.width / 2)),
-              y: Math.max(12, rect.top - 38),
-              text,
-              sourceProvider: srcPid ?? undefined,
-            });
-          }, 10);
-        }}
         className="relative z-10 flex-1 overflow-y-auto overflow-x-hidden px-5 py-6 lg:px-8 xl:px-10"
       >
         <div className="mx-auto w-full max-w-[78rem] space-y-5">
@@ -2783,32 +2908,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
         </div>
       )}
 
-      {/* Floating Side-Ask Selection Trigger Pill */}
-      {selectionPill &&
-        createPortal(
-          <button
-            type="button"
-            style={{
-              left: selectionPill.x,
-              top: selectionPill.y,
-              transform: 'translateX(-50%)',
-            }}
-            onMouseDown={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              setSideAskTarget({
-                selectedText: selectionPill.text,
-                sourceProvider: selectionPill.sourceProvider,
-              });
-              setSelectionPill(null);
-            }}
-            className="animate-prism-pop fixed z-[70] inline-flex items-center gap-1.5 rounded-full border border-[var(--accent)]/60 bg-[var(--bg-elevated)] px-3 py-1 text-[11px] font-semibold text-[var(--text-primary)] shadow-[0_10px_30px_-6px_rgba(0,0,0,0.65)] backdrop-blur-md transition hover:bg-[var(--accent-solid)] hover:text-white"
-          >
-            <MessageCircleQuestion className="h-3.5 w-3.5" />
-            <span>侧边问</span>
-          </button>,
-          document.body,
-        )}
+      {/* Isolated Floating Selection Toolbar (Copy + Side-Ask) */}
+      <SelectionSideAskTrigger containerRef={scrollContainerRef} onAsk={setSideAskTarget} />
 
       {/* Ephemeral Side-Ask Floating Micro-Thread */}
       <SideAskFloat

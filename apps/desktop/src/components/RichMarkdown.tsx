@@ -1,5 +1,5 @@
-import React, { useEffect, useId, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
+import React, { memo, useEffect, useId, useState } from 'react';
+import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
@@ -88,69 +88,79 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
   );
 }
 
-export const RichMarkdown: React.FC<{ content: string; className?: string }> = ({ content, className = '' }) => {
-  const cleaned = content
-    .replace(HANDOFF_START_MARKER, '\n> **已自动归档至 Handoff 交接摘要（旧版已同步至 `handoff-log.md`）**\n\n')
-    .replace(HANDOFF_END_MARKER, '\n');
+const REMARK_PLUGINS = [remarkGfm, remarkMath];
+const REHYPE_PLUGINS = [rehypeKatex];
 
-  return (
-    <div className={`harness-prose min-w-0 max-w-full ${className}`}>
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkMath]}
-        rehypePlugins={[rehypeKatex]}
-        components={{
-          pre({ children }) {
-            const child = React.Children.toArray(children)[0];
-            if (React.isValidElement<{ className?: string; children?: React.ReactNode }>(child)) {
-              const codeClass = child.props?.className || '';
-              const match = /language-([\w-]+)/.exec(codeClass);
-              const raw = child.props?.children;
-              const text = (Array.isArray(raw) ? raw.join('') : String(raw ?? '')).replace(/\n$/, '');
-              return <CodeBlock language={match?.[1] || ''} code={text} />;
-            }
-            return (
-              <pre className="my-3 max-w-full overflow-x-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-code)] p-3.5 text-[13px] leading-relaxed text-[#E6EAF2]">
-                {children}
-              </pre>
-            );
-          },
-          code({ className: codeClass, children, ...props }) {
-            return (
-              <code className={codeClass} {...props}>
-                {children}
-              </code>
-            );
-          },
-          a({ href, children, ...props }) {
-            const isExternal = Boolean(href && /^(?:https?:|mailto:|file:)/i.test(href));
-            return (
-              <a
-                href={href}
-                target="_blank"
-                rel="noopener noreferrer"
-                onClick={(e) => {
-                  if (isExternal && href) {
-                    e.preventDefault();
-                    void openExternalPath(href);
-                  }
-                }}
-                {...props}
-              >
-                {children}
-              </a>
-            );
-          },
-          table({ children, ...props }) {
-            return (
-              <div className="my-3 max-w-full overflow-x-auto rounded-lg">
-                <table {...props}>{children}</table>
-              </div>
-            );
-          },
+// Keep component references module-stable so ReactMarkdown never unmounts/remounts
+// <code>, <pre>, <a>, or <table> DOM nodes across re-renders (which would collapse user text selection).
+const MARKDOWN_COMPONENTS: Components = {
+  pre({ children }) {
+    const child = React.Children.toArray(children)[0];
+    if (React.isValidElement<{ className?: string; children?: React.ReactNode }>(child)) {
+      const codeClass = child.props?.className || '';
+      const match = /language-([\w-]+)/.exec(codeClass);
+      const raw = child.props?.children;
+      const text = (Array.isArray(raw) ? raw.join('') : String(raw ?? '')).replace(/\n$/, '');
+      return <CodeBlock language={match?.[1] || ''} code={text} />;
+    }
+    return (
+      <pre className="my-3 max-w-full overflow-x-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-code)] p-3.5 text-[13px] leading-relaxed text-[#E6EAF2]">
+        {children}
+      </pre>
+    );
+  },
+  code({ className: codeClass, children, ...props }) {
+    return (
+      <code className={codeClass} {...props}>
+        {children}
+      </code>
+    );
+  },
+  a({ href, children, ...props }) {
+    const isExternal = Boolean(href && /^(?:https?:|mailto:|file:)/i.test(href));
+    return (
+      <a
+        href={href}
+        target="_blank"
+        rel="noopener noreferrer"
+        onClick={(e) => {
+          if (isExternal && href) {
+            e.preventDefault();
+            void openExternalPath(href);
+          }
         }}
+        {...props}
       >
-        {cleaned}
-      </ReactMarkdown>
-    </div>
-  );
+        {children}
+      </a>
+    );
+  },
+  table({ children, ...props }) {
+    return (
+      <div className="my-3 max-w-full overflow-x-auto rounded-lg">
+        <table {...props}>{children}</table>
+      </div>
+    );
+  },
 };
+
+export const RichMarkdown: React.FC<{ content: string; className?: string }> = memo(
+  ({ content, className = '' }) => {
+    const cleaned = content
+      .replace(HANDOFF_START_MARKER, '\n> **已自动归档至 Handoff 交接摘要（旧版已同步至 `handoff-log.md`）**\n\n')
+      .replace(HANDOFF_END_MARKER, '\n');
+
+    return (
+      <div className={`harness-prose min-w-0 max-w-full ${className}`}>
+        <ReactMarkdown
+          remarkPlugins={REMARK_PLUGINS}
+          rehypePlugins={REHYPE_PLUGINS}
+          components={MARKDOWN_COMPONENTS}
+        >
+          {cleaned}
+        </ReactMarkdown>
+      </div>
+    );
+  },
+);
+RichMarkdown.displayName = 'RichMarkdown';

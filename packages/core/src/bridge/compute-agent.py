@@ -21,6 +21,7 @@ import hmac
 import json
 import os
 import platform
+import re
 import shlex
 import shutil
 import signal
@@ -278,6 +279,8 @@ class ComputeAgentState:
         self._jobs_lock = threading.Lock()
         self._jobs: Dict[str, Dict[str, Any]] = {}
         self._procs: Dict[str, subprocess.Popen[bytes]] = {}
+        self._last_reconcile_ts: float = 0.0
+        self._server: Optional[ThreadingHTTPServer] = None
         self._load_persisted_jobs()
 
     def get_runtimes(self) -> Dict[str, str]:
@@ -313,17 +316,58 @@ class ComputeAgentState:
         if pid <= 0:
             return False
         if IS_WINDOWS:
-            code, out, _ = run_hidden(["tasklist", "/FI", f"PID eq {pid}", "/NH"], timeout=4.0)
-            return code == 0 and str(pid) in out
+            code, out, _ = run_hidden(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"], timeout=4.0)
+            return code == 0 and f'"{pid}"' in out
         try:
             os.kill(pid, 0)
             return True
         except OSError:
             return False
 
+    def _infer_exit_code_from_log(self, job_id: str) -> Optional[int]:
+        lp = self._log_path(job_id)
+        if not lp.exists():
+            return None
+        try:
+            size = lp.stat().st_size
+            with open(lp, "rb") as fh:
+                fh.seek(max(0, size - 2048))
+                tail = decode_mixed_bytes(fh.read(2048))
+            m = re.search(r"\[EXIT\]\s+code=(-?\d+)", tail)
+            if m:
+                return int(m.group(1))
+        except Exception:
+            pass
+        return None
+
+    def _reconcile_adopted_jobs(self, force: bool = False) -> None:
+        now = time.time()
+        if not force and (now - self._last_reconcile_ts) < 3.0:
+            return
+        self._last_reconcile_ts = now
+        with self._jobs_lock:
+            adopted = [
+                (jid, int(meta.get("pid") or 0))
+                for jid, meta in self._jobs.items()
+                if meta.get("status") == "running" and jid not in self._procs
+            ]
+        for jid, pid in adopted:
+            if self._is_pid_alive(pid):
+                continue
+            inferred_rc = self._infer_exit_code_from_log(jid)
+            with self._jobs_lock:
+                cur = self._jobs.get(jid)
+                if cur and cur.get("status") == "running" and jid not in self._procs:
+                    rc = inferred_rc if inferred_rc is not None else (cur.get("exitCode") if cur.get("exitCode") is not None else 0)
+                    cur["exitCode"] = rc
+                    cur["status"] = "completed" if rc == 0 else "failed"
+                    cur["finishedAt"] = cur.get("finishedAt") or utc_now_iso()
+                    self._persist_job_locked(cur)
+
     def _load_persisted_jobs(self) -> None:
         if not self.jobs_dir.exists():
             return
+        adopted_any = False
         for entry in self.jobs_dir.iterdir():
             mp = entry / "meta.json"
             if not mp.is_file():
@@ -333,20 +377,40 @@ class ComputeAgentState:
                 if meta.get("status") == "running":
                     pid = int(meta.get("pid") or 0)
                     if not self._is_pid_alive(pid):
-                        meta["status"] = "completed" if meta.get("exitCode") == 0 else "failed"
+                        inferred_rc = self._infer_exit_code_from_log(meta["id"])
+                        rc = inferred_rc if inferred_rc is not None else (meta.get("exitCode") if meta.get("exitCode") is not None else 0)
+                        meta["exitCode"] = rc
+                        meta["status"] = "completed" if rc == 0 else "failed"
                         meta["finishedAt"] = meta.get("finishedAt") or utc_now_iso()
                         self._persist_job_locked(meta)
+                    else:
+                        adopted_any = True
                 self._jobs[meta["id"]] = meta
             except Exception:
                 continue
+        if adopted_any:
+            def adopted_watcher() -> None:
+                while True:
+                    time.sleep(5.0)
+                    self._reconcile_adopted_jobs(force=True)
+                    with self._jobs_lock:
+                        still_adopted = any(
+                            m.get("status") == "running" and jid not in self._procs
+                            for jid, m in self._jobs.items()
+                        )
+                    if not still_adopted:
+                        return
+            threading.Thread(target=adopted_watcher, daemon=True).start()
 
     def list_jobs(self) -> List[Dict[str, Any]]:
+        self._reconcile_adopted_jobs()
         with self._jobs_lock:
             items = list(self._jobs.values())
         items.sort(key=lambda x: x.get("startedAt", ""), reverse=True)
         return items[:50]
 
     def active_jobs_count(self) -> int:
+        self._reconcile_adopted_jobs()
         with self._jobs_lock:
             return sum(1 for j in self._jobs.values() if j.get("status") == "running")
 
@@ -503,6 +567,7 @@ class ComputeAgentState:
         return dict(meta)
 
     def read_job_logs(self, job_id: str, offset: int = 0, limit: int = 65536) -> Dict[str, Any]:
+        self._reconcile_adopted_jobs()
         with self._jobs_lock:
             meta = self._jobs.get(job_id)
             if not meta:
@@ -603,6 +668,70 @@ class ComputeAgentState:
             written.append(rel)
             total_bytes += len(raw)
         return {"ok": True, "writtenCount": len(written), "totalBytes": total_bytes, "files": written}
+
+    def upgrade_self(self, source_b64: str, expected_sha256: str) -> Dict[str, Any]:
+        if not source_b64:
+            raise ValueError("sourceBase64 is required")
+        raw_bytes = base64.b64decode(source_b64.encode("ascii"))
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest().lower()
+        if expected_sha256 and actual_sha != expected_sha256.strip().lower():
+            raise ValueError(f"SHA-256 mismatch: expected {expected_sha256}, got {actual_sha}")
+        src_text = raw_bytes.decode("utf-8")
+        # Syntax-verify before touching the live script
+        compile(src_text, "compute-agent.py", "exec")
+        m = re.search(r'^AGENT_VERSION\s*=\s*"([^"]+)"', src_text, re.M)
+        target_version = m.group(1) if m else "unknown"
+
+        script_path = Path(__file__).resolve()
+        tmp_path = script_path.with_suffix(".py.new")
+        tmp_path.write_bytes(raw_bytes)
+        os.replace(tmp_path, script_path)
+
+        server_ref = self._server
+        restart_argv = [sys.executable, "-u", str(script_path), *sys.argv[1:]]
+        log_path = script_path.parent / "agent-service.log"
+
+        def do_hot_restart() -> None:
+            time.sleep(0.35)
+            try:
+                if server_ref is not None:
+                    server_ref.shutdown()
+                    server_ref.server_close()
+            except Exception:
+                pass
+            time.sleep(0.25)
+            try:
+                log_fh = open(log_path, "ab")
+            except Exception:
+                log_fh = None
+            popen_kwargs: Dict[str, Any] = {
+                "cwd": str(script_path.parent),
+                "stdin": subprocess.DEVNULL,
+                "stdout": log_fh if log_fh is not None else subprocess.DEVNULL,
+                "stderr": subprocess.STDOUT,
+            }
+            if IS_WINDOWS:
+                popen_kwargs["creationflags"] = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+            else:
+                popen_kwargs["start_new_session"] = True
+                popen_kwargs["close_fds"] = True
+            try:
+                subprocess.Popen(restart_argv, **popen_kwargs)
+            finally:
+                if log_fh is not None:
+                    try:
+                        log_fh.close()
+                    except Exception:
+                        pass
+                os._exit(0)
+
+        threading.Thread(target=do_hot_restart, daemon=False).start()
+        return {
+            "ok": True,
+            "previousVersion": AGENT_VERSION,
+            "targetVersion": target_version,
+            "restarting": True,
+        }
 
     def pull_files(self, subdir: str, paths: List[str], max_bytes_per_file: int = 25 * 1024 * 1024) -> Dict[str, Any]:
         base = self.safe_resolve(subdir or "workspaces/default")
@@ -743,6 +872,13 @@ def make_handler(state: ComputeAgentState):
                     )
                     self._send_json(HTTPStatus.OK, res)
                     return
+                if path == "/agent/upgrade":
+                    res = state.upgrade_self(
+                        str(body.get("sourceBase64") or ""),
+                        str(body.get("sha256") or ""),
+                    )
+                    self._send_json(HTTPStatus.OK, res)
+                    return
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
             except KeyError as exc:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
@@ -778,6 +914,7 @@ def main() -> None:
 
     state = ComputeAgentState(Path(args.work_root), token)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(state))
+    state._server = server
     print(
         json.dumps(
             {

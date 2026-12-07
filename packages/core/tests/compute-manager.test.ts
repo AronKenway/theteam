@@ -256,4 +256,141 @@ describe('ComputeManager & Python Compute Agent', () => {
     expect(decoded).toBe('[The Team] 启动任务：测试\n计算完成\n');
     expect(decoded).not.toContain('\ufffd');
   });
+
+  it('hot-upgrades a live legacy v1.0.0 compute-agent.py to latest without killing running detached jobs', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'theteam-compute-upgrade-'));
+    const workRoot = path.join(dataDir, 'workroot');
+    const agentDir = path.join(workRoot, 'agent');
+    fs.mkdirSync(agentDir, { recursive: true });
+    tempDirs.push(dataDir);
+
+    const token = 'upgrade-test-token-1234567890abcdef';
+    const tokenFile = path.join(agentDir, 'agent-token.txt');
+    fs.writeFileSync(tokenFile, token, 'utf8');
+
+    // Create a simulated legacy v1.0.0 agent copy (version=1.0.0 and /agent/upgrade route disabled)
+    const realAgentPath = path.resolve(__dirname, '../src/bridge/compute-agent.py');
+    const legacySource = fs
+      .readFileSync(realAgentPath, 'utf8')
+      .replace(/AGENT_VERSION\s*=\s*"[^"]+"/, 'AGENT_VERSION = "1.0.0"')
+      .replace('if path == "/agent/upgrade":', 'if path == "/agent/upgrade_disabled":');
+    const tempAgentPy = path.join(agentDir, 'compute-agent.py');
+    fs.writeFileSync(tempAgentPy, legacySource, 'utf8');
+
+    const store = new HarnessStore(dataDir);
+    const mgr = new ComputeManager(store);
+    const port = await getFreePort();
+    const node = store.saveComputeNode({
+      name: 'Upgrade Test Node',
+      connectionMode: 'direct',
+      directHost: '127.0.0.1',
+      agentPort: port,
+      workRoot,
+      osHint: process.platform === 'win32' ? 'windows' : 'linux',
+      authToken: token,
+    });
+
+    const pythonBin = process.platform === 'win32' ? 'python' : 'python3';
+    const child = spawn(
+      pythonBin,
+      ['-u', tempAgentPy, '--host', '127.0.0.1', '--port', String(port), '--work-root', workRoot, '--token-file', tokenFile],
+      { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
+    );
+
+    let upgradedChildPidToCleanup: number | null = null;
+    try {
+      // Wait for legacy v1.0.0 agent ready
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('legacy compute-agent startup timeout')), 10_000);
+        let buf = '';
+        child.stdout?.on('data', (d: Buffer) => {
+          buf += d.toString('utf8');
+          if (buf.includes('"ready": true')) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+      });
+
+      const beforeMetrics = await mgr.getNodeMetrics(node.id);
+      expect(beforeMetrics.online).toBe(true);
+      expect(beforeMetrics.agentVersion).toBe('1.0.0');
+      expect(beforeMetrics.bundledAgentVersion).toBe('1.1.0');
+
+      // Launch a detached 4-second job BEFORE hot-upgrade and verify it survives the agent swap!
+      const longJob = await mgr.runNodeJob(node.id, {
+        kind: 'python',
+        command:
+          'import time, pathlib; time.sleep(3.5); pathlib.Path("survived.txt").write_text("SURVIVED_HOT_UPGRADE", encoding="utf-8"); print("JOB_SURVIVED_OK")',
+        label: 'Survivor Job',
+        subdir: 'workspaces/survivor',
+      });
+
+      // Perform zero-downtime hot-upgrade from v1.0.0 -> v1.1.0 via legacy-bootstrap!
+      const up = await mgr.upgradeNodeAgent(node.id);
+      expect(up.ok).toBe(true);
+      expect(up.method).toBe('legacy-bootstrap');
+      expect(up.previousVersion).toBe('1.0.0');
+      expect(up.currentVersion).toBe('1.1.0');
+
+      const afterMetrics = await mgr.getNodeMetrics(node.id);
+      expect(afterMetrics.online).toBe(true);
+      expect(afterMetrics.agentVersion).toBe('1.1.0');
+
+      // Wait for the adopted survivor job to finish cleanly and check its output!
+      let finalStatus = 'running';
+      for (let i = 0; i < 40; i++) {
+        const logs = await mgr.getNodeJobLogs(node.id, longJob.id, 0);
+        finalStatus = logs.job.status;
+        if (finalStatus !== 'running') break;
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      expect(finalStatus).toBe('completed');
+      expect(
+        fs.readFileSync(path.join(workRoot, 'workspaces', 'survivor', 'survived.txt'), 'utf8'),
+      ).toBe('SURVIVED_HOT_UPGRADE');
+
+      // Calling upgrade again when already latest returns already-latest immediately
+      const second = await mgr.upgradeNodeAgent(node.id);
+      expect(second.ok).toBe(true);
+      expect(second.method).toBe('already-latest');
+
+      // Force native hot-upgrade (v1.1.0 -> v1.1.0) to verify native POST /agent/upgrade path too!
+      const nativeRes = await mgr.upgradeNodeAgent(node.id, true);
+      expect(nativeRes.ok).toBe(true);
+      expect(nativeRes.method).toBe('native');
+      expect(nativeRes.currentVersion).toBe('1.1.0');
+
+      // Cleanly terminate the respawned temp agent via a tiny self-exit job so no test process lingers
+      try {
+        const probe = await mgr.runNodeJob(node.id, {
+          kind: 'python',
+          command: 'import os; print(f"PPID={os.getppid()}")',
+          label: 'Get Agent PID',
+        });
+        for (let i = 0; i < 20; i++) {
+          const l = await mgr.getNodeJobLogs(node.id, probe.id, 0);
+          const m = l.content.match(/PPID=(\d+)/);
+          if (m) {
+            upgradedChildPidToCleanup = Number(m[1]);
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 100));
+        }
+      } catch {
+        // ignore
+      }
+    } finally {
+      killProcessTree(child);
+      if (upgradedChildPidToCleanup && upgradedChildPidToCleanup > 0) {
+        try {
+          process.kill(upgradedChildPidToCleanup);
+        } catch {
+          // already exited
+        }
+      }
+      mgr.closeAll();
+      store.close();
+    }
+  }, 30_000);
 });

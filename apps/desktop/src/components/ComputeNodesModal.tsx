@@ -114,6 +114,8 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
   const [logContent, setLogContent] = useState('');
   const [logOffset, setLogOffset] = useState(0);
   const logBoxRef = useRef<HTMLPreElement>(null);
+  const [upgradingAgent, setUpgradingAgent] = useState(false);
+  const [upgradeNotice, setUpgradeNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   const selectedNode = useMemo(
     () => (selectedId === 'local' ? null : nodes.find((n) => n.id === selectedId) ?? null),
@@ -403,6 +405,33 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
       setProvisionErr(err instanceof Error ? err.message : String(err));
     } finally {
       setProvisioning(false);
+    }
+  };
+
+  const handleUpgradeAgent = async (force = false) => {
+    if (!selectedNode || upgradingAgent) return;
+    setUpgradingAgent(true);
+    setUpgradeNotice(null);
+    try {
+      const { result } = await daemonApi.upgradeComputeNodeAgent(selectedNode.id, force);
+      setUpgradeNotice({ ok: result.ok, text: result.message });
+      await probeNode(selectedNode.id);
+      if (detailTab === 'jobs') {
+        await refreshJobs(selectedNode.id);
+        if (activeLogJobId) {
+          // Reload current log from byte 0 so GBK/UTF-8 decoding refreshes immediately!
+          const res = await daemonApi.getComputeJobLogs(selectedNode.id, activeLogJobId, 0);
+          setLogContent(res.content);
+          setLogOffset(res.nextOffset);
+        }
+      }
+    } catch (err) {
+      setUpgradeNotice({
+        ok: false,
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setUpgradingAgent(false);
     }
   };
 
@@ -953,11 +982,21 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                         {selectedNode.name}
                       </h3>
                       {activeMetrics?.online ? (
-                        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-400">
-                          <Wifi className="h-3 w-3" />
-                          {activeMetrics.route === 'direct' ? '直连在线' : 'VPS 加密中继在线'}
-                          {activeMetrics.latencyMs !== undefined ? ` · ${activeMetrics.latencyMs}ms` : ''}
-                        </span>
+                        <>
+                          <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-400">
+                            <Wifi className="h-3 w-3" />
+                            {activeMetrics.route === 'direct' ? '直连在线' : 'VPS 加密中继在线'}
+                            {activeMetrics.latencyMs !== undefined ? ` · ${activeMetrics.latencyMs}ms` : ''}
+                          </span>
+                          {activeMetrics.agentVersion && (
+                            <span
+                              title="远程算力机当前运行的 compute-agent.py 版本"
+                              className="inline-flex items-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-muted)]"
+                            >
+                              Agent v{activeMetrics.agentVersion}
+                            </span>
+                          )}
+                        </>
                       ) : (
                         <span className="inline-flex items-center gap-1 rounded-full bg-zinc-500/15 px-2 py-0.5 text-[11px] text-[var(--text-muted)]">
                           <WifiOff className="h-3 w-3" />
@@ -972,7 +1011,29 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                         : ` · 直连 ${selectedNode.directHost}:${selectedNode.agentPort}`}
                     </div>
                   </div>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {activeMetrics?.online &&
+                      activeMetrics.bundledAgentVersion &&
+                      activeMetrics.agentVersion !== activeMetrics.bundledAgentVersion && (
+                        <button
+                          type="button"
+                          disabled={upgradingAgent}
+                          onClick={() => void handleUpgradeAgent(false)}
+                          title="通过现有加密通道无损热升级远程 compute-agent.py（不会中断后台正在运行的 MATLAB/Python 任务）"
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-[#3186FF] to-[#7C5CFF] px-2.5 py-1.5 text-xs font-semibold text-white shadow-sm transition hover:opacity-95 disabled:opacity-50"
+                        >
+                          {upgradingAgent ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Download className="h-3.5 w-3.5" />
+                          )}
+                          <span>
+                            {upgradingAgent
+                              ? '热升级中...'
+                              : `热升级 Agent (${activeMetrics.agentVersion ? `v${activeMetrics.agentVersion}` : '旧版'} → v${activeMetrics.bundledAgentVersion})`}
+                          </span>
+                        </button>
+                      )}
                     <button
                       type="button"
                       disabled={Boolean(probingIds[selectedNode.id])}
@@ -1001,6 +1062,25 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                     </button>
                   </div>
                 </div>
+
+                {upgradeNotice && (
+                  <div
+                    className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs ${
+                      upgradeNotice.ok
+                        ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
+                        : 'border-amber-500/35 bg-amber-500/10 text-amber-300'
+                    }`}
+                  >
+                    <span>{upgradeNotice.text}</span>
+                    <button
+                      type="button"
+                      onClick={() => setUpgradeNotice(null)}
+                      className="shrink-0 opacity-70 hover:opacity-100"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
 
                 {/* Sub-Tabs */}
                 <div className="flex items-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/60 p-1">

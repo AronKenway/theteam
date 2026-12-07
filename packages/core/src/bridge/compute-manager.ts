@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import type {
+  ComputeAgentUpgradeResult,
   ComputeDeployBundle,
   ComputeGpuMetric,
   ComputeJobLogsResult,
@@ -43,6 +44,16 @@ function loadComputeAgentSource(): string {
     }
   }
   throw new Error('Missing compute-agent.py asset in core bundle');
+}
+
+export function getBundledComputeAgentVersion(): string {
+  try {
+    const src = loadComputeAgentSource();
+    const m = src.match(/^AGENT_VERSION\s*=\s*"([^"]+)"/m);
+    return m?.[1] || '1.0.0';
+  } catch {
+    return '1.0.0';
+  }
 }
 
 function pickFreeLocalPort(): Promise<number> {
@@ -978,12 +989,15 @@ export class ComputeManager {
   async getNodeMetrics(nodeId: string): Promise<ComputeNodeMetrics> {
     const node = this.store.getComputeNode(nodeId);
     if (!node) throw new Error('算力节点不存在');
+    const bundledAgentVersion = getBundledComputeAgentVersion();
     try {
       const res = await this.callNode<Partial<ComputeNodeMetrics>>(nodeId, 'GET', '/metrics', undefined, 8_000);
       const metrics: ComputeNodeMetrics = {
         nodeId: node.id,
         name: node.name,
         online: true,
+        agentVersion: typeof res.data.agentVersion === 'string' ? res.data.agentVersion : undefined,
+        bundledAgentVersion,
         route: res.route,
         latencyMs: res.latencyMs,
         hostname: res.data.hostname,
@@ -1007,6 +1021,7 @@ export class ComputeManager {
         nodeId: node.id,
         name: node.name,
         online: false,
+        bundledAgentVersion,
         route: 'offline',
         gpus: [],
         runtimes: {},
@@ -1428,5 +1443,197 @@ export class ComputeManager {
       10_000,
     );
     return { ...res.data.job, nodeId };
+  }
+
+  /**
+   * Zero-downtime remote hot-upgrade of compute-agent.py on the target compute node.
+   * - Uses native POST /agent/upgrade on v1.1.0+ agents.
+   * - Seamlessly falls back to a safe non-destructive bootstrap on legacy v1.0.0 agents
+   *   (replaces compute-agent.py atomically, kills ONLY the old agent PID without /T so
+   *   detached MATLAB/Python jobs and the SSH tunnel remain 100% untouched!).
+   */
+  async upgradeNodeAgent(nodeId: string, force = false): Promise<ComputeAgentUpgradeResult> {
+    const node = this.store.getComputeNode(nodeId);
+    if (!node) throw new Error('算力节点不存在');
+    const secrets = this.store.getComputeNodeSecrets(nodeId);
+    if (!secrets) throw new Error('缺少算力节点鉴权凭据');
+
+    const agentSource = loadComputeAgentSource();
+    const rawBytes = Buffer.from(agentSource, 'utf8');
+    const sha256 = createHash('sha256').update(rawBytes).digest('hex');
+    const sourceBase64 = rawBytes.toString('base64');
+    const bundledVersion = getBundledComputeAgentVersion();
+
+    const healthBefore = await this.callNode<{ ok: boolean; agentVersion?: string }>(
+      nodeId,
+      'GET',
+      '/health',
+      undefined,
+      8_000,
+    );
+    const previousVersion = healthBefore.data.agentVersion || '1.0.0';
+    if (!force && previousVersion === bundledVersion) {
+      return {
+        ok: true,
+        previousVersion,
+        currentVersion: previousVersion,
+        bundledVersion,
+        method: 'already-latest',
+        message: `远程算力机已是最新 Agent (v${bundledVersion})，无需升级。`,
+      };
+    }
+
+    let method: 'native' | 'legacy-bootstrap' = 'native';
+    try {
+      await this.callNode<{ ok: boolean }>(
+        nodeId,
+        'POST',
+        '/agent/upgrade',
+        { sourceBase64, sha256 },
+        20_000,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!/404|not found/i.test(msg)) {
+        throw err;
+      }
+      // Legacy v1.0.0 agent: push verified compute-agent.py to staging workspace and run non-destructive swap
+      method = 'legacy-bootstrap';
+      const stagingSubdir = 'workspaces/_agent_upgrade';
+      await this.callNode(
+        nodeId,
+        'POST',
+        '/sync/push',
+        {
+          subdir: stagingSubdir,
+          files: [{ path: 'compute-agent.py', contentBase64: sourceBase64 }],
+        },
+        30_000,
+      );
+
+      const bindHost = node.connectionMode === 'vps-relay' ? '127.0.0.1' : '0.0.0.0';
+      const restarterCode = [
+        'import os, socket, subprocess, sys, time',
+        'old_pid = int(sys.argv[1])',
+        'agent_py = sys.argv[2]',
+        'bind_host = sys.argv[3]',
+        'port = int(sys.argv[4])',
+        'work_root = sys.argv[5]',
+        'token_file = sys.argv[6]',
+        'staging_py = sys.argv[7]',
+        'time.sleep(0.8)',
+        'if os.name == "nt":',
+        '  subprocess.run(["taskkill", "/PID", str(old_pid), "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=0x08000000)',
+        'else:',
+        '  import signal',
+        '  try: os.kill(old_pid, signal.SIGTERM)',
+        '  except OSError: pass',
+        'for _ in range(25):',
+        '  s = socket.socket()',
+        '  s.settimeout(0.2)',
+        '  try:',
+        '    s.connect(("127.0.0.1", port))',
+        '    s.close()',
+        '    time.sleep(0.2)',
+        '  except OSError:',
+        '    s.close()',
+        '    break',
+        'argv = [sys.executable, "-u", agent_py, "--host", bind_host, "--port", str(port), "--work-root", work_root]',
+        'if os.path.isfile(token_file): argv.extend(["--token-file", token_file])',
+        'log_path = os.path.join(os.path.dirname(agent_py), "agent-service.log")',
+        'log_fh = open(log_path, "ab")',
+        'kw = {"cwd": os.path.dirname(agent_py), "stdin": subprocess.DEVNULL, "stdout": log_fh, "stderr": subprocess.STDOUT, "close_fds": True}',
+        'if os.name == "nt": kw["creationflags"] = 0x08000000 | 0x00000200',
+        'else: kw["start_new_session"] = True',
+        'subprocess.Popen(argv, **kw)',
+        'log_fh.close()',
+        'try: os.remove(staging_py)',
+        'except OSError: pass',
+      ].join('\n');
+      const restarterB64 = Buffer.from(restarterCode, 'utf8').toString('base64');
+
+      const bootstrapCmd = [
+        'import base64, hashlib, os, subprocess, sys',
+        'from pathlib import Path',
+        'staging = Path("compute-agent.py").resolve()',
+        'raw = staging.read_bytes()',
+        `assert hashlib.sha256(raw).hexdigest().lower() == "${sha256}", "sha256 mismatch"`,
+        'compile(raw.decode("utf-8"), "compute-agent.py", "exec")',
+        'work_root = Path(os.environ["THETEAM_WORK_ROOT"]).resolve()',
+        'agent_dir = work_root / "agent"',
+        'agent_dir.mkdir(parents=True, exist_ok=True)',
+        'agent_py = agent_dir / "compute-agent.py"',
+        'tmp_py = agent_dir / "compute-agent.py.new"',
+        'tmp_py.write_bytes(raw)',
+        'os.replace(tmp_py, agent_py)',
+        'token_file = agent_dir / "agent-token.txt"',
+        `restarter = base64.b64decode("${restarterB64}").decode("utf-8")`,
+        'kw = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "close_fds": True}',
+        'kw.update({"creationflags": 0x08000000 | 0x00000200} if os.name == "nt" else {"start_new_session": True})',
+        `subprocess.Popen([sys.executable, "-c", restarter, str(os.getppid()), str(agent_py), "${bindHost}", "${node.agentPort}", str(work_root), str(token_file), str(staging)], **kw)`,
+        'print("UPGRADE_TRIGGERED_OK")',
+      ].join('\n');
+
+      await this.callNode(
+        nodeId,
+        'POST',
+        '/jobs/run',
+        {
+          kind: 'python',
+          command: bootstrapCmd,
+          label: `热升级 Compute Agent -> v${bundledVersion}`,
+          subdir: stagingSubdir,
+          env: { THETEAM_AGENT_TOKEN: secrets.authToken },
+        },
+        15_000,
+      );
+    }
+
+    // Poll /health until upgraded agent comes back online (up to 18s)
+    const deadline = Date.now() + 18_000;
+    let currentVersion: string | undefined;
+    await new Promise((r) => setTimeout(r, 1200));
+    while (Date.now() < deadline) {
+      try {
+        const h = await this.callNode<{ ok: boolean; agentVersion?: string }>(
+          nodeId,
+          'GET',
+          '/health',
+          undefined,
+          4_000,
+        );
+        if (h.data.ok) {
+          currentVersion = h.data.agentVersion;
+          if (currentVersion === bundledVersion) {
+            break;
+          }
+        }
+      } catch {
+        // agent is restarting; wait and retry
+      }
+      await new Promise((r) => setTimeout(r, 600));
+    }
+
+    this.metricsCache.delete(nodeId);
+    if (currentVersion === bundledVersion) {
+      return {
+        ok: true,
+        previousVersion,
+        currentVersion,
+        bundledVersion,
+        method,
+        message: `远程 Agent 已无损热升级：v${previousVersion} → v${currentVersion}（后台运行中的计算任务未受影响）`,
+      };
+    }
+    return {
+      ok: false,
+      previousVersion,
+      currentVersion,
+      bundledVersion,
+      method,
+      message: currentVersion
+        ? `热升级已触发，但当前探测版本仍为 v${currentVersion}（预期 v${bundledVersion}），请稍候点「刷新全部」或查看算力机日志。`
+        : '热升级已触发，远程 Agent 正在重启恢复中，请稍等几秒后点「检测连接」确认。',
+    };
   }
 }

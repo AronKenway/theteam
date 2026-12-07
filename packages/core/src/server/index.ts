@@ -1153,6 +1153,13 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         const bundle = computeManager.generateDeployBundle(id);
         return sendJson(res, 200, { bundle });
       }
+      const computeUpgradeMatch = pathname.match(/^\/api\/compute\/nodes\/([^/]+)\/upgrade-agent$/);
+      if (method === 'POST' && computeUpgradeMatch) {
+        const id = decodeURIComponent(computeUpgradeMatch[1]);
+        const body = await readJsonBody<{ force?: boolean }>(req).catch(() => ({}));
+        const result = await computeManager.upgradeNodeAgent(id, Boolean((body as { force?: boolean }).force));
+        return sendJson(res, 200, { result });
+      }
       const computeMetricsMatch = pathname.match(/^\/api\/compute\/nodes\/([^/]+)\/metrics$/);
       if (method === 'GET' && computeMetricsMatch) {
         const id = decodeURIComponent(computeMetricsMatch[1]);
