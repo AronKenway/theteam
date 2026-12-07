@@ -74,12 +74,16 @@ const ALL_TOOLS: McpToolDef[] = [
   },
   {
     name: 'workspace_read',
-    description: 'Read UTF-8 text content of a file under /workspace with optional line range.',
+    description:
+      'Read a file under /workspace: returns UTF-8 text (with optional line range) for text/code files, or visual image content (PNG/JPG/WEBP/GIF) so you can directly inspect charts, plots, and screenshots in /workspace.',
     readOnly: true,
     inputSchema: {
       type: 'object',
       properties: {
-        path: { type: 'string', description: 'Virtual file path, e.g. /workspace/src/index.ts' },
+        path: {
+          type: 'string',
+          description: 'Virtual file path, e.g. /workspace/src/index.ts or /workspace/output/plot.png',
+        },
         startLine: { type: 'integer', minimum: 1 },
         endLine: { type: 'integer', minimum: 1 },
       },
@@ -366,6 +370,16 @@ const ALL_TOOLS: McpToolDef[] = [
  * Self-contained MCP JSON-RPC 2.0 handler bound to a single workspace and run.
  * Enforces hard sandbox boundaries, output/env sanitization, and Guided-mode approval gates.
  */
+const IMAGE_MIME_BY_EXT: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+};
+
+const MAX_WORKSPACE_IMAGE_BYTES = 20 * 1024 * 1024;
+
 export class LocalMcpBridgeHandler {
   readonly mapper: VirtualPathMapper;
   private shellApprovedForRun = false;
@@ -560,13 +574,24 @@ export class LocalMcpBridgeHandler {
         return blocks;
       }
 
+      if (toolName === 'workspace_read') {
+        const { blocks, summary } = await this.toolReadBlocks(args);
+        this.ctx.emit({
+          type: 'tool.finished',
+          runId: this.ctx.runId,
+          callId,
+          ok: true,
+          outputSummary: summary.slice(0, 400),
+          durationMs: Date.now() - started,
+          ts: Date.now(),
+        });
+        return blocks;
+      }
+
       let result: string;
       switch (toolName) {
         case 'workspace_tree':
           result = await this.toolTree(args);
-          break;
-        case 'workspace_read':
-          result = await this.toolRead(args);
           break;
         case 'workspace_search':
           result = await this.toolSearch(args);
@@ -708,14 +733,41 @@ export class LocalMcpBridgeHandler {
     return lines.length > 0 ? lines.join('\n') : '(empty directory)';
   }
 
-  private async toolRead(args: Record<string, unknown>): Promise<string> {
+  private async toolReadBlocks(
+    args: Record<string, unknown>,
+  ): Promise<{ blocks: Array<Record<string, unknown>>; summary: string }> {
     const hostPath = this.mapper.toHostPath(String(args.path ?? ''));
+    const virtPath = this.mapper.toVirtualPath(hostPath);
+    const ext = path.extname(hostPath).toLowerCase();
+    const mimeType = IMAGE_MIME_BY_EXT[ext];
+    if (mimeType) {
+      const stat = await fs.stat(hostPath);
+      if (stat.size > MAX_WORKSPACE_IMAGE_BYTES) {
+        throw new Error(
+          `Image ${virtPath} is too large (${Math.round(stat.size / 1024 / 1024)} MB > 20 MB limit). Downscale or save as a smaller PNG/JPG before reading.`,
+        );
+      }
+      const buf = await fs.readFile(hostPath);
+      const summary = `Loaded workspace image ${virtPath} (${buf.length} bytes).`;
+      return {
+        blocks: [
+          { type: 'image', data: buf.toString('base64'), mimeType },
+          { type: 'text', text: summary },
+        ],
+        summary,
+      };
+    }
+
     const content = await fs.readFile(hostPath, 'utf8');
     const lines = content.split(/\r?\n/);
     const start = Math.max(1, Number(args.startLine ?? 1));
     const end = Math.min(lines.length, Number(args.endLine ?? Math.min(lines.length, start + 399)));
     const slice = lines.slice(start - 1, end);
-    return slice.map((l, idx) => `${start + idx}: ${l}`).join('\n');
+    const clean = this.mapper.sanitizeOutput(slice.map((l, idx) => `${start + idx}: ${l}`).join('\n'));
+    return {
+      blocks: [{ type: 'text', text: clean }],
+      summary: clean,
+    };
   }
 
   private async toolSearch(args: Record<string, unknown>): Promise<string> {
@@ -1031,16 +1083,10 @@ export class LocalMcpBridgeHandler {
       }
     }
     const ext = path.extname(targetName).toLowerCase();
-    const imgMime: Record<string, string> = {
-      '.png': 'image/png',
-      '.jpg': 'image/jpeg',
-      '.jpeg': 'image/jpeg',
-      '.webp': 'image/webp',
-      '.gif': 'image/gif',
-    };
-    if (imgMime[ext]) {
+    const mimeType = IMAGE_MIME_BY_EXT[ext];
+    if (mimeType) {
       return [
-        { type: 'image', data: buf.toString('base64'), mimeType: imgMime[ext] },
+        { type: 'image', data: buf.toString('base64'), mimeType },
         { type: 'text', text: `Loaded image attachment ${targetName} (${buf.length} bytes).` },
       ];
     }

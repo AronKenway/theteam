@@ -153,4 +153,36 @@ describe('LocalMcpBridgeHandler', () => {
     expect(JSON.stringify(multiResp?.result)).toContain('11111111-image.png');
     expect(JSON.stringify(multiResp?.result)).toContain('22222222-image.png');
   }, 60_000);
+
+  it('returns native MCP image blocks when workspace_read opens an image under /workspace', async () => {
+    const root = makeTempDir();
+    fs.mkdirSync(path.join(root, 'output'), { recursive: true });
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]);
+    fs.writeFileSync(path.join(root, 'output', 'sigshare.png'), pngBytes);
+
+    const handler = new LocalMcpBridgeHandler({
+      runId: 'run-img',
+      provider: 'claude-vps',
+      workspaceRoot: root,
+      permission: 'read-only',
+      emit: () => {},
+      requestApproval: async () => 'deny',
+    });
+
+    const resp = await handler.handleJsonRpc({
+      jsonrpc: '2.0',
+      id: 20,
+      method: 'tools/call',
+      params: { name: 'workspace_read', arguments: { path: '/workspace/output/sigshare.png' } },
+    });
+    const result = resp?.result as { isError: boolean; content: Array<Record<string, unknown>> };
+    expect(result.isError).toBe(false);
+    expect(result.content[0]).toEqual({
+      type: 'image',
+      mimeType: 'image/png',
+      data: pngBytes.toString('base64'),
+    });
+    expect(String(result.content[1]?.text ?? '')).toContain('/workspace/output/sigshare.png');
+    expect(String(result.content[1]?.text ?? '')).not.toContain(root);
+  });
 });
