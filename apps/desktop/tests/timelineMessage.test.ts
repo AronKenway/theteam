@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { BLIND_PROPOSAL_PREFIX, formatDispatchMessage } from '@theteam/shared';
-import { parseTimelineMessage } from '../src/lib/timelineMessage';
+import {
+  BLIND_PROPOSAL_PREFIX,
+  HANDOFF_END_MARKER,
+  HANDOFF_START_MARKER,
+  formatDispatchMessage,
+} from '@theteam/shared';
+import { parseTimelineMessage, stripHandoffForDisplay } from '../src/lib/timelineMessage';
 
 describe('parseTimelineMessage', () => {
   it('renders Blind Proposal initial prompt as a real right-side user bubble with clean text', () => {
@@ -78,5 +83,54 @@ describe('parseTimelineMessage', () => {
     expect(parsed.systemBanner).toBeNull();
     expect(parsed.userCollabBadge).toBeNull();
     expect(parsed.displayUserText).toBe('检查一下你的状态和订阅');
+  });
+});
+
+describe('stripHandoffForDisplay', () => {
+  it('returns plain replies byte-identical when no handoff markers are present', () => {
+    const reply = '已经帮你重新提交了任务。\n\n---\n\n下一步等待进程池起来。';
+    expect(stripHandoffForDisplay(reply)).toBe(reply);
+  });
+
+  it('hides completed handoff block and dangling trailing separator', () => {
+    const raw = [
+      '已经帮你重新提交了第 1 个任务 `bc0a89d4b18b`。',
+      '',
+      '---',
+      '',
+      HANDOFF_START_MARKER,
+      '## 本轮完成',
+      '- 重新提交任务',
+      '## 关键改动与决策',
+      '- 不超过 40 进程',
+      '## 待办与风险',
+      '- 观察日志',
+      HANDOFF_END_MARKER,
+    ].join('\n');
+
+    expect(stripHandoffForDisplay(raw)).toBe('已经帮你重新提交了第 1 个任务 `bc0a89d4b18b`。');
+  });
+
+  it('preserves Setext headings while stripping handoff tail', () => {
+    const raw = `最终结论\n---\n\n${HANDOFF_START_MARKER}\n## 本轮完成\n- ok\n${HANDOFF_END_MARKER}`;
+    expect(stripHandoffForDisplay(raw)).toBe('最终结论\n---');
+  });
+
+  it('hides streaming handoff content before the closing marker arrives', () => {
+    const streaming = `处理完成了。\n\n${HANDOFF_START_MARKER}\n## 本轮完成\n- 正在写交接`;
+    expect(stripHandoffForDisplay(streaming)).toBe('处理完成了。');
+  });
+
+  it('prevents partial start marker fragments from flashing during streaming', () => {
+    const partial = '处理完成了。\n\n<!-- MYHARNESS_HAND';
+    expect(stripHandoffForDisplay(partial)).toBe('处理完成了。');
+  });
+
+  it('shows compact archive note for handoff-only redistill runs', () => {
+    const onlyHandoff = `${HANDOFF_START_MARKER}\n## 本轮完成\n- 提炼完成\n${HANDOFF_END_MARKER}`;
+    expect(stripHandoffForDisplay(onlyHandoff)).toBe('> 已归档至 `handoff.md`（可在右侧上下文面板查看）');
+
+    const streamingOnlyHandoff = `${HANDOFF_START_MARKER}\n## 本轮完成\n- 提炼中`;
+    expect(stripHandoffForDisplay(streamingOnlyHandoff)).toBe('> 正在归档至 `handoff.md`…');
   });
 });

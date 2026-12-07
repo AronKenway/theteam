@@ -5,8 +5,8 @@ import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import mermaid from 'mermaid';
 import { Check, Copy } from 'lucide-react';
-import { HANDOFF_END_MARKER, HANDOFF_START_MARKER } from '@theteam/shared';
 import { openExternalPath } from '../lib/api';
+import { stripHandoffForDisplay } from '../lib/timelineMessage';
 
 function MermaidBlock({ chart }: { chart: string }) {
   const id = useId().replace(/:/g, '');
@@ -146,9 +146,7 @@ const MARKDOWN_COMPONENTS: Components = {
 
 export const RichMarkdown: React.FC<{ content: string; className?: string }> = memo(
   ({ content, className = '' }) => {
-    const cleaned = content
-      .replace(HANDOFF_START_MARKER, '\n> **已自动归档至 Handoff 交接摘要（旧版已同步至 `handoff-log.md`）**\n\n')
-      .replace(HANDOFF_END_MARKER, '\n');
+    const cleaned = stripHandoffForDisplay(content);
 
     return (
       <div className={`harness-prose min-w-0 max-w-full ${className}`}>

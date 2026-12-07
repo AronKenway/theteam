@@ -51,7 +51,7 @@ import type {
 import { dispatchNeedsConfirmation } from '@theteam/shared';
 import { daemonApi, getDaemonUrl } from '../lib/api';
 import { getProviderContextSpec } from '../lib/modelCatalog';
-import { parseTimelineMessage } from '../lib/timelineMessage';
+import { parseTimelineMessage, stripHandoffForDisplay } from '../lib/timelineMessage';
 import { AmbientAuraCanvas } from './AmbientAuraCanvas';
 import { ArtifactContextMenu, type ArtifactMenuState } from './ArtifactContextMenu';
 import { ComputeRoutingApprovalCard } from './ComputeRoutingApprovalCard';
@@ -574,7 +574,8 @@ const RunBubbleRow = memo(function RunBubbleRow({
   };
 
   const handleCopyReply = async () => {
-    const text = run.text || run.record.finalText || '';
+    const raw = run.text || run.record.finalText || '';
+    const text = stripHandoffForDisplay(raw);
     if (!text) return;
     try {
       await navigator.clipboard.writeText(text);

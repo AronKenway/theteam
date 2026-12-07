@@ -1,4 +1,9 @@
-import { BLIND_PROPOSAL_PREFIX, parseDispatchMessage } from '@theteam/shared';
+import {
+  BLIND_PROPOSAL_PREFIX,
+  HANDOFF_END_MARKER,
+  HANDOFF_START_MARKER,
+  parseDispatchMessage,
+} from '@theteam/shared';
 
 export interface ParsedTimelineMessage {
   /** True when the turn is triggered automatically by a model or orchestration follow-up (renders a centered pill). */
@@ -178,4 +183,67 @@ export function parseTimelineMessage(msg: string): ParsedTimelineMessage {
     expandLabel: '内容',
     dispatchInfo: null,
   };
+}
+
+/**
+ * Strips internal `<handoff_protocol>` blocks (`HANDOFF_START_MARKER` .. `HANDOFF_END_MARKER`)
+ * from assistant replies before displaying or copying them, so the chat timeline only shows
+ * the assistant's natural response while backend persistence (`handoff.md`) stays unaffected.
+ */
+export function stripHandoffForDisplay(content: string): string {
+  if (!content) return '';
+
+  let result = content;
+  let strippedAny = false;
+  let hasClosedHandoff = false;
+  let hasOpenHandoff = false;
+
+  while (true) {
+    const startIdx = result.indexOf(HANDOFF_START_MARKER);
+    if (startIdx === -1) break;
+    const endIdx = result.indexOf(HANDOFF_END_MARKER, startIdx + HANDOFF_START_MARKER.length);
+    if (endIdx === -1) {
+      result = result.slice(0, startIdx);
+      strippedAny = true;
+      hasOpenHandoff = true;
+      break;
+    }
+    const before = result.slice(0, startIdx).trimEnd();
+    const after = result.slice(endIdx + HANDOFF_END_MARKER.length).trimStart();
+    result = before && after ? `${before}\n\n${after}` : before || after;
+    strippedAny = true;
+    hasClosedHandoff = true;
+  }
+
+  // While streaming, prevent partial marker fragments (e.g. "<!-- MYHARNESS_HAND") from flashing at the tail.
+  if (!hasOpenHandoff) {
+    const minPrefixLen = 6; // "<!-- M"
+    for (let len = HANDOFF_START_MARKER.length - 1; len >= minPrefixLen; len--) {
+      if (result.endsWith(HANDOFF_START_MARKER.slice(0, len))) {
+        result = result.slice(0, result.length - len);
+        strippedAny = true;
+        hasOpenHandoff = true;
+        break;
+      }
+    }
+  }
+
+  if (!strippedAny) {
+    return content;
+  }
+
+  // Trim trailing whitespace and any standalone horizontal rule emitted purely before the hidden handoff tail.
+  result = result
+    .trimEnd()
+    .replace(/(?:\r?\n){2,}[ \t]*(?:---+|\*\*\*+|___+)[ \t]*$/, '')
+    .trimEnd();
+
+  if (result.trim().length > 0) {
+    return result;
+  }
+
+  if (hasClosedHandoff) {
+    return '> 已归档至 `handoff.md`（可在右侧上下文面板查看）';
+  }
+  return '> 正在归档至 `handoff.md`…';
 }
