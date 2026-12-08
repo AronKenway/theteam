@@ -2,6 +2,9 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Archive,
   ArchiveRestore,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpToLine,
   ChevronDown,
   ChevronRight,
   CloudDownload,
@@ -16,7 +19,10 @@ import {
   MessageSquare,
   PanelRight,
   Pencil,
+  Pin,
+  PinOff,
   Plus,
+  RotateCcw,
   Server,
   Settings,
   Sparkles,
@@ -84,6 +90,33 @@ type RightTab = 'context' | 'artifacts';
 
 function isSameArtifact(a: ArtifactItem, b: ArtifactItem): boolean {
   return a.id === b.id || a.localPath.toLowerCase() === b.localPath.toLowerCase();
+}
+
+function formatSidebarTime(iso?: string): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const isToday =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (isToday) {
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+  if (d.getFullYear() === now.getFullYear()) {
+    return `${pad(d.getMonth() + 1)}/${pad(d.getDate())}`;
+  }
+  return `${String(d.getFullYear()).slice(-2)}/${pad(d.getMonth() + 1)}/${pad(d.getDate())}`;
+}
+
+function formatFullDateTime(iso?: string): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
 /**
@@ -1268,6 +1301,62 @@ export function App() {
     await refreshTrashedTasks();
   };
 
+  const handleMoveWorkspace = async (wsId: string, dir: 'up' | 'down' | 'top') => {
+    const idx = workspaces.findIndex((w) => w.id === wsId);
+    if (idx === -1) return;
+    const next = [...workspaces];
+    if (dir === 'top') {
+      if (idx === 0) return;
+      const [item] = next.splice(idx, 1);
+      next.unshift(item);
+    } else if (dir === 'up') {
+      if (idx === 0) return;
+      [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+    } else {
+      if (idx >= next.length - 1) return;
+      [next[idx + 1], next[idx]] = [next[idx], next[idx + 1]];
+    }
+    setWorkspaces(next);
+    const res = await daemonApi.reorderWorkspaces({ orderedIds: next.map((w) => w.id) });
+    setWorkspaces(res.workspaces);
+  };
+
+  const handleResetWorkspaceOrder = async () => {
+    const res = await daemonApi.reorderWorkspaces({ reset: true });
+    setWorkspaces(res.workspaces);
+  };
+
+  const handleTogglePinTask = async (wsId: string, task: TaskState) => {
+    await daemonApi.updateTask(task.id, { pinned: !task.pinned });
+    const { tasks: nextTasks } = await daemonApi.listTasks(wsId);
+    setTasksByWorkspace((prev) => ({ ...prev, [wsId]: nextTasks }));
+  };
+
+  const handleMoveTask = async (wsId: string, task: TaskState, dir: 'up' | 'down') => {
+    const allTasks = tasksByWorkspace[wsId] ?? [];
+    const sameGroup = allTasks.filter(
+      (t) => t.status === task.status && Boolean(t.pinned) === Boolean(task.pinned),
+    );
+    const groupIdx = sameGroup.findIndex((t) => t.id === task.id);
+    if (groupIdx === -1) return;
+    const targetIdx = dir === 'up' ? groupIdx - 1 : groupIdx + 1;
+    if (targetIdx < 0 || targetIdx >= sameGroup.length) return;
+
+    const reorderedGroup = [...sameGroup];
+    [reorderedGroup[groupIdx], reorderedGroup[targetIdx]] = [
+      reorderedGroup[targetIdx],
+      reorderedGroup[groupIdx],
+    ];
+
+    const res = await daemonApi.reorderTasks(wsId, { orderedIds: reorderedGroup.map((t) => t.id) });
+    setTasksByWorkspace((prev) => ({ ...prev, [wsId]: res.tasks }));
+  };
+
+  const handleResetTaskOrder = async (wsId: string) => {
+    const res = await daemonApi.reorderTasks(wsId, { reset: true });
+    setTasksByWorkspace((prev) => ({ ...prev, [wsId]: res.tasks }));
+  };
+
   const handleToggleArchiveTask = async (wsId: string, task: TaskState) => {
     const nextStatus = task.status === 'archived' ? 'active' : 'archived';
     await daemonApi.updateTask(task.id, { status: nextStatus });
@@ -1912,8 +2001,8 @@ export function App() {
                       onContextMenu={(e) => {
                         e.preventDefault();
                         e.stopPropagation();
-                        const menuW = 200;
-                        const menuH = 160;
+                        const menuW = 208;
+                        const menuH = 260;
                         const x = Math.min(e.clientX, window.innerWidth - menuW - 12);
                         const y = Math.min(e.clientY, window.innerHeight - menuH - 12);
                         setWorkspaceContextMenu({
@@ -2068,13 +2157,13 @@ export function App() {
                             onContextMenu={(e) => {
                               e.preventDefault();
                               e.stopPropagation();
-                              const menuW = 200;
-                              const menuH = 210;
+                              const menuW = 216;
+                              const menuH = 340;
                               const x = Math.min(e.clientX, window.innerWidth - menuW - 12);
                               const y = Math.min(e.clientY, window.innerHeight - menuH - 12);
                               setTaskContextMenu({ x: Math.max(8, x), y: Math.max(8, y), wsId: ws.id, task: t });
                             }}
-                            title="右键可归档、移动或删除对话"
+                            title={`${t.pinned ? '已置顶 · ' : ''}最后更新：${formatFullDateTime(t.updatedAt) || '未知'}\n右键可置顶、调整顺序、归档、移动或删除`}
                             className={`group/task flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-[13px] transition ${
                               active
                                 ? 'prism-nav-active font-medium text-[var(--text-primary)]'
@@ -2109,6 +2198,8 @@ export function App() {
                                 >
                                   {t.status === 'archived' ? (
                                     <Archive className="h-3 w-3 shrink-0 opacity-60" />
+                                  ) : t.pinned ? (
+                                    <Pin className="h-3 w-3 shrink-0 text-amber-400" />
                                   ) : isResearchEnabled && t.nodeId ? (
                                     <GitBranch className="h-3 w-3 shrink-0 text-[var(--accent)] opacity-85" />
                                   ) : (
@@ -2116,7 +2207,10 @@ export function App() {
                                   )}
                                   <span className="truncate">{t.title}</span>
                                 </button>
-                                <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition group-hover/task:opacity-100">
+                                <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]/75 group-hover/task:hidden">
+                                  {formatSidebarTime(t.updatedAt)}
+                                </span>
+                                <div className="hidden shrink-0 items-center gap-0.5 group-hover/task:flex">
                                   <button
                                     type="button"
                                     onClick={() => {
@@ -2939,8 +3033,19 @@ export function App() {
         onClearLoginBanner={() => setVpsClaudeLogin(null)}
       />
 
-      {/* Right-Click Context Menu for Conversations (Archive / Move / Rename / Delete) */}
-      {taskContextMenu && (
+      {/* Right-Click Context Menu for Conversations (Pin / Reorder / Rename / Archive / Move / Delete) */}
+      {taskContextMenu && (() => {
+        const wsTaskList = tasksByWorkspace[taskContextMenu.wsId] ?? [];
+        const peerGroup = wsTaskList.filter(
+          (item) =>
+            item.status === taskContextMenu.task.status &&
+            Boolean(item.pinned) === Boolean(taskContextMenu.task.pinned),
+        );
+        const peerIdx = peerGroup.findIndex((item) => item.id === taskContextMenu.task.id);
+        const canMoveUp = peerIdx > 0;
+        const canMoveDown = peerIdx >= 0 && peerIdx < peerGroup.length - 1;
+        const hasManualTaskOrder = wsTaskList.some((item) => item.sortOrder !== undefined);
+        return (
         <>
           <div
             className="fixed inset-0 z-50"
@@ -2954,40 +3059,110 @@ export function App() {
             style={{ left: taskContextMenu.x, top: taskContextMenu.y }}
             className="prism-popover animate-prism-pop fixed z-50 w-52 rounded-xl p-1.5 text-xs text-[var(--text-primary)]"
           >
-            <button
-              type="button"
-              onClick={() => {
-                setRenamingTaskId(taskContextMenu.task.id);
-                setRenameDraft(taskContextMenu.task.title);
-                setTaskContextMenu(null);
-              }}
-              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition hover:bg-[var(--bg-hover)]"
-            >
-              <Pencil className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-              <span>重命名对话</span>
-            </button>
+            {taskContextMenu.task.status !== 'archived' && (
+              <button
+                type="button"
+                onClick={() => {
+                  const { wsId, task } = taskContextMenu;
+                  setTaskContextMenu(null);
+                  void handleTogglePinTask(wsId, task);
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition hover:bg-[var(--bg-hover)]"
+              >
+                {taskContextMenu.task.pinned ? (
+                  <>
+                    <PinOff className="h-3.5 w-3.5 text-amber-400" />
+                    <span>取消置顶</span>
+                  </>
+                ) : (
+                  <>
+                    <Pin className="h-3.5 w-3.5 text-amber-400" />
+                    <span>置顶对话</span>
+                  </>
+                )}
+              </button>
+            )}
 
-            <button
-              type="button"
-              onClick={() => {
-                const { wsId, task } = taskContextMenu;
-                setTaskContextMenu(null);
-                void handleToggleArchiveTask(wsId, task);
-              }}
-              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition hover:bg-[var(--bg-hover)]"
-            >
-              {taskContextMenu.task.status === 'archived' ? (
-                <>
-                  <ArchiveRestore className="h-3.5 w-3.5 text-[var(--accent)]" />
-                  <span>取消归档</span>
-                </>
-              ) : (
-                <>
-                  <Archive className="h-3.5 w-3.5 text-[var(--accent)]" />
-                  <span>归档对话</span>
-                </>
-              )}
-            </button>
+            <div className="flex items-center gap-1 px-1 py-0.5">
+              <button
+                type="button"
+                disabled={!canMoveUp}
+                onClick={() => {
+                  const { wsId, task } = taskContextMenu;
+                  setTaskContextMenu(null);
+                  void handleMoveTask(wsId, task, 'up');
+                }}
+                className="flex flex-1 items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-xs transition hover:bg-[var(--bg-hover)] disabled:opacity-35 disabled:hover:bg-transparent"
+              >
+                <ArrowUp className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                <span>上移</span>
+              </button>
+              <button
+                type="button"
+                disabled={!canMoveDown}
+                onClick={() => {
+                  const { wsId, task } = taskContextMenu;
+                  setTaskContextMenu(null);
+                  void handleMoveTask(wsId, task, 'down');
+                }}
+                className="flex flex-1 items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-xs transition hover:bg-[var(--bg-hover)] disabled:opacity-35 disabled:hover:bg-transparent"
+              >
+                <ArrowDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                <span>下移</span>
+              </button>
+            </div>
+
+            {hasManualTaskOrder && (
+              <button
+                type="button"
+                onClick={() => {
+                  const { wsId } = taskContextMenu;
+                  setTaskContextMenu(null);
+                  void handleResetTaskOrder(wsId);
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11px] text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <RotateCcw className="h-3 w-3" />
+                <span>恢复按时间排序</span>
+              </button>
+            )}
+
+            <div className="my-1 border-t border-[var(--border-subtle)] pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setRenamingTaskId(taskContextMenu.task.id);
+                  setRenameDraft(taskContextMenu.task.title);
+                  setTaskContextMenu(null);
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition hover:bg-[var(--bg-hover)]"
+              >
+                <Pencil className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                <span>重命名对话</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const { wsId, task } = taskContextMenu;
+                  setTaskContextMenu(null);
+                  void handleToggleArchiveTask(wsId, task);
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition hover:bg-[var(--bg-hover)]"
+              >
+                {taskContextMenu.task.status === 'archived' ? (
+                  <>
+                    <ArchiveRestore className="h-3.5 w-3.5 text-[var(--accent)]" />
+                    <span>取消归档</span>
+                  </>
+                ) : (
+                  <>
+                    <Archive className="h-3.5 w-3.5 text-[var(--accent)]" />
+                    <span>归档对话</span>
+                  </>
+                )}
+              </button>
+            </div>
 
             {/* Move to another project */}
             <div className="my-1 border-t border-[var(--border-subtle)] pt-1">
@@ -3122,12 +3297,17 @@ export function App() {
             </div>
           </div>
         </>
-      )}
+        );
+      })()}
 
-      {/* Workspace Right-Click Context Menu (Enable/Disable Research Mode) */}
+      {/* Workspace Right-Click Context Menu (Reorder / Rename / Research Mode) */}
       {workspaceContextMenu && (() => {
         const ws = workspaceContextMenu.workspace;
         const enabled = researchGraphs[ws.id]?.enabled ?? Boolean(ws.researchEnabled);
+        const wsIdx = workspaces.findIndex((item) => item.id === ws.id);
+        const canMoveWsUp = wsIdx > 0;
+        const canMoveWsDown = wsIdx >= 0 && wsIdx < workspaces.length - 1;
+        const hasManualWsOrder = workspaces.some((item) => item.sortOrder !== undefined);
         return (
           <>
             <div
@@ -3142,43 +3322,97 @@ export function App() {
               style={{ left: workspaceContextMenu.x, top: workspaceContextMenu.y }}
               className="prism-popover animate-prism-pop fixed z-50 w-52 rounded-xl p-1.5 text-xs text-[var(--text-primary)]"
             >
-              <button
-                type="button"
-                onClick={() => {
-                  setWorkspaceContextMenu(null);
-                  handleStartRenameWorkspace(ws);
-                }}
-                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition hover:bg-[var(--bg-hover)]"
-              >
-                <Pencil className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                <span>重命名项目</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setWorkspaceContextMenu(null);
-                  void handleToggleResearchMode(ws);
-                }}
-                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition hover:bg-[var(--bg-hover)]"
-              >
-                <GitBranch className="h-3.5 w-3.5 text-[var(--accent)]" />
-                <span>{enabled ? '关闭研究模式' : '开启研究模式'}</span>
-              </button>
-              {enabled && (
+              <div className="flex items-center gap-1 px-1 py-0.5">
+                <button
+                  type="button"
+                  disabled={!canMoveWsUp}
+                  onClick={() => {
+                    setWorkspaceContextMenu(null);
+                    void handleMoveWorkspace(ws.id, 'up');
+                  }}
+                  className="flex flex-1 items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-xs transition hover:bg-[var(--bg-hover)] disabled:opacity-35 disabled:hover:bg-transparent"
+                >
+                  <ArrowUp className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  <span>上移</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!canMoveWsDown}
+                  onClick={() => {
+                    setWorkspaceContextMenu(null);
+                    void handleMoveWorkspace(ws.id, 'down');
+                  }}
+                  className="flex flex-1 items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-xs transition hover:bg-[var(--bg-hover)] disabled:opacity-35 disabled:hover:bg-transparent"
+                >
+                  <ArrowDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  <span>下移</span>
+                </button>
+              </div>
+              {canMoveWsUp && (
                 <button
                   type="button"
                   onClick={() => {
                     setWorkspaceContextMenu(null);
-                    setActiveWorkspaceId(ws.id);
-                    setResearchViews((prev) => ({ ...prev, [ws.id]: 'research' }));
-                    setResearchCanvasOpen(true);
+                    void handleMoveWorkspace(ws.id, 'top');
                   }}
                   className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition hover:bg-[var(--bg-hover)]"
                 >
-                  <Sparkles className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                  <span>打开研究流程图</span>
+                  <ArrowUpToLine className="h-3.5 w-3.5 text-amber-400" />
+                  <span>移至最前</span>
                 </button>
               )}
+              {hasManualWsOrder && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWorkspaceContextMenu(null);
+                    void handleResetWorkspaceOrder();
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11px] text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  <span>恢复默认排序</span>
+                </button>
+              )}
+              <div className="my-1 border-t border-[var(--border-subtle)] pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWorkspaceContextMenu(null);
+                    handleStartRenameWorkspace(ws);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition hover:bg-[var(--bg-hover)]"
+                >
+                  <Pencil className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  <span>重命名项目</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWorkspaceContextMenu(null);
+                    void handleToggleResearchMode(ws);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition hover:bg-[var(--bg-hover)]"
+                >
+                  <GitBranch className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  <span>{enabled ? '关闭研究模式' : '开启研究模式'}</span>
+                </button>
+                {enabled && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWorkspaceContextMenu(null);
+                      setActiveWorkspaceId(ws.id);
+                      setResearchViews((prev) => ({ ...prev, [ws.id]: 'research' }));
+                      setResearchCanvasOpen(true);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition hover:bg-[var(--bg-hover)]"
+                  >
+                    <Sparkles className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                    <span>打开研究流程图</span>
+                  </button>
+                )}
+              </div>
             </div>
           </>
         );

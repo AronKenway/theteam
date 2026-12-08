@@ -495,6 +495,13 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         const workspace = orchestrator.store.createWorkspace(body);
         return sendJson(res, 201, { workspace });
       }
+      if (method === 'POST' && pathname === '/api/workspaces/reorder') {
+        const body = await readJsonBody<{ orderedIds?: string[]; reset?: boolean }>(req);
+        const workspaces = body.reset
+          ? orchestrator.store.resetWorkspaceOrder()
+          : orchestrator.store.reorderWorkspaces(Array.isArray(body.orderedIds) ? body.orderedIds.map(String) : []);
+        return sendJson(res, 200, { workspaces });
+      }
       const wsMatch = pathname.match(/^\/api\/workspaces\/([^/]+)$/);
       if (method === 'PATCH' && wsMatch) {
         const body = await readJsonBody<UpdateWorkspaceInput>(req);
@@ -633,6 +640,15 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
       }
 
       // Tasks
+      const wsTasksReorderMatch = pathname.match(/^\/api\/workspaces\/([^/]+)\/tasks\/reorder$/);
+      if (method === 'POST' && wsTasksReorderMatch) {
+        const wsId = decodeURIComponent(wsTasksReorderMatch[1]);
+        const body = await readJsonBody<{ orderedIds?: string[]; reset?: boolean }>(req);
+        const tasks = body.reset
+          ? orchestrator.store.resetTaskOrder(wsId)
+          : orchestrator.store.reorderTasks(wsId, Array.isArray(body.orderedIds) ? body.orderedIds.map(String) : []);
+        return sendJson(res, 200, { tasks });
+      }
       const wsTasksMatch = pathname.match(/^\/api\/workspaces\/([^/]+)\/tasks$/);
       if (method === 'GET' && wsTasksMatch) {
         return sendJson(res, 200, { tasks: orchestrator.store.listTasks(decodeURIComponent(wsTasksMatch[1])) });
@@ -668,6 +684,7 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         const body = await readJsonBody<{
           title?: string;
           status?: 'active' | 'archived';
+          pinned?: boolean;
           workspaceId?: string;
           nodeId?: string | null;
         }>(req);
@@ -678,6 +695,9 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         }
         if (body.status === 'active' || body.status === 'archived') {
           task = orchestrator.store.setTaskStatus(taskId, body.status);
+        }
+        if (typeof body.pinned === 'boolean') {
+          task = orchestrator.store.setTaskPinned(taskId, body.pinned);
         }
         if (body.workspaceId && body.workspaceId !== task?.workspaceId) {
           task = orchestrator.store.moveTaskToWorkspace(taskId, body.workspaceId);

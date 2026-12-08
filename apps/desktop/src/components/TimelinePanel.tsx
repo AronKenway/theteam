@@ -396,7 +396,31 @@ function formatTime(iso?: string): string {
   if (!iso) return '';
   try {
     const d = new Date(iso);
-    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    if (Number.isNaN(d.getTime())) return '';
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const hhmm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    const isToday =
+      d.getFullYear() === now.getFullYear() &&
+      d.getMonth() === now.getMonth() &&
+      d.getDate() === now.getDate();
+    if (isToday) return hhmm;
+    if (d.getFullYear() === now.getFullYear()) {
+      return `${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${hhmm}`;
+    }
+    return `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${hhmm}`;
+  } catch {
+    return '';
+  }
+}
+
+function formatFullTimestamp(iso?: string): string {
+  if (!iso) return '';
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   } catch {
     return '';
   }
@@ -602,7 +626,12 @@ const RunBubbleRow = memo(function RunBubbleRow({
                 已确认
               </span>
             )}
-            <span className="text-[10px] text-[var(--text-muted)]">{formatTime(run.record.startedAt)}</span>
+            <span
+              title={formatFullTimestamp(run.record.startedAt)}
+              className="text-[10px] text-[var(--text-muted)]"
+            >
+              {formatTime(run.record.startedAt)}
+            </span>
           </div>
           {fullSystemPromptBody && peerQuestionPreview && (
             <div className="flex max-w-2xl flex-col items-center">
@@ -626,7 +655,7 @@ const RunBubbleRow = memo(function RunBubbleRow({
         <div className="group/user flex items-start justify-end gap-3">
           <div className={`flex flex-col items-end ${editing ? 'w-[84%]' : 'max-w-[82%]'}`}>
             <div className="mb-1 flex flex-wrap items-center justify-end gap-1.5 text-[11px] text-[var(--text-muted)]">
-              <span>{formatTime(run.record.startedAt)}</span>
+              <span title={formatFullTimestamp(run.record.startedAt)}>{formatTime(run.record.startedAt)}</span>
               {userCollabBadge && (
                 <span className="inline-flex items-center gap-1 rounded-full border border-[#9B72CB]/35 bg-[#9B72CB]/14 px-2 py-0.2 text-[10px] font-medium text-[#C5A5F5]">
                   <EyeOff className="h-2.5 w-2.5 shrink-0" />
@@ -825,6 +854,18 @@ const RunBubbleRow = memo(function RunBubbleRow({
             <span className="font-mono text-[10px] text-[var(--text-muted)]">
               {PERMISSION_LABEL[run.record.permission]}
             </span>
+            {(run.record.finishedAt || run.record.startedAt) && (
+              <span
+                title={
+                  run.record.finishedAt && run.record.startedAt
+                    ? `开始于 ${formatFullTimestamp(run.record.startedAt)} · 完成于 ${formatFullTimestamp(run.record.finishedAt)}`
+                    : formatFullTimestamp(run.record.finishedAt || run.record.startedAt)
+                }
+                className="font-mono text-[10px] text-[var(--text-muted)]"
+              >
+                {formatTime(run.record.finishedAt || run.record.startedAt)}
+              </span>
+            )}
             {run.handoffUpdated && (
               <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-0.2 text-[10px] font-medium text-emerald-400">
                 <CheckCircle2 className="h-3 w-3" />

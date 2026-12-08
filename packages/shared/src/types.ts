@@ -44,6 +44,8 @@ export interface WorkspaceConfig {
   vpsProfileId?: string;
   /** Research DAG mode (opt-in). Linear projects keep this false and behave exactly as before. */
   researchEnabled?: boolean;
+  /** Optional manual display order in sidebar (lower appears first). */
+  sortOrder?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -121,6 +123,10 @@ export interface TaskState {
   providerSessions: Partial<Record<ProviderId, string>>;
   /** Research DAG node this conversation belongs to (null/undefined for linear tasks). */
   nodeId?: string;
+  /** Pinned conversations stay anchored at the top of their project regardless of message recency. */
+  pinned?: boolean;
+  /** Optional manual display order within pinned / unpinned sections (lower appears first). */
+  sortOrder?: number;
   deletedAt?: string;
   createdAt: string;
   updatedAt: string;

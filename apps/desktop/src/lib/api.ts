@@ -342,6 +342,11 @@ export const daemonApi = {
 
   // Workspaces
   listWorkspaces: () => apiFetch<{ workspaces: WorkspaceConfig[] }>('/api/workspaces'),
+  reorderWorkspaces: (body: { orderedIds?: string[]; reset?: boolean }) =>
+    apiFetch<{ workspaces: WorkspaceConfig[] }>('/api/workspaces/reorder', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   createWorkspace: (input: CreateWorkspaceInput) =>
     apiFetch<{ workspace: WorkspaceConfig }>('/api/workspaces', {
       method: 'POST',
@@ -377,6 +382,11 @@ export const daemonApi = {
   // Tasks
   listTasks: (workspaceId: string) =>
     apiFetch<{ tasks: TaskState[] }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/tasks`),
+  reorderTasks: (workspaceId: string, body: { orderedIds?: string[]; reset?: boolean }) =>
+    apiFetch<{ tasks: TaskState[] }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/tasks/reorder`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   createTask: (workspaceId: string, input: CreateTaskInput) =>
     apiFetch<{ task: TaskState }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/tasks`, {
       method: 'POST',
@@ -384,7 +394,7 @@ export const daemonApi = {
     }),
   updateTask: (
     taskId: string,
-    patch: { title?: string; status?: 'active' | 'archived'; workspaceId?: string },
+    patch: { title?: string; status?: 'active' | 'archived'; pinned?: boolean; workspaceId?: string },
   ) =>
     apiFetch<{ task: TaskState }>(`/api/tasks/${encodeURIComponent(taskId)}`, {
       method: 'PATCH',

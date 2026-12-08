@@ -251,6 +251,9 @@ export class HarnessStore {
     if (!wsCols.some((c) => c.name === 'research_enabled')) {
       this.db.exec('ALTER TABLE workspaces ADD COLUMN research_enabled INTEGER NOT NULL DEFAULT 0');
     }
+    if (!wsCols.some((c) => c.name === 'sort_order')) {
+      this.db.exec('ALTER TABLE workspaces ADD COLUMN sort_order INTEGER');
+    }
     const taskCols = this.db.prepare('PRAGMA table_info(tasks)').all() as Array<{ name: string }>;
     if (!taskCols.some((c) => c.name === 'node_id')) {
       this.db.exec('ALTER TABLE tasks ADD COLUMN node_id TEXT');
@@ -260,6 +263,12 @@ export class HarnessStore {
     }
     if (!taskCols.some((c) => c.name === 'deleted_at')) {
       this.db.exec('ALTER TABLE tasks ADD COLUMN deleted_at TEXT');
+    }
+    if (!taskCols.some((c) => c.name === 'pinned')) {
+      this.db.exec('ALTER TABLE tasks ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!taskCols.some((c) => c.name === 'sort_order')) {
+      this.db.exec('ALTER TABLE tasks ADD COLUMN sort_order INTEGER');
     }
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS research_stages (
@@ -674,8 +683,43 @@ export class HarnessStore {
   // ---- Workspaces ----
 
   listWorkspaces(): WorkspaceConfig[] {
-    const rows = this.db.prepare('SELECT * FROM workspaces ORDER BY updated_at DESC').all() as Record<string, unknown>[];
+    const rows = this.db
+      .prepare(
+        'SELECT * FROM workspaces ORDER BY CASE WHEN sort_order IS NULL THEN 1 ELSE 0 END ASC, sort_order ASC, updated_at DESC',
+      )
+      .all() as Record<string, unknown>[];
     return rows.map(rowToWorkspace);
+  }
+
+  reorderWorkspaces(orderedIds: string[]): WorkspaceConfig[] {
+    const existing = this.listWorkspaces();
+    const existingIds = new Set(existing.map((w) => w.id));
+    const seen = new Set<string>();
+    const finalOrder: string[] = [];
+    for (const id of orderedIds) {
+      if (existingIds.has(id) && !seen.has(id)) {
+        seen.add(id);
+        finalOrder.push(id);
+      }
+    }
+    for (const w of existing) {
+      if (!seen.has(w.id)) finalOrder.push(w.id);
+    }
+    const stmt = this.db.prepare('UPDATE workspaces SET sort_order = ? WHERE id = ?');
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      finalOrder.forEach((id, idx) => stmt.run(idx, id));
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return this.listWorkspaces();
+  }
+
+  resetWorkspaceOrder(): WorkspaceConfig[] {
+    this.db.prepare('UPDATE workspaces SET sort_order = NULL').run();
+    return this.listWorkspaces();
   }
 
   getWorkspace(id: string): WorkspaceConfig | null {
@@ -694,12 +738,20 @@ export class HarnessStore {
     const rootPath = path.resolve(input.rootPath);
     const storageMode: StorageMode = input.storageMode ?? 'external';
 
+    const minOrderRow = this.db
+      .prepare('SELECT MIN(sort_order) AS min_order FROM workspaces WHERE sort_order IS NOT NULL')
+      .get() as { min_order: number | null } | undefined;
+    const nextOrder =
+      minOrderRow && minOrderRow.min_order !== null && minOrderRow.min_order !== undefined
+        ? Number(minOrderRow.min_order) - 1
+        : null;
+
     this.db
       .prepare(
-        `INSERT INTO workspaces (id, name, root_path, storage_mode, vps_profile_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO workspaces (id, name, root_path, storage_mode, vps_profile_id, sort_order, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(id, input.name, rootPath, storageMode, input.vpsProfileId ?? null, now, now);
+      .run(id, input.name, rootPath, storageMode, input.vpsProfileId ?? null, nextOrder, now, now);
 
     const ws = this.getWorkspace(id)!;
     this.ensureWorkspaceMetaDir(ws);
@@ -1032,7 +1084,14 @@ export class HarnessStore {
 
   listTasks(workspaceId: string): TaskState[] {
     const rows = this.db
-      .prepare("SELECT * FROM tasks WHERE workspace_id = ? AND status != 'trashed' ORDER BY updated_at DESC")
+      .prepare(
+        `SELECT * FROM tasks
+         WHERE workspace_id = ? AND status != 'trashed'
+         ORDER BY pinned DESC,
+                  CASE WHEN sort_order IS NULL THEN 1 ELSE 0 END ASC,
+                  sort_order ASC,
+                  updated_at DESC`,
+      )
       .all(workspaceId) as Record<string, unknown>[];
     return rows.map(rowToTask);
   }
@@ -1088,12 +1147,23 @@ export class HarnessStore {
       'utf8',
     );
 
+    const minOrderRow = this.db
+      .prepare(
+        `SELECT MIN(sort_order) AS min_order FROM tasks
+         WHERE workspace_id = ? AND status = 'active' AND pinned = 0 AND sort_order IS NOT NULL`,
+      )
+      .get(workspaceId) as { min_order: number | null } | undefined;
+    const nextOrder =
+      minOrderRow && minOrderRow.min_order !== null && minOrderRow.min_order !== undefined
+        ? Number(minOrderRow.min_order) - 1
+        : null;
+
     this.db
       .prepare(
-        `INSERT INTO tasks (id, workspace_id, title, status, spec_path, memory_path, handoff_path, provider_sessions, created_at, updated_at)
-         VALUES (?, ?, ?, 'active', ?, ?, ?, '{}', ?, ?)`,
+        `INSERT INTO tasks (id, workspace_id, title, status, spec_path, memory_path, handoff_path, provider_sessions, pinned, sort_order, created_at, updated_at)
+         VALUES (?, ?, ?, 'active', ?, ?, ?, '{}', 0, ?, ?, ?)`,
       )
-      .run(id, workspaceId, title, specPath, memoryPath, handoffPath, now, now);
+      .run(id, workspaceId, title, specPath, memoryPath, handoffPath, nextOrder, now, now);
 
     return this.getTask(id)!;
   }
@@ -1176,6 +1246,51 @@ export class HarnessStore {
       .prepare('UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?')
       .run(status, new Date().toISOString(), taskId);
     return this.getTask(taskId);
+  }
+
+  setTaskPinned(taskId: string, pinned: boolean): TaskState | null {
+    const task = this.getTask(taskId);
+    if (!task) return null;
+    const pinnedInt = pinned ? 1 : 0;
+    const minRow = this.db
+      .prepare(
+        `SELECT MIN(sort_order) AS min_order FROM tasks
+         WHERE workspace_id = ? AND status = ? AND pinned = ? AND sort_order IS NOT NULL`,
+      )
+      .get(task.workspaceId, task.status, pinnedInt) as { min_order: number | null } | undefined;
+    const nextOrder =
+      minRow && minRow.min_order !== null && minRow.min_order !== undefined
+        ? Number(minRow.min_order) - 1
+        : null;
+    this.db
+      .prepare('UPDATE tasks SET pinned = ?, sort_order = ? WHERE id = ?')
+      .run(pinnedInt, nextOrder, taskId);
+    return this.getTask(taskId);
+  }
+
+  reorderTasks(workspaceId: string, orderedIds: string[]): TaskState[] {
+    const existing = this.listTasks(workspaceId);
+    const byId = new Map(existing.map((t) => [t.id, t]));
+    const stmt = this.db.prepare('UPDATE tasks SET sort_order = ? WHERE id = ? AND workspace_id = ?');
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      let idx = 0;
+      for (const id of orderedIds) {
+        if (byId.has(id)) {
+          stmt.run(idx++, id, workspaceId);
+        }
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return this.listTasks(workspaceId);
+  }
+
+  resetTaskOrder(workspaceId: string): TaskState[] {
+    this.db.prepare('UPDATE tasks SET sort_order = NULL WHERE workspace_id = ?').run(workspaceId);
+    return this.listTasks(workspaceId);
   }
 
   moveTaskToWorkspace(taskId: string, targetWorkspaceId: string): TaskState | null {
@@ -1863,6 +1978,7 @@ function rowToWorkspace(row: Record<string, unknown>): WorkspaceConfig {
     storageMode: row.storage_mode === 'project-local' ? 'project-local' : 'external',
     vpsProfileId: row.vps_profile_id ? String(row.vps_profile_id) : undefined,
     researchEnabled: Boolean(row.research_enabled),
+    sortOrder: row.sort_order !== null && row.sort_order !== undefined ? Number(row.sort_order) : undefined,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   };
@@ -1885,6 +2001,8 @@ function rowToTask(row: Record<string, unknown>): TaskState {
     handoffPath: String(row.handoff_path),
     providerSessions,
     nodeId: row.node_id ? String(row.node_id) : undefined,
+    pinned: Boolean(row.pinned),
+    sortOrder: row.sort_order !== null && row.sort_order !== undefined ? Number(row.sort_order) : undefined,
     deletedAt: row.deleted_at ? String(row.deleted_at) : undefined,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),

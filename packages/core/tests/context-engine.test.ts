@@ -270,4 +270,47 @@ describe('ContextEngine & HarnessStore', () => {
     expect(store.listTrashedTasks()).toHaveLength(0);
     expect(fs.existsSync(path.dirname(task.specPath))).toBe(false);
   });
+
+  it('persists manual project order, conversation pinning, and conversation ordering across updates', () => {
+    const dataDir = makeTempDir('myharness-order-data-');
+    const repoA = makeTempDir('myharness-order-a-');
+    const repoB = makeTempDir('myharness-order-b-');
+    const repoC = makeTempDir('myharness-order-c-');
+    const store = new HarnessStore(dataDir);
+    stores.push(store);
+
+    const wsA = store.createWorkspace({ name: 'Alpha', rootPath: repoA });
+    const wsB = store.createWorkspace({ name: 'Beta', rootPath: repoB });
+    const wsC = store.createWorkspace({ name: 'Gamma', rootPath: repoC });
+
+    // Reorder projects explicitly: Beta -> Alpha -> Gamma
+    const orderedWs = store.reorderWorkspaces([wsB.id, wsA.id, wsC.id]);
+    expect(orderedWs.map((w) => w.name)).toEqual(['Beta', 'Alpha', 'Gamma']);
+    expect(store.listWorkspaces().map((w) => w.name)).toEqual(['Beta', 'Alpha', 'Gamma']);
+
+    // Conversations inside wsA: pin main chat, reorder unpinned chats, ensure pinning survives activity
+    const t1 = store.createTask(wsA.id, '调研对话');
+    const t2 = store.createTask(wsA.id, '主线讨论对话');
+    const t3 = store.createTask(wsA.id, '杂项测试');
+
+    store.setTaskPinned(t2.id, true);
+    expect(store.listTasks(wsA.id)[0].id).toBe(t2.id);
+    expect(store.listTasks(wsA.id)[0].pinned).toBe(true);
+
+    // Reorder unpinned tasks: 调研对话 before 杂项测试
+    store.reorderTasks(wsA.id, [t1.id, t3.id]);
+    expect(store.listTasks(wsA.id).map((t) => t.title)).toEqual(['主线讨论对话', '调研对话', '杂项测试']);
+
+    // Updating timestamp on an unpinned task (simulating new chat turn) does NOT break pinned or manual order
+    store.renameTask(t3.id, '杂项测试-已活跃');
+    expect(store.listTasks(wsA.id).map((t) => t.title)).toEqual(['主线讨论对话', '调研对话', '杂项测试-已活跃']);
+
+    // Newly created task slots in right below pinned tasks
+    const t4 = store.createTask(wsA.id, '新建对话');
+    expect(store.listTasks(wsA.id).map((t) => t.id)).toEqual([t2.id, t4.id, t1.id, t3.id]);
+
+    // Unpinning returns the task cleanly to unpinned section
+    store.setTaskPinned(t2.id, false);
+    expect(store.listTasks(wsA.id).every((t) => !t.pinned)).toBe(true);
+  });
 });
