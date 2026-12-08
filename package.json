@@ -3,7 +3,7 @@
   "description": "The Team (奇迹小组) — Local Multi-Model AI Agent Desktop Workbench",
   "license": "MIT",
   "private": true,
-  "version": "0.1.11",
+  "version": "0.1.12",
   "type": "module",
   "engines": {
     "node": ">=22.0.0"
