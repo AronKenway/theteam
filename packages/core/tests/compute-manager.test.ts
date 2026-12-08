@@ -43,7 +43,17 @@ describe('ComputeManager & Python Compute Agent', () => {
         port: 22,
         username: 'root',
         authMethod: 'key',
+        runAsUser: 'claudeweb',
       });
+      // Relay-only NAS profile without runAsUser must sort AFTER Claude VPS profiles even if alphabetically earlier
+      store.saveVpsProfile({
+        name: 'AAA Lab NAS Relay',
+        host: '10.0.0.6',
+        port: 2222,
+        username: 'root',
+        authMethod: 'key',
+      });
+      expect(store.listVpsProfiles().map((p) => p.name)).toEqual(['Test VPS', 'AAA Lab NAS Relay']);
 
       const n1 = store.saveComputeNode({
         name: 'Lab A4000',

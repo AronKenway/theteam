@@ -839,14 +839,14 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                   <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/60 p-3.5">
                     <div>
                       <label className="mb-1 block text-xs text-[var(--text-secondary)]">
-                        选择用于加密中继的 VPS
+                        选择用于加密中继的服务器（VPS / 校内 NAS 等 Linux SSH 中继）
                       </label>
                       <select
                         value={editingForm.vpsProfileId}
                         onChange={(e) => setEditingForm({ ...editingForm, vpsProfileId: e.target.value })}
                         className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
                       >
-                        <option value="">-- 请选择已配置的 VPS --</option>
+                        <option value="">-- 请选择已配置的 VPS / 中继服务器 --</option>
                         {vpsProfiles.map((p) => (
                           <option key={p.id} value={p.id}>
                             {p.name} ({p.host}:{p.port})

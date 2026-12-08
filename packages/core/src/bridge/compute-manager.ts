@@ -304,6 +304,7 @@ export function buildVpsRelayProvisionScript(params: {
 
   return [
     'set -e',
+    'export PATH="/usr/sbin:/sbin:/usr/local/sbin:$PATH"',
     'KEY=$(cat)',
     '[ -n "$KEY" ] || { echo "EMPTY_KEY" >&2; exit 2; }',
     `TUSER="${safeUser}"`,
@@ -352,7 +353,7 @@ export function buildVpsRelayProvisionScript(params: {
     'EOF',
     '  chmod 644 "$CONF"',
     '  if sshd -t 2>/dev/null; then',
-    '    (systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || service ssh reload 2>/dev/null || service sshd reload 2>/dev/null || true)',
+    '    (systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || service ssh reload 2>/dev/null || service sshd reload 2>/dev/null || ([ -r /run/sshd.pid ] && kill -HUP "$(cat /run/sshd.pid)" 2>/dev/null) || ([ "$(cat /proc/1/comm 2>/dev/null)" = "sshd" ] && kill -HUP 1 2>/dev/null) || true)',
     '  else',
     '    rm -f "$CONF"',
     '  fi',

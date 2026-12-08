@@ -311,7 +311,13 @@ export class HarnessStore {
   // ---- VPS Profiles ----
 
   listVpsProfiles(): VpsProfile[] {
-    const rows = this.db.prepare('SELECT * FROM vps_profiles ORDER BY name ASC').all() as Record<string, unknown>[];
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM vps_profiles
+         ORDER BY CASE WHEN run_as_user IS NOT NULL AND trim(run_as_user) != '' THEN 0 ELSE 1 END ASC,
+                  name ASC`,
+      )
+      .all() as Record<string, unknown>[];
     return rows.map(rowToVpsProfile);
   }
 
