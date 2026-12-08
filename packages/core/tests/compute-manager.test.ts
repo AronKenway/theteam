@@ -77,6 +77,8 @@ describe('ComputeManager & Python Compute Agent', () => {
       expect(provisionScript).toContain('theteam-tunnel');
       expect(provisionScript).toContain('nologin');
       expect(provisionScript).toContain('permitlisten="127.0.0.1:17921"');
+      expect(provisionScript).toContain('ClientAliveInterval 15');
+      expect(provisionScript).toContain('ClientAliveCountMax 2');
       expect(provisionScript).not.toContain('claudeweb');
 
       // Simulate provisioned tunnel key & generate universal deploy scripts
@@ -89,6 +91,12 @@ describe('ComputeManager & Python Compute Agent', () => {
       expect(bundle.vpsRelayReady).toBe(true);
       expect(bundle.windowsInstallScript).toContain('theteam-tunnel@203.0.113.10:22');
       expect(bundle.windowsInstallScript).toContain('127.0.0.1:17921');
+      const runnerB64Match = bundle.windowsInstallScript.match(
+        /WriteAllText\(\$RunnerFile,\s*\[System\.Text\.Encoding\]::UTF8\.GetString\(\[Convert\]::FromBase64String\("([^"]+)"\)\)/,
+      );
+      expect(runnerB64Match).toBeTruthy();
+      const decodedRunner = Buffer.from(runnerB64Match![1], 'base64').toString('utf8');
+      expect(decodedRunner).toContain('Test-AgentPortListening');
       expect(bundle.posixInstallScript).toContain('127.0.0.1:17921:127.0.0.1:47921');
       expect(bundle.posixInstallScript).toContain('theteam-tunnel@203.0.113.10');
       expect(bundle.posixInstallScript).toContain('compute-agent.py');
@@ -315,7 +323,7 @@ describe('ComputeManager & Python Compute Agent', () => {
       const beforeMetrics = await mgr.getNodeMetrics(node.id);
       expect(beforeMetrics.online).toBe(true);
       expect(beforeMetrics.agentVersion).toBe('1.0.0');
-      expect(beforeMetrics.bundledAgentVersion).toBe('1.1.0');
+      expect(beforeMetrics.bundledAgentVersion).toBe('1.1.1');
 
       // Launch a detached 4-second job BEFORE hot-upgrade and verify it survives the agent swap!
       const longJob = await mgr.runNodeJob(node.id, {
@@ -326,16 +334,16 @@ describe('ComputeManager & Python Compute Agent', () => {
         subdir: 'workspaces/survivor',
       });
 
-      // Perform zero-downtime hot-upgrade from v1.0.0 -> v1.1.0 via legacy-bootstrap!
+      // Perform zero-downtime hot-upgrade from v1.0.0 -> v1.1.1 via legacy-bootstrap!
       const up = await mgr.upgradeNodeAgent(node.id);
       expect(up.ok).toBe(true);
       expect(up.method).toBe('legacy-bootstrap');
       expect(up.previousVersion).toBe('1.0.0');
-      expect(up.currentVersion).toBe('1.1.0');
+      expect(up.currentVersion).toBe('1.1.1');
 
       const afterMetrics = await mgr.getNodeMetrics(node.id);
       expect(afterMetrics.online).toBe(true);
-      expect(afterMetrics.agentVersion).toBe('1.1.0');
+      expect(afterMetrics.agentVersion).toBe('1.1.1');
 
       // Wait for the adopted survivor job to finish cleanly and check its output!
       let finalStatus = 'running';
@@ -355,11 +363,11 @@ describe('ComputeManager & Python Compute Agent', () => {
       expect(second.ok).toBe(true);
       expect(second.method).toBe('already-latest');
 
-      // Force native hot-upgrade (v1.1.0 -> v1.1.0) to verify native POST /agent/upgrade path too!
+      // Force native hot-upgrade (v1.1.1 -> v1.1.1) to verify native POST /agent/upgrade path too!
       const nativeRes = await mgr.upgradeNodeAgent(node.id, true);
       expect(nativeRes.ok).toBe(true);
       expect(nativeRes.method).toBe('native');
-      expect(nativeRes.currentVersion).toBe('1.1.0');
+      expect(nativeRes.currentVersion).toBe('1.1.1');
 
       // Cleanly terminate the respawned temp agent via a tiny self-exit job so no test process lingers
       try {

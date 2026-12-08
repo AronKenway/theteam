@@ -37,7 +37,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-AGENT_VERSION = "1.1.0"
+AGENT_VERSION = "1.1.1"
 IS_WINDOWS = os.name == "nt"
 CREATE_NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
 CREATE_NEW_PROCESS_GROUP = 0x00000200 if IS_WINDOWS else 0
@@ -888,6 +888,12 @@ def make_handler(state: ComputeAgentState):
     return Handler
 
 
+class ComputeHttpServer(ThreadingHTTPServer):
+    # On Windows, SO_REUSEADDR allows two processes to bind the same port simultaneously;
+    # disable it on Windows so a second copy can never shadow a running agent.
+    allow_reuse_address = not IS_WINDOWS
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="The Team Compute Agent")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1)")
@@ -913,7 +919,7 @@ def main() -> None:
         sys.exit(2)
 
     state = ComputeAgentState(Path(args.work_root), token)
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(state))
+    server = ComputeHttpServer((args.host, args.port), make_handler(state))
     state._server = server
     print(
         json.dumps(
