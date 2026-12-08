@@ -117,6 +117,16 @@ function truncateClean(text: string, maxChars: number): string {
 const RECENT_TURNS_MAX_COUNT = 6;
 const RECENT_TURNS_MAX_TOTAL_CHARS = 18_000;
 
+const CHAT_UI_CAPABILITIES_PROMPT = [
+  '<chat_ui_capabilities>',
+  '当前对话窗口（The Team 桌面端）原生支持富媒体渲染，可在需要时直接使用（纯文字能说清时不必强行堆砌）：',
+  '- 数学公式：原生支持 KaTeX，行内公式用 `$...$`，独立公式块用 `$$...$$`（亦兼容 `\\(...\\)` / `\\[...\\]`）。',
+  '- 工作区图片内联展示：生成或分析图表/仿真结果/截图后，可直接用 `![简短图注](/workspace/相对路径.png)` 内联展示，用户可点击放大查看。',
+  '- 流程图与架构图：支持 ```mermaid 代码块自动渲染矢量图。',
+  '- 可交互演示组件：当需要参数滑块、物理/数学可视化或可点击交互案例时，可直接输出单文件自包含的 ```html-widget 代码块（支持 HTML/CSS/JS/Canvas/SVG，无需外部服务器），对话框将直接渲染为可互动画布。',
+  '</chat_ui_capabilities>',
+].join('\n');
+
 const PROVIDER_SHORT_LABEL: Record<string, string> = {
   'claude-vps': 'Claude',
   'gemini-local': 'Gemini',
@@ -466,6 +476,8 @@ export class ContextEngine {
       if (roleProtocol) {
         parts.push(roleProtocol);
       }
+
+      parts.push(CHAT_UI_CAPABILITIES_PROMPT);
 
       if (request.contextPack.renderedPromptPrefix.trim()) {
         parts.push(

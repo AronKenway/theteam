@@ -281,7 +281,7 @@ export const SideAskFloat: React.FC<SideAskFloatProps> = ({
                 <div className="whitespace-pre-wrap text-[12px]">{turn.content}</div>
               ) : turn.content ? (
                 <div className="text-[12.5px] leading-relaxed">
-                  <RichMarkdown content={turn.content} />
+                  <RichMarkdown content={turn.content} workspaceId={workspaceId} />
                 </div>
               ) : (
                 <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">

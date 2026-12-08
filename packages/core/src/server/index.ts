@@ -30,6 +30,7 @@ import type {
 
 const execFileAsync = promisify(execFile);
 import { HarnessOrchestrator } from '../runtime/orchestrator.js';
+import { VirtualPathMapper } from '../bridge/virtual-fs.js';
 import { detectArtifactFromPath } from '../runtime/artifact-detector.js';
 import {
   computeCodexDisabledMcpNames,
@@ -1112,6 +1113,32 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         const body = await readJsonBody<ResolveApprovalInput>(req);
         const ok = orchestrator.resolveApproval(decodeURIComponent(approvalResolveMatch[1]), body.decision);
         return sendJson(res, ok ? 200 : 404, { ok });
+      }
+
+      // Raw Workspace File Streaming (for inline Markdown images / HTML / SVG / PDF inside chat bubbles)
+      const wsFileRawMatch = pathname.match(/^\/api\/workspaces\/([^/]+)\/file-raw$/);
+      if (method === 'GET' && wsFileRawMatch) {
+        const wsId = decodeURIComponent(wsFileRawMatch[1]);
+        const ws = orchestrator.store.getWorkspace(wsId);
+        if (!ws) return sendJson(res, 404, { error: 'Workspace not found' });
+        const rawPathParam = (url.searchParams.get('path') || '').trim();
+        if (!rawPathParam) return sendJson(res, 400, { error: 'Missing path query parameter' });
+        let normalizedParam = rawPathParam;
+        if (/^file:\/\//i.test(normalizedParam)) {
+          normalizedParam = decodeURIComponent(normalizedParam.replace(/^file:\/\/\/?/i, ''));
+        }
+        const mapper = new VirtualPathMapper(ws.rootPath);
+        let hostPath: string;
+        try {
+          hostPath = mapper.toHostPath(normalizedParam);
+        } catch {
+          return sendJson(res, 403, { error: 'Path escapes workspace sandbox' });
+        }
+        if (!fs.existsSync(hostPath) || !fs.statSync(hostPath).isFile()) {
+          return sendJson(res, 404, { error: 'Workspace file not found' });
+        }
+        const mimeType = guessMimeFromExt(path.extname(hostPath).toLowerCase());
+        return streamFileWithRange(req, res, hostPath, mimeType);
       }
 
       // Raw Artifact Streaming (supports video Range requests, HTML, PDF, images)

@@ -975,10 +975,10 @@ const RunBubbleRow = memo(function RunBubbleRow({
               </div>
             )}
 
-            {/* Bubble Text Content (Markdown + KaTeX + Mermaid) — tagged for Side-Ask text selection */}
+            {/* Bubble Text Content (Markdown + KaTeX + Mermaid + Inline Images + Interactive Widgets) */}
             {run.text ? (
               <div data-side-ask-provider={run.record.provider}>
-                <RichMarkdown content={run.text} />
+                <RichMarkdown content={run.text} workspaceId={run.record.workspaceId} />
               </div>
             ) : null}
 

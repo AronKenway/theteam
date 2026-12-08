@@ -313,7 +313,7 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
 
               {selectedArtifact.kind === 'markdown' && (
                 <div className="mx-auto max-w-3xl p-6">
-                  <RichMarkdown content={mdContent} />
+                  <RichMarkdown content={mdContent} workspaceId={workspace.id} />
                 </div>
               )}
 

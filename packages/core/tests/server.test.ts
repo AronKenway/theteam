@@ -114,5 +114,17 @@ describe('Daemon HTTP + WebSocket Server', () => {
     const rawResp = await fetch(`${daemon.url}/api/artifacts/${artifacts[0].id}/raw?workspaceId=${workspace.id}`);
     expect(rawResp.status).toBe(200);
     expect(await rawResp.text()).toContain('Demo Slides');
+
+    // Direct workspace file-raw endpoint for inline Markdown images/HTML + sandbox guard
+    const wsRawResp = await fetch(
+      `${daemon.url}/api/workspaces/${workspace.id}/file-raw?path=${encodeURIComponent('/workspace/slides.html')}`,
+    );
+    expect(wsRawResp.status).toBe(200);
+    expect(await wsRawResp.text()).toContain('Demo Slides');
+
+    const escapeResp = await fetch(
+      `${daemon.url}/api/workspaces/${workspace.id}/file-raw?path=${encodeURIComponent('../../escape.txt')}`,
+    );
+    expect(escapeResp.status).toBe(403);
   }, 20_000);
 });

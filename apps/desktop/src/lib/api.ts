@@ -61,6 +61,10 @@ const DEFAULT_DAEMON_URL = 'http://127.0.0.1:47821';
 
 let cachedDaemonUrl: string | null = null;
 
+export function getCachedDaemonUrl(): string {
+  return cachedDaemonUrl ?? DEFAULT_DAEMON_URL;
+}
+
 export async function getDaemonUrl(): Promise<string> {
   if (cachedDaemonUrl) return cachedDaemonUrl;
   try {
