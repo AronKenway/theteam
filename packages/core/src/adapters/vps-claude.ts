@@ -57,6 +57,7 @@ export interface ClaudeStreamState {
   sessionId?: string;
   finalText: string;
   sawStreamEvents: boolean;
+  hasTurnModelProgress: boolean;
   hadStructuredError: boolean;
   awaitingReconnectNotice?: boolean;
   mcpBridgeStatus?: string;
@@ -72,6 +73,7 @@ export function createClaudeStreamState(initialSessionId?: string): ClaudeStream
     sessionId: initialSessionId,
     finalText: '',
     sawStreamEvents: false,
+    hasTurnModelProgress: false,
     hadStructuredError: false,
     pendingBuiltinTools: new Map(),
   };
@@ -166,6 +168,7 @@ export function normalizeClaudeEvent(
       }
     }
     if (sawToolResult) {
+      state.hasTurnModelProgress = true;
       emit({ type: 'status.updated', runId, status: '工具执行完成，正在分析结果...', ts: now });
     }
     return;
@@ -173,6 +176,7 @@ export function normalizeClaudeEvent(
 
   if (type === 'stream_event') {
     state.sawStreamEvents = true;
+    state.hasTurnModelProgress = true;
     const ev = (raw.event ?? {}) as Record<string, unknown>;
     if (ev.type === 'message_start') {
       // A new assistant API turn means any prior built-in tool (e.g. ToolSearch) has already completed
@@ -251,6 +255,7 @@ export function normalizeClaudeEvent(
   }
 
   if (type === 'assistant') {
+    state.hasTurnModelProgress = true;
     const msg = (raw.message ?? {}) as Record<string, unknown>;
     const u = (msg.usage ?? {}) as Record<string, unknown>;
     const stepIn = typeof u.input_tokens === 'number' ? u.input_tokens : 0;
@@ -605,6 +610,63 @@ export function buildRemoteClaudeAbort(params: {
   return { remoteCommand, stdinJson };
 }
 
+export function buildVpsAttemptLaunchPlan(params: {
+  attempt: number;
+  hostPreviouslyLaunchedAndLost: boolean;
+  hasTurnModelProgress: boolean;
+  stateSessionId?: string;
+  previousSessionId?: string;
+  request: RunRequest;
+  renderedPrompt: string;
+}): {
+  isFallbackResume: boolean;
+  attemptRequest: RunRequest;
+  attemptPrompt: string;
+  attemptPrevSession?: string;
+} {
+  // CRITICAL: Only use fallback-resume continuation if an earlier attempt ACTUALLY
+  // launched on the VPS, produced real model/tool progress on THIS turn, and then the
+  // remote session host vanished. If attempt 1 failed during initial SSH connect (before
+  // Claude ever received this turn's prompt), we MUST send the full original renderedPrompt
+  // verbatim — otherwise pre-populated `state.sessionId` (from the prior turn) would drop
+  // the user's new message and make Claude re-answer the previous turn!
+  const isFallbackResume =
+    params.attempt > 1 &&
+    params.hostPreviouslyLaunchedAndLost &&
+    params.hasTurnModelProgress &&
+    Boolean(params.stateSessionId) &&
+    !params.request.noSessionPersistence;
+
+  if (!isFallbackResume) {
+    return {
+      isFallbackResume: false,
+      attemptRequest: params.request,
+      attemptPrompt: params.renderedPrompt,
+      attemptPrevSession: params.previousSessionId,
+    };
+  }
+
+  const userMsg = (params.request.userMessage || '').trim();
+  const attemptPrompt = userMsg
+    ? [
+        '刚才 VPS 会话在中途异常中断。请对照用户本轮的最新消息继续完成回答：',
+        '- 如果会话记录中已经包含你针对本轮最新消息执行过的工具调用或分析，请直接基于已有进展继续完成剩余工作（无需重复执行已经成功的命令）；',
+        '- 如果会话记录中尚未包含本轮最新消息，请直接针对以下用户最新消息作答，切勿重复上一轮的旧回复：',
+        '',
+        '<current_user_message>',
+        userMsg,
+        '</current_user_message>',
+      ].join('\n')
+    : '刚才 VPS 会话中断，请直接基于你刚才已完成的工具调用、分析与上下文继续完成剩余工作与回答（无需重复执行已经成功完成的命令）。';
+
+  return {
+    isFallbackResume: true,
+    attemptRequest: { ...params.request, sessionStrategy: 'resume' },
+    attemptPrompt,
+    attemptPrevSession: params.stateSessionId,
+  };
+}
+
 export class VpsClaudeAdapter implements WorkerAdapter {
   readonly id = 'claude-vps' as const;
 
@@ -765,6 +827,7 @@ export class VpsClaudeAdapter implements WorkerAdapter {
 
     const maxAttempts = 12;
     let hostCtrlPort: number | null = null;
+    let hostPreviouslyLaunchedAndLost = false;
     let hostToken = randomBytes(24).toString('hex');
     let nextSeq = 0;
     let remoteEofReceived = false;
@@ -804,8 +867,6 @@ export class VpsClaudeAdapter implements WorkerAdapter {
         }
 
         const isReattach = hostCtrlPort !== null;
-        const isFallbackResume =
-          !isReattach && attempt > 1 && Boolean(state.sessionId) && !request.noSessionPersistence;
         if (attempt === 1) {
           ctx.emit({
             type: 'status.updated',
@@ -831,24 +892,26 @@ export class VpsClaudeAdapter implements WorkerAdapter {
         } else {
           hostToken = randomBytes(24).toString('hex');
           nextSeq = 0;
-          const attemptRequest: RunRequest = isFallbackResume
-            ? { ...request, sessionStrategy: 'resume' }
-            : request;
-          const attemptPrompt = isFallbackResume
-            ? '刚才 VPS 会话中断，请直接基于你刚才已完成的工具调用、分析与上下文继续完成剩余工作与回答（无需重复执行已经成功完成的命令）。'
-            : ctx.renderedPrompt;
-          const attemptPrevSession = isFallbackResume ? state.sessionId : ctx.previousSessionId;
+          const launchPlan = buildVpsAttemptLaunchPlan({
+            attempt,
+            hostPreviouslyLaunchedAndLost,
+            hasTurnModelProgress: state.hasTurnModelProgress,
+            stateSessionId: state.sessionId,
+            previousSessionId: ctx.previousSessionId,
+            request,
+            renderedPrompt: ctx.renderedPrompt,
+          });
 
           ({ remoteCommand, stdinJson } = buildRemoteClaudeLaunch({
             profile: ctx.vpsProfile,
-            request: attemptRequest,
-            previousSessionId: attemptPrevSession,
+            request: launchPlan.attemptRequest,
+            previousSessionId: launchPlan.attemptPrevSession,
             remotePort: attemptRemotePort,
             token: bridge.token,
             hostToken,
             relaySource,
             hostSource,
-            prompt: attemptPrompt,
+            prompt: launchPlan.attemptPrompt,
             systemAppend,
             extraHttpMcps: ctx.extraHttpMcps,
           }));
@@ -977,6 +1040,7 @@ export class VpsClaudeAdapter implements WorkerAdapter {
           const hostGone = attemptStderr.some((l) => /ConnectionRefusedError|Connection refused/i.test(l));
           if (hostGone) {
             hostCtrlPort = null;
+            hostPreviouslyLaunchedAndLost = true;
             if (!state.sessionId) {
               lastExitCode = sshExitCode || 1;
               break;

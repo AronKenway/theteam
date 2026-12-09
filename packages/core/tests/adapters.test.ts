@@ -12,6 +12,7 @@ import { buildCodexArgs, createCodexStreamState, normalizeCodexEvent } from '../
 import { createGeminiStreamState, normalizeGeminiEvent } from '../src/adapters/local-gemini.js';
 import {
   buildRemoteClaudeLaunch,
+  buildVpsAttemptLaunchPlan,
   createClaudeStreamState,
   diagnoseVpsBridgeFailure,
   normalizeClaudeEvent,
@@ -598,5 +599,75 @@ describe('Adapter Event Normalizers', () => {
     expect(resolvedResult!.finalText).toBe('已启动检索');
     expect(events.some((e) => e.type === 'run.error' && e.code === 'CODEX_RECONNECT_STALL')).toBe(true);
     expect(internal.activeByThread.has('thr-1')).toBe(false);
+  });
+
+  it('never replaces the current user prompt with a stale fallback-resume message when initial VPS SSH connect drops', () => {
+    const req = {
+      runId: 'r-retry',
+      workspaceId: 'ws-1',
+      taskId: 't-1',
+      provider: 'claude-vps',
+      permission: 'full-auto',
+      sessionStrategy: 'resume',
+      userMessage: '不需要加入噪声，直接按射线穿网格区分 AMN 的视域与非视域列。',
+      contextPack: { taskId: 't-1', items: [], totalEstimatedTokens: 0, renderedPromptPrefix: '' },
+      requireStructuredHandoff: true,
+    } as RunRequest;
+    const renderedPrompt = `<user_request>\n${req.userMessage}\n</user_request>`;
+
+    // Scenario 1: Attempt 1 dropped during initial SSH connect before host announced ctrlPort.
+    // stateSessionId is pre-filled from previousSessionId, so fallback-resume MUST NOT trigger!
+    const state = createClaudeStreamState('sess-prev-123');
+    expect(state.hasTurnModelProgress).toBe(false);
+    const planAfterInitDrop = buildVpsAttemptLaunchPlan({
+      attempt: 2,
+      hostPreviouslyLaunchedAndLost: false,
+      hasTurnModelProgress: state.hasTurnModelProgress,
+      stateSessionId: state.sessionId,
+      previousSessionId: 'sess-prev-123',
+      request: req,
+      renderedPrompt,
+    });
+    expect(planAfterInitDrop.isFallbackResume).toBe(false);
+    expect(planAfterInitDrop.attemptPrompt).toBe(renderedPrompt);
+    expect(planAfterInitDrop.attemptPrevSession).toBe('sess-prev-123');
+
+    // Scenario 2: Even after system.init arrived, no model/tool progress yet -> still send original prompt!
+    normalizeClaudeEvent({ type: 'system', subtype: 'init', session_id: 'sess-prev-123' }, 'r-retry', state, () => {});
+    expect(state.hasTurnModelProgress).toBe(false);
+    const planBeforeModelProgress = buildVpsAttemptLaunchPlan({
+      attempt: 2,
+      hostPreviouslyLaunchedAndLost: true,
+      hasTurnModelProgress: state.hasTurnModelProgress,
+      stateSessionId: state.sessionId,
+      previousSessionId: 'sess-prev-123',
+      request: req,
+      renderedPrompt,
+    });
+    expect(planBeforeModelProgress.isFallbackResume).toBe(false);
+    expect(planBeforeModelProgress.attemptPrompt).toBe(renderedPrompt);
+
+    // Scenario 3: Model actually started responding on THIS turn, then remote host vanished ->
+    // fallback-resume triggers AND explicitly embeds <current_user_message> so Claude never answers the prior turn!
+    normalizeClaudeEvent(
+      { type: 'stream_event', event: { type: 'message_start', message: { usage: { input_tokens: 100 } } } },
+      'r-retry',
+      state,
+      () => {},
+    );
+    expect(state.hasTurnModelProgress).toBe(true);
+    const planAfterMidTurnCrash = buildVpsAttemptLaunchPlan({
+      attempt: 2,
+      hostPreviouslyLaunchedAndLost: true,
+      hasTurnModelProgress: state.hasTurnModelProgress,
+      stateSessionId: state.sessionId,
+      previousSessionId: 'sess-prev-123',
+      request: req,
+      renderedPrompt,
+    });
+    expect(planAfterMidTurnCrash.isFallbackResume).toBe(true);
+    expect(planAfterMidTurnCrash.attemptPrompt).toContain('<current_user_message>');
+    expect(planAfterMidTurnCrash.attemptPrompt).toContain(req.userMessage);
+    expect(planAfterMidTurnCrash.attemptPrevSession).toBe('sess-prev-123');
   });
 });
