@@ -2104,6 +2104,7 @@ export class HarnessStore {
           startedAt: string;
           userMessage: string;
           finalText: string;
+          artifactPaths: string[];
         }>;
       }>;
       computeWatches: Array<{
@@ -2115,6 +2116,7 @@ export class HarnessStore {
         pulledFiles: string[];
       }>;
       artifacts: Array<{
+        runId?: string;
         title: string;
         kind: string;
         localPath: string;
@@ -2166,15 +2168,24 @@ export class HarnessStore {
       handoff_path: string;
     }>;
 
-    const watchRows = this.db
-      .prepare(
-        `SELECT workspace_id, label, kind, status, node_name, exit_code, pulled_files_json
-         FROM compute_watches
-         WHERE COALESCE(finished_at, started_at) >= ? AND COALESCE(finished_at, started_at) <= ?
-         ${params.workspaceId ? 'AND workspace_id = ?' : ''}
-         ORDER BY started_at ASC LIMIT 40`,
-      )
-      .all(...(params.workspaceId ? [startIso, endIso, params.workspaceId] : [startIso, endIso])) as Array<{
+    const watchRows = (params.taskId
+      ? this.db
+          .prepare(
+            `SELECT workspace_id, label, kind, status, node_name, exit_code, pulled_files_json
+             FROM compute_watches
+             WHERE task_id = ?
+             ORDER BY started_at ASC LIMIT 40`,
+          )
+          .all(params.taskId)
+      : this.db
+          .prepare(
+            `SELECT workspace_id, label, kind, status, node_name, exit_code, pulled_files_json
+             FROM compute_watches
+             WHERE COALESCE(finished_at, started_at) >= ? AND COALESCE(finished_at, started_at) <= ?
+             ${params.workspaceId ? 'AND workspace_id = ?' : ''}
+             ORDER BY started_at ASC LIMIT 40`,
+          )
+          .all(...(params.workspaceId ? [startIso, endIso, params.workspaceId] : [startIso, endIso]))) as Array<{
       workspace_id: string;
       label: string;
       kind: string;
@@ -2184,16 +2195,27 @@ export class HarnessStore {
       pulled_files_json: string;
     }>;
 
-    const artRows = this.db
-      .prepare(
-        `SELECT workspace_id, title, kind, local_path, created_at
-         FROM artifacts
-         WHERE created_at >= ? AND created_at <= ?
-         ${params.workspaceId ? 'AND workspace_id = ?' : ''}
-         ORDER BY created_at ASC LIMIT 50`,
-      )
-      .all(...(params.workspaceId ? [startIso, endIso, params.workspaceId] : [startIso, endIso])) as Array<{
+    const artRows = (params.taskId
+      ? this.db
+          .prepare(
+            `SELECT a.workspace_id, a.run_id, a.title, a.kind, a.local_path, a.created_at
+             FROM artifacts a
+             JOIN runs r ON r.id = a.run_id
+             WHERE r.task_id = ?
+             ORDER BY a.created_at ASC LIMIT 100`,
+          )
+          .all(params.taskId)
+      : this.db
+          .prepare(
+            `SELECT workspace_id, run_id, title, kind, local_path, created_at
+             FROM artifacts
+             WHERE created_at >= ? AND created_at <= ?
+             ${params.workspaceId ? 'AND workspace_id = ?' : ''}
+             ORDER BY created_at ASC LIMIT 100`,
+          )
+          .all(...(params.workspaceId ? [startIso, endIso, params.workspaceId] : [startIso, endIso]))) as Array<{
       workspace_id: string;
+      run_id: string;
       title: string;
       kind: string;
       local_path: string;
@@ -2239,13 +2261,28 @@ export class HarnessStore {
         // ignore
       }
 
+      const artifactsByRun = new Map<string, string[]>();
+      for (const a of artRows) {
+        if (a.workspace_id !== wsId || !a.run_id) continue;
+        const arr = artifactsByRun.get(a.run_id) ?? [];
+        arr.push(a.local_path);
+        artifactsByRun.set(a.run_id, arr);
+      }
+
       const taskMap = new Map<
         string,
         {
           taskId: string;
           taskTitle: string;
           handoffPath: string;
-          runs: Array<{ id: string; provider: ProviderId; startedAt: string; userMessage: string; finalText: string }>;
+          runs: Array<{
+            id: string;
+            provider: ProviderId;
+            startedAt: string;
+            userMessage: string;
+            finalText: string;
+            artifactPaths: string[];
+          }>;
         }
       >();
       for (const r of runRows) {
@@ -2263,6 +2300,7 @@ export class HarnessStore {
           startedAt: r.started_at,
           userMessage: r.user_message,
           finalText: r.final_text,
+          artifactPaths: artifactsByRun.get(r.id) ?? [],
         });
         taskMap.set(r.task_id, cur);
       }
@@ -2307,6 +2345,7 @@ export class HarnessStore {
       const artifacts = artRows
         .filter((a) => a.workspace_id === wsId)
         .map((a) => ({
+          runId: a.run_id,
           title: a.title,
           kind: a.kind,
           localPath: a.local_path,

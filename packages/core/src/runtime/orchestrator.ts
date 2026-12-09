@@ -66,8 +66,9 @@ import { ContextEngine } from '../context/context-engine.js';
 import { VirtualPathMapper } from '../bridge/virtual-fs.js';
 import {
   DEFAULT_LAB_SECTION,
+  buildWorkspaceImageResolver,
   getLocalDateKey,
-  listWorkspaceImageFiles,
+  normalizeLabEntryFigures,
   readLabNotebook,
   upsertLabEntry,
 } from '../storage/lab-notebook-store.js';
@@ -202,8 +203,17 @@ export function parseExtractedLabEntries(raw: string): SaveLabEntryInput[] {
     const figures = Array.isArray(obj.figures)
       ? obj.figures
           .map((f) => String(f ?? '').trim().replace(/\\/g, '/'))
-          .filter((f) => f.startsWith('/workspace/') || f.startsWith('/extra/'))
-          .slice(0, 8)
+          .filter(
+            (f) =>
+              Boolean(f) &&
+              !/^[a-zA-Z]:\//.test(f) &&
+              !f.startsWith('//') &&
+              !f.includes('..') &&
+              (f.startsWith('/workspace/') ||
+                f.startsWith('/extra/') ||
+                (!f.startsWith('/') && /\.(?:png|jpg|jpeg|webp|gif|svg)$/i.test(f))),
+          )
+          .slice(0, 12)
       : [];
     out.push({
       title,
@@ -1340,7 +1350,9 @@ export class HarnessOrchestrator extends EventEmitter {
     }
 
     const existing = readLabNotebook(ws);
-    const recentImages = listWorkspaceImageFiles(ws, 24);
+    const artifactHostPaths = wsMat.artifacts.map((a) => a.localPath);
+    const computePulledPaths = wsMat.computeWatches.flatMap((cw) => cw.pulledFiles);
+    const resolver = buildWorkspaceImageResolver(ws, [...artifactHostPaths, ...computePulledPaths]);
     let mapper: VirtualPathMapper | null = null;
     try {
       mapper = new VirtualPathMapper(ws.rootPath, ws.extraRootPaths);
@@ -1348,21 +1360,63 @@ export class HarnessOrchestrator extends EventEmitter {
       mapper = null;
     }
 
+    // Track verified figures explicitly mentioned/produced inside the selected conversations
+    const mentionedFigureOrder: string[] = [];
+    const mentionedFigureContext = new Map<string, string>();
+    const recordMentionedFigure = (vp: string, contextLabel: string) => {
+      if (!mentionedFigureContext.has(vp)) {
+        mentionedFigureOrder.push(vp);
+        mentionedFigureContext.set(vp, contextLabel);
+      }
+    };
+
     const matLines: string[] = [];
     for (const t of wsMat.tasks) {
       matLines.push(`### 对话 [${t.taskId}] ${t.taskTitle}`);
       if (t.handoffSnippet) {
         matLines.push(`Handoff 摘要：\n${t.handoffSnippet.slice(0, 1200)}`);
       }
-      for (const r of t.runs.slice(-14)) {
+
+      // Annotate EVERY run with verified figures extracted from FULL text + run artifacts BEFORE truncation
+      const annotatedRuns = t.runs.map((r) => {
+        const runFigs: string[] = [];
+        const addRunFig = (vp: string | null) => {
+          if (vp && !runFigs.includes(vp)) runFigs.push(vp);
+        };
+        for (const ap of r.artifactPaths) addRunFig(resolver.resolve(ap));
+        for (const vp of resolver.extractFromText(`${r.userMessage}\n${r.finalText}`)) addRunFig(vp);
+        const topicHint = r.userMessage.replace(/\s+/g, ' ').slice(0, 60);
+        for (const vp of runFigs) {
+          recordMentionedFigure(vp, `${t.taskTitle} · ${r.startedAt.slice(0, 10)} · ${topicHint}`);
+        }
+        return { run: r, figures: runFigs };
+      });
+
+      // Smart run selection: never drop earlier plot-bearing runs on multi-day or long tasks!
+      let chosenRuns = annotatedRuns;
+      if (annotatedRuns.length > 26) {
+        const recentSet = new Set(annotatedRuns.slice(-12).map((x) => x.run.id));
+        const earlierWithFigs = annotatedRuns
+          .slice(0, -12)
+          .filter((x) => x.figures.length > 0)
+          .slice(-14);
+        const keepIds = new Set([...recentSet, ...earlierWithFigs.map((x) => x.run.id)]);
+        chosenRuns = annotatedRuns.filter((x) => keepIds.has(x.run.id));
+      }
+
+      const replyCap = chosenRuns.length > 16 ? 1050 : 1650;
+      for (const { run: r, figures: runFigs } of chosenRuns) {
+        const figTag = runFigs.length > 0 ? `\n  ★ 本轮生成/讨论的真实图表（如提炼本轮实验请务必插入）：${runFigs.join(' , ')}` : '';
         matLines.push(
-          `- [${PROVIDER_DISPLAY[r.provider]}] 提问：${r.userMessage.replace(/\s+/g, ' ').slice(0, 320)}\n  回复：\n${r.finalText.slice(0, 1600)}`,
+          `- [${r.startedAt.slice(0, 10)} · ${PROVIDER_DISPLAY[r.provider]}] 提问：${r.userMessage.replace(/\s+/g, ' ').slice(0, 320)}${figTag}\n  回复：\n${r.finalText.slice(0, replyCap)}`,
         );
       }
     }
     if (wsMat.computeWatches.length > 0) {
       matLines.push('\n### 远程算力作业');
       for (const cw of wsMat.computeWatches) {
+        const cwFigs = cw.pulledFiles.map((f) => resolver.resolve(f)).filter((v): v is string => Boolean(v));
+        for (const vp of cwFigs) recordMentionedFigure(vp, `算力任务 ${cw.label}`);
         matLines.push(
           `- ${cw.label}（${cw.nodeName} · ${cw.kind} · ${cw.status}${cw.pulledFiles.length ? ` · 结果文件: ${cw.pulledFiles.join(', ')}` : ''}）`,
         );
@@ -1371,7 +1425,10 @@ export class HarnessOrchestrator extends EventEmitter {
     if (wsMat.artifacts.length > 0) {
       matLines.push('\n### 本期产物文件');
       for (const a of wsMat.artifacts) {
-        const vp = mapper ? mapper.toVirtualPath(a.localPath) : a.title;
+        const vp = resolver.resolve(a.localPath) ?? (mapper ? mapper.toVirtualPath(a.localPath) : a.title);
+        if (a.kind === 'image' && (vp.startsWith('/workspace/') || vp.startsWith('/extra/'))) {
+          recordMentionedFigure(vp, `产物 ${a.title}`);
+        }
         matLines.push(`- ${a.title}（${a.kind} · ${vp}）`);
       }
     }
@@ -1386,9 +1443,19 @@ export class HarnessOrchestrator extends EventEmitter {
       ? existing.sectionOrder.join('、')
       : '（暂无已有专题，请根据实验主题拟定简洁的中文专题名，如「正演敏感性分析」「反演重构实验」「硬件与标定」）';
     const existingTitlesText = existing.entries.slice(0, 12).map((e) => `- [${e.section}] ${e.title} (${e.date})`).join('\n');
-    const imageListText = recentImages.length > 0
-      ? recentImages.map((img) => `- ${img.virtualPath}`).join('\n')
-      : '（未扫描到近期图片文件）';
+
+    const mentionedListText =
+      mentionedFigureOrder.length > 0
+        ? mentionedFigureOrder
+            .slice(-30)
+            .map((vp) => `- ${vp}（来源：${mentionedFigureContext.get(vp) || '对话'}）`)
+            .join('\n')
+        : '';
+    const extraWorkspaceImgs = resolver.allImages
+      .filter((img) => !mentionedFigureContext.has(img.virtualPath))
+      .slice(0, 24)
+      .map((img) => `- ${img.virtualPath}`)
+      .join('\n');
 
     const prompt = [
       `你是科研实验记录整理专家，正在为项目「${ws.name}」自动整理、排版可直接查看与汇报的「科研实验记录本」。`,
@@ -1399,21 +1466,26 @@ export class HarnessOrchestrator extends EventEmitter {
       '3. 尽量复用下方「已有专题」名称将同类分析归到一块；如属新专题，请取简洁明确的中文专题名；不要重复提炼「已有记录标题」里明显已经记录过的同一项实验；',
       '4. `bodyMd` 要排版成可直接用于组会/论文整理的规范科研 Markdown：',
       '   - 清晰分块：**实验目的与参数**、**核心定量结果**（优先使用 Markdown 表格展示多组工况对比，数学公式用 `$...$` / `$$...$$`）、**结论与机制解释**、**遗留问题与下一步**；',
-      '   - 如果素材中提到了下方「项目可用图表列表」里的图片文件，请把对应虚拟路径（如 `/workspace/output/fig.png`）填入 `figures` 数组，并在 `bodyMd` 合适位置插入 `![图注](/workspace/...)`；',
+      '   - **【配图非常重要】**：下方「对话中实际生成/讨论的图表」和各轮标注的 `★ 本轮生成/讨论的真实图表` 都是真实存在的图片！只要某条实验记录涉及对应实验或图表，**必须**把对应的完整虚拟路径（如 `/workspace/output/.../fig.png`）填入 `figures` 数组，并在 `bodyMd` 正文对应位置用 `![简洁中文图注](/workspace/...)` 直接插图展示，不要留空！',
       '5. `status` 只能是 `"verified"`（已验证结论）、`"exploring"`（探索/推进中）、`"inconclusive"`（结果待补测）、`"rejected"`（已证伪/淘汰方案）；',
       '6. 如果能明确对应到某条源对话，填入其 `sourceTaskId` 和 `sourceTaskTitle`（来自 `### 对话 [taskId] 标题`）；',
       '7. 严格只输出一个合法 JSON 数组，放在以下标记之间，不要附加任何多余文字：',
       LAB_EXTRACT_START,
-      '[{"title":"简洁明确的实验标题","date":"YYYY-MM-DD","section":"所属专题名","status":"verified","tags":["关键词1","关键词2"],"bodyMd":"排版完整的科研 Markdown 正文","figures":["/workspace/path/to/fig.png"],"sourceTaskId":"可选","sourceTaskTitle":"可选"}]',
+      '[{"title":"简洁明确的实验标题","date":"YYYY-MM-DD","section":"所属专题名","status":"verified","tags":["关键词1","关键词2"],"bodyMd":"排版完整的科研 Markdown 正文（含 ![图注](/workspace/...) 插图）","figures":["/workspace/path/to/fig.png"],"sourceTaskId":"可选","sourceTaskTitle":"可选"}]',
       LAB_EXTRACT_END,
       '',
       `默认记录日期：${dateKey}`,
       `已有专题：${existingSectionsText}`,
       existingTitlesText ? `已有近期记录（避免重复）：\n${existingTitlesText}` : '',
-      `项目可用图表列表（仅可引用真实存在于此列表或素材中的虚拟路径）：\n${imageListText}`,
+      mentionedListText
+        ? `★ 对话中实际生成/讨论的真实图表（请优先精准配入对应的实验记录）：\n${mentionedListText}`
+        : '',
+      extraWorkspaceImgs
+        ? `项目目录中其他近期图表（仅在主题明确对应时引用）：\n${extraWorkspaceImgs}`
+        : '',
       '',
       '===== 项目真实工作素材 =====',
-      matLines.join('\n').slice(0, 26_000),
+      matLines.join('\n').slice(0, 30_000),
     ]
       .filter(Boolean)
       .join('\n');
@@ -1436,8 +1508,11 @@ export class HarnessOrchestrator extends EventEmitter {
     // Insert in reverse so the first extracted entry ends up at the top of the notebook
     for (let i = parsed.length - 1; i >= 0; i -= 1) {
       const item = parsed[i];
+      const normalized = normalizeLabEntryFigures(item.bodyMd, item.figures ?? [], resolver);
       const res = upsertLabEntry(ws, {
         ...item,
+        bodyMd: normalized.bodyMd,
+        figures: normalized.figures,
         date: item.date || dateKey,
       });
       added.unshift(res.entry);
@@ -1474,12 +1549,22 @@ export class HarnessOrchestrator extends EventEmitter {
     const target = doc.entries.find((e) => e.id === opts.entryId);
     if (!target) throw new Error('该实验记录不存在');
 
+    const wsImageArtifacts = this.store
+      .listArtifacts(ws.id)
+      .filter((a) => a.kind === 'image')
+      .map((a) => a.localPath);
+    const resolver = buildWorkspaceImageResolver(ws, wsImageArtifacts);
+    const availableFigs = resolver.allImages
+      .slice(0, 40)
+      .map((img) => `- ${img.virtualPath}`)
+      .join('\n');
+
     const prompt = [
       '你是科研论文与组会汇报排版专家。请将下方这条实验记录的 Markdown 正文重新整理排版，使其结构更清晰、适合直接阅读与汇报。',
       '',
       '【严格要求】',
       '1. 严禁修改、删减或编造任何实验参数、数值、误差、结论或文件路径；',
-      '2. 完整保留原文中所有的图片链接 `![...](/workspace/...)` 或 `![...](/extra/...)`；',
+      '2. 完整保留原文中所有的图片链接 `![...](/workspace/...)` 或 `![...](/extra/...)`；如果下方「项目已有图表」中存在与本条实验主题高度匹配的真实图片且原文尚未嵌入，请顺手以 `![简洁图注](/workspace/...)` 插入最合适的小节中（不要强行塞无关图片）；',
       '3. 把散落的参数/对比数据整理成规整的 Markdown 表格，数学符号和公式统一用规范 LaTeX（`$...$` / `$$...$$`）；',
       '4. 如果这是由多条记录合并而来的综合分析，请把它们融合成连贯统一的对比分析结构（目的与设置 → 综合数据对比 → 关键发现与机制 → 下一步建议），消除重复废话；',
       opts.instruction?.trim() ? `5. 用户补充排版要求：${opts.instruction.trim()}` : '',
@@ -1490,6 +1575,7 @@ export class HarnessOrchestrator extends EventEmitter {
       '',
       `记录标题：${target.title}`,
       `所属专题：${target.section} · 日期：${target.date}`,
+      availableFigs ? `\n项目已有图表（仅在主题明确匹配时插入）：\n${availableFigs}` : '',
       '',
       '===== 原始正文 =====',
       target.bodyMd,
@@ -1510,6 +1596,7 @@ export class HarnessOrchestrator extends EventEmitter {
       throw new Error('模型未返回有效的排版正文，请重试。');
     }
 
+    const normalized = normalizeLabEntryFigures(polished, target.figures, resolver);
     const updated = upsertLabEntry(ws, {
       id: target.id,
       title: target.title,
@@ -1517,8 +1604,8 @@ export class HarnessOrchestrator extends EventEmitter {
       section: target.section,
       status: target.status,
       tags: target.tags,
-      bodyMd: polished,
-      figures: target.figures,
+      bodyMd: normalized.bodyMd,
+      figures: normalized.figures,
       sourceTaskId: target.sourceTaskId,
       sourceTaskTitle: target.sourceTaskTitle,
     });

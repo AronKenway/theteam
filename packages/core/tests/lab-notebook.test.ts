@@ -4,11 +4,13 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { WorkspaceConfig } from '@theteam/shared';
 import {
+  buildWorkspaceImageResolver,
   deleteLabEntry,
   exportLabNotebook,
   getLocalDateKey,
   listWorkspaceImageFiles,
   mergeLabEntries,
+  normalizeLabEntryFigures,
   readLabNotebook,
   renameLabSection,
   reorderLabNotebook,
@@ -196,6 +198,44 @@ describe('Project-Local Lab Notebook Store', () => {
     });
     expect(mdExport.filename.endsWith('.md')).toBe(true);
     expect(mdExport.content).toContain('双目录图表汇总');
+  });
+
+  it('resolves bare/relative figure names from conversation text and auto-embeds figures into bodyMd', () => {
+    const root = makeTempDir('theteam-lab-resolve-');
+    fs.mkdirSync(path.join(root, 'output', 'sharescan_B_20261208'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'output', 'sharescan_B_20261208', 'fig8B_signal_sources_v1.png'), TINY_PNG);
+    fs.writeFileSync(path.join(root, 'output', 'sharescan_B_20261208', 'fig_per_ray_lines_v1.png'), TINY_PNG);
+
+    const ws = makeWs(root);
+    const resolver = buildWorkspaceImageResolver(ws);
+
+    expect(resolver.resolve('fig8B_signal_sources_v1.png')).toBe(
+      '/workspace/output/sharescan_B_20261208/fig8B_signal_sources_v1.png',
+    );
+    expect(resolver.resolve('output/sharescan_B_20261208/fig_per_ray_lines_v1.png')).toBe(
+      '/workspace/output/sharescan_B_20261208/fig_per_ray_lines_v1.png',
+    );
+    expect(resolver.resolve('C:\\Windows\\secret.png')).toBeNull();
+
+    const extracted = resolver.extractFromText(
+      '对比图见 `fig8B_signal_sources_v1.png`，逐射线曲线在 output/sharescan_B_20261208/fig_per_ray_lines_v1.png。',
+    );
+    expect(extracted).toEqual([
+      '/workspace/output/sharescan_B_20261208/fig8B_signal_sources_v1.png',
+      '/workspace/output/sharescan_B_20261208/fig_per_ray_lines_v1.png',
+    ]);
+
+    const normalized = normalizeLabEntryFigures(
+      '核心结果见 ![信号来源](output/sharescan_B_20261208/fig8B_signal_sources_v1.png)。',
+      ['fig_per_ray_lines_v1.png'],
+      resolver,
+    );
+    expect(normalized.figures).toEqual([
+      '/workspace/output/sharescan_B_20261208/fig8B_signal_sources_v1.png',
+      '/workspace/output/sharescan_B_20261208/fig_per_ray_lines_v1.png',
+    ]);
+    expect(normalized.bodyMd).toContain('![信号来源](/workspace/output/sharescan_B_20261208/fig8B_signal_sources_v1.png)');
+    expect(normalized.bodyMd).toContain('![fig per ray lines v1](/workspace/output/sharescan_B_20261208/fig_per_ray_lines_v1.png)');
   });
 });
 

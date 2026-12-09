@@ -852,10 +852,10 @@ export interface WorkspaceImageCandidate {
 }
 
 /**
- * Scans primary and extra workspace roots (up to depth 4) for image files
+ * Scans primary and extra workspace roots (up to depth 6) for image files
  * and returns them sorted by most recently modified first.
  */
-export function listWorkspaceImageFiles(ws: WorkspaceConfig, limit = 60): WorkspaceImageCandidate[] {
+export function listWorkspaceImageFiles(ws: WorkspaceConfig, limit = 160): WorkspaceImageCandidate[] {
   const results: WorkspaceImageCandidate[] = [];
   let mapper: VirtualPathMapper;
   try {
@@ -865,7 +865,7 @@ export function listWorkspaceImageFiles(ws: WorkspaceConfig, limit = 60): Worksp
   }
 
   const walk = (dir: string, depth: number) => {
-    if (depth > 4 || results.length >= limit * 4) return;
+    if (depth > 6 || results.length >= limit * 4) return;
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -910,4 +910,200 @@ export function listWorkspaceImageFiles(ws: WorkspaceConfig, limit = 60): Worksp
 
   results.sort((a, b) => b.mtimeMs - a.mtimeMs);
   return results.slice(0, limit);
+}
+
+const IMAGE_PATH_MENTION_RE =
+  /(?:\/workspace\/|\/extra\/|[A-Za-z]:[\\/])?[^\s`"'()（）\[\]{}<>|*?：:；;，,。！!？?]+?\.(?:png|jpg|jpeg|webp|gif|svg)(?=$|[\s`"'()（）\[\]{}<>,，。；;：:！!？?])/gi;
+
+const MARKDOWN_IMAGE_RE = /!\[([^\]]*)\]\(([^)\r\n]+)\)/g;
+
+export interface WorkspaceImageResolver {
+  allImages: WorkspaceImageCandidate[];
+  resolve: (candidate: string) => string | null;
+  extractFromText: (text: string) => string[];
+}
+
+/**
+ * Builds a sandboxed image path resolver for a workspace that maps `/workspace/...`,
+ * `/extra/...`, relative paths (`output/fig.png`), host paths inside the workspace,
+ * and bare filenames (`fig8B_signal_sources_v1.png`) to verified virtual paths.
+ */
+export function buildWorkspaceImageResolver(
+  ws: WorkspaceConfig,
+  extraHostOrVirtualPaths: string[] = [],
+): WorkspaceImageResolver {
+  let mapper: VirtualPathMapper | null = null;
+  try {
+    mapper = new VirtualPathMapper(ws.rootPath, ws.extraRootPaths);
+  } catch {
+    mapper = null;
+  }
+
+  const allImages = listWorkspaceImageFiles(ws, 240);
+  const byLowerBasename = new Map<string, string>();
+  const byLowerSuffix: Array<{ suffix: string; virtualPath: string }> = [];
+
+  const registerVirtual = (vp: string) => {
+    const clean = vp.replace(/\\/g, '/');
+    const base = path.posix.basename(clean).toLowerCase();
+    if (!byLowerBasename.has(base)) {
+      byLowerBasename.set(base, clean);
+    }
+    byLowerSuffix.push({ suffix: clean.toLowerCase(), virtualPath: clean });
+  };
+
+  // Prioritize explicit artifact paths first, then scanned files (newest first)
+  if (mapper) {
+    for (const raw of extraHostOrVirtualPaths) {
+      const trimmed = String(raw ?? '').trim();
+      if (!trimmed) continue;
+      try {
+        const hostPath =
+          path.isAbsolute(trimmed) && !trimmed.startsWith('/workspace') && !trimmed.startsWith('/extra/')
+            ? trimmed
+            : mapper.toHostPath(trimmed);
+        if (!fs.existsSync(hostPath) || !fs.statSync(hostPath).isFile()) continue;
+        const ext = path.extname(hostPath).toLowerCase();
+        if (!EMBED_IMAGE_MIME[ext]) continue;
+        const vp = mapper.toVirtualPath(hostPath);
+        if (vp && vp !== '<outside-workspace>') {
+          registerVirtual(vp);
+        }
+      } catch {
+        // outside workspace or invalid
+      }
+    }
+  }
+
+  for (const img of allImages) {
+    registerVirtual(img.virtualPath);
+  }
+
+  const resolve = (candidate: string): string | null => {
+    if (!mapper) return null;
+    let raw = String(candidate ?? '').trim().replace(/^<|>$/g, '');
+    if (!raw || /^(?:https?:|data:|blob:)/i.test(raw)) return null;
+    // Strip optional Markdown link title: `/workspace/a.png "title"`
+    raw = raw.replace(/\s+["'][^"']*["']\s*$/, '').trim();
+    if (!raw) return null;
+
+    const ext = path.extname(raw).toLowerCase();
+    if (!EMBED_IMAGE_MIME[ext]) return null;
+
+    // 1. Direct host path inside workspace
+    if (/^[A-Za-z]:[\\/]/.test(raw) || (path.isAbsolute(raw) && !raw.startsWith('/workspace') && !raw.startsWith('/extra/'))) {
+      try {
+        const vp = mapper.toVirtualPath(raw);
+        if (vp && vp !== '<outside-workspace>') {
+          const host = mapper.toHostPath(vp);
+          if (fs.existsSync(host) && fs.statSync(host).isFile()) return vp;
+        }
+      } catch {
+        return null;
+      }
+      return null;
+    }
+
+    // 2. Virtual or workspace-relative path (e.g. /workspace/output/fig.png or output/fig.png)
+    const posix = raw.replace(/\\/g, '/').replace(/^\.\//, '');
+    try {
+      const host = mapper.toHostPath(posix);
+      if (fs.existsSync(host) && fs.statSync(host).isFile()) {
+        const vp = mapper.toVirtualPath(host);
+        if (vp && vp !== '<outside-workspace>') return vp;
+      }
+    } catch {
+      // fall through to suffix / basename lookup
+    }
+
+    // 3. Suffix match (e.g. `sharescan_B_20261208/fig8B_signal_sources_v1.png`)
+    const lowerNeedle = `/${posix.replace(/^\/+/, '').toLowerCase()}`;
+    const suffixMatch = byLowerSuffix.find((item) => item.suffix.endsWith(lowerNeedle));
+    if (suffixMatch) return suffixMatch.virtualPath;
+
+    // 4. Bare filename match (e.g. `fig8B_signal_sources_v1.png`)
+    const base = path.posix.basename(posix).toLowerCase();
+    const baseMatch = byLowerBasename.get(base);
+    if (baseMatch) return baseMatch;
+
+    return null;
+  };
+
+  const extractFromText = (text: string): string[] => {
+    if (!text) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    const push = (raw: string) => {
+      const resolved = resolve(raw);
+      if (resolved && !seen.has(resolved)) {
+        seen.add(resolved);
+        out.push(resolved);
+      }
+    };
+
+    for (const m of text.matchAll(MARKDOWN_IMAGE_RE)) {
+      push(m[2]);
+    }
+    for (const m of text.matchAll(IMAGE_PATH_MENTION_RE)) {
+      push(m[0]);
+    }
+    return out;
+  };
+
+  return { allImages, resolve, extractFromText };
+}
+
+/**
+ * Canonicalizes all inline Markdown image links and `figures` entries to verified
+ * `/workspace/...` or `/extra/...` paths, and automatically embeds any verified
+ * `figures` not yet shown inside `bodyMd`.
+ */
+export function normalizeLabEntryFigures(
+  bodyMd: string,
+  figures: string[],
+  resolver: WorkspaceImageResolver,
+): { bodyMd: string; figures: string[] } {
+  const verifiedSet = new Set<string>();
+  const orderedFigures: string[] = [];
+  const addFig = (vp: string) => {
+    if (!verifiedSet.has(vp)) {
+      verifiedSet.add(vp);
+      orderedFigures.push(vp);
+    }
+  };
+
+  // 1. Canonicalize inline Markdown image references inside bodyMd
+  const embeddedInBody = new Set<string>();
+  let nextBody = bodyMd.replace(MARKDOWN_IMAGE_RE, (full, alt: string, rawSrc: string) => {
+    const resolved = resolver.resolve(rawSrc);
+    if (!resolved) return full;
+    addFig(resolved);
+    embeddedInBody.add(resolved);
+    return `![${alt || path.posix.basename(resolved, path.posix.extname(resolved))}](${resolved})`;
+  });
+
+  // 2. Also detect any bare/relative image paths explicitly mentioned in figures[]
+  for (const raw of figures) {
+    const resolved = resolver.resolve(raw);
+    if (resolved) addFig(resolved);
+  }
+
+  // 3. Also auto-promote verified image paths mentioned in backticks or plain text in bodyMd
+  //    if they aren't embedded as Markdown images yet (e.g. "见 `output/fig8.png`")
+  for (const vp of resolver.extractFromText(nextBody)) {
+    addFig(vp);
+  }
+
+  // 4. Embed any verified figure that is in orderedFigures but not yet rendered via ![...](...) in bodyMd
+  const missingFromBody = orderedFigures.filter((vp) => !embeddedInBody.has(vp));
+  if (missingFromBody.length > 0) {
+    const figLines = missingFromBody.map((vp) => {
+      const caption = path.posix.basename(vp, path.posix.extname(vp)).replace(/[_-]+/g, ' ');
+      return `![${caption}](${vp})`;
+    });
+    const suffix = `\n\n### 关键实验图表\n\n${figLines.join('\n\n')}`;
+    nextBody = `${nextBody.trimEnd()}${suffix}`;
+  }
+
+  return { bodyMd: nextBody, figures: orderedFigures };
 }
