@@ -102,20 +102,6 @@ export const PROVIDER_MODELS: Record<ProviderId, ModelSpec[]> = {
       defaultEffort: 'high',
     },
     {
-      id: 'gemini-4-argon',
-      label: 'Gemini 4 Argon',
-      group: 'Gemini 4 系列',
-      efforts: ['low', 'medium', 'high'],
-      defaultEffort: 'high',
-    },
-    {
-      id: 'gemini-3.8-flash',
-      label: 'Gemini 3.8 Flash',
-      group: 'Gemini 3.8 系列',
-      efforts: ['low', 'medium', 'high'],
-      defaultEffort: 'high',
-    },
-    {
       id: 'gemini-pro-orchestrator-neon',
       label: 'Orchestrator (Neon)',
       group: 'Orchestrator 编排',
@@ -264,6 +250,9 @@ export function normalizeModelId(provider: ProviderId, modelId: string): string 
   }
   if (provider === 'gemini-local') {
     const stripped = trimmed.replace(/-(low|medium|high|xhigh)$/i, '');
+    if (stripped.toLowerCase() === 'gemini-3.8-flash' || stripped.toLowerCase() === 'gemini-4-argon') {
+      return 'gemini-4-carbon';
+    }
     if (PROVIDER_MODELS['gemini-local'].some((m) => m.id === stripped)) {
       return stripped;
     }

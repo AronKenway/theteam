@@ -898,18 +898,24 @@ export class HarnessOrchestrator extends EventEmitter {
     const abortController = new AbortController();
     const timeout = setTimeout(() => abortController.abort(), target === 'both' ? 120000 : 90000);
     const dummyRunId = `doc-sync-${randomUUID()}`;
+    const docSyncPrompt =
+      chosenProvider === 'gemini-local'
+        ? `【纯文本直答模式】严禁调用任何工具、严禁读写或创建任何文件，直接按下方要求输出文本。\n\n${prompt}`
+        : prompt;
 
     try {
+      let lastSyncError = '';
       const result = await chosenAdapter.run(
         {
           runId: dummyRunId,
           workspaceId,
           taskId,
           provider: chosenProvider,
-          permission: 'read-only',
+          // Note: agy `--mode plan` forces Antigravity into writing implementation_plan.md instead of answering.
+          permission: chosenProvider === 'gemini-local' ? 'guided' : 'read-only',
           sessionStrategy: 'fresh',
           noSessionPersistence: true,
-          userMessage: prompt,
+          userMessage: docSyncPrompt,
           contextPack: {
             taskId,
             items: [],
@@ -922,15 +928,18 @@ export class HarnessOrchestrator extends EventEmitter {
           workspace: ws,
           vpsProfile,
           vpsPassword,
-          renderedPrompt: prompt,
+          renderedPrompt: docSyncPrompt,
           abortSignal: abortController.signal,
-          emit: () => {},
+          emit: (ev) => {
+            if (ev.type === 'run.error' && ev.message) lastSyncError = ev.message;
+          },
           requestApproval: async () => 'deny',
         },
       );
 
       if (result.exitCode !== 0 || !result.finalText.trim()) {
-        throw new Error(`AI 同步执行未完成（${PROVIDER_DISPLAY[chosenProvider]} exit=${result.exitCode}）`);
+        const detail = lastSyncError ? `：${lastSyncError.slice(0, 240)}` : '';
+        throw new Error(`AI 同步执行未完成（${PROVIDER_DISPLAY[chosenProvider]} exit=${result.exitCode}${detail}）`);
       }
 
       if (target === 'both') {
@@ -1048,8 +1057,15 @@ export class HarnessOrchestrator extends EventEmitter {
     let chosenModel = explicitModel;
     let chosenEffort: ReasoningEffort | undefined;
     if (chosenProvider === 'gemini-local') {
-      chosenModel = chosenModel || 'gemini-3.8-flash';
-      chosenEffort = 'medium';
+      // Retired agy model IDs automatically normalize to the live lightweight Gemini 4 Carbon tier
+      if (
+        !chosenModel ||
+        chosenModel.toLowerCase().startsWith('gemini-3.8-flash') ||
+        chosenModel.toLowerCase().startsWith('gemini-4-argon')
+      ) {
+        chosenModel = 'gemini-4-carbon';
+      }
+      chosenEffort = 'low';
     } else if (chosenProvider === 'claude-vps') {
       chosenModel = chosenModel || 'haiku';
       chosenEffort = 'low';
@@ -1058,7 +1074,9 @@ export class HarnessOrchestrator extends EventEmitter {
     }
 
     let promptToSend = opts.prompt;
-    if (chosenProvider === 'claude-vps') {
+    if (chosenProvider === 'gemini-local') {
+      promptToSend = `【纯文本直答模式】严禁调用任何工具、严禁读写或创建任何文件，不要写 implementation_plan，仅根据下方已提供的素材直接按指定格式输出文本。\n\n${promptToSend}`;
+    } else if (chosenProvider === 'claude-vps') {
       try {
         const mapper = new VirtualPathMapper(execWorkspace.rootPath, execWorkspace.extraRootPaths);
         promptToSend = mapper.sanitizeOutput(promptToSend);
@@ -1071,18 +1089,20 @@ export class HarnessOrchestrator extends EventEmitter {
 
     const abortController = new AbortController();
     const timeout = setTimeout(() => abortController.abort(), opts.timeoutMs ?? 120_000);
-    const dummyRunId = `journal-ai-${randomUUID()}`;
 
-    try {
+    const invokeOnce = async (modelToUse?: string) => {
+      let lastError = '';
       const result = await chosenAdapter.run(
         {
-          runId: dummyRunId,
+          runId: `journal-ai-${randomUUID()}`,
           workspaceId: execWorkspace.id,
           taskId: 'journal-ephemeral',
           provider: chosenProvider,
-          model: chosenModel,
-          effort: chosenEffort,
-          permission: 'read-only',
+          model: modelToUse,
+          effort: modelToUse ? chosenEffort : undefined,
+          // Note: for agy, `--mode plan` hijacks replies into creating implementation_plan.md;
+          // use `guided` (`--mode accept-edits`) + explicit no-tool text-only instruction.
+          permission: chosenProvider === 'gemini-local' ? 'guided' : 'read-only',
           sessionStrategy: 'fresh',
           noSessionPersistence: true,
           userMessage: promptToSend,
@@ -1100,17 +1120,40 @@ export class HarnessOrchestrator extends EventEmitter {
           vpsPassword,
           renderedPrompt: promptToSend,
           abortSignal: abortController.signal,
-          emit: () => {},
+          emit: (ev) => {
+            if (ev.type === 'run.error' && ev.message) {
+              lastError = ev.message;
+            }
+          },
           requestApproval: async () => 'deny',
         },
       );
+      return { result, lastError };
+    };
 
-      if (result.exitCode !== 0 || !result.finalText.trim()) {
-        throw new Error(`摘要模型执行未完成（${PROVIDER_DISPLAY[chosenProvider]} exit=${result.exitCode}）`);
+    try {
+      let attempt = await invokeOnce(chosenModel);
+
+      // Auto-recover if agy ever renames/retires a pinned model ID: retry once with CLI default model
+      if (
+        chosenProvider === 'gemini-local' &&
+        chosenModel &&
+        (attempt.result.exitCode !== 0 || !attempt.result.finalText.trim()) &&
+        /invalid model|not recognized|unknown model/i.test(attempt.lastError)
+      ) {
+        chosenModel = undefined;
+        attempt = await invokeOnce(undefined);
+      }
+
+      if (attempt.result.exitCode !== 0 || !attempt.result.finalText.trim()) {
+        const detail = attempt.lastError ? `：${attempt.lastError.slice(0, 260)}` : '';
+        throw new Error(
+          `摘要模型执行未完成（${PROVIDER_DISPLAY[chosenProvider]} exit=${attempt.result.exitCode}${detail}）`,
+        );
       }
 
       return {
-        text: result.finalText,
+        text: attempt.result.finalText,
         provider: chosenProvider,
         model: chosenModel,
       };

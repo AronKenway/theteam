@@ -62,11 +62,18 @@ interface SummaryModelOption {
 
 const SUMMARY_MODEL_OPTIONS: SummaryModelOption[] = [
   {
-    id: 'gemini-flash',
-    label: 'Gemini 3.8 Flash（默认 · 省额度）',
-    shortLabel: 'Gemini 3.8 Flash',
+    id: 'gemini-carbon-low',
+    label: 'Gemini 4 Carbon · Low（默认 · 极速省额度）',
+    shortLabel: 'Gemini 4 Carbon',
     provider: 'gemini-local',
-    model: 'gemini-3.8-flash',
+    model: 'gemini-4-carbon',
+  },
+  {
+    id: 'gemini-neon-low',
+    label: 'Gemini 4 Neon · Low（本地 · 均衡强）',
+    shortLabel: 'Gemini 4 Neon',
+    provider: 'gemini-local',
+    model: 'gemini-4-neon',
   },
   {
     id: 'claude-haiku',
@@ -156,7 +163,7 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
     } catch {
       // ignore
     }
-    return 'gemini-flash';
+    return 'gemini-carbon-low';
   });
   const selectedModelOpt = useMemo(
     () => SUMMARY_MODEL_OPTIONS.find((o) => o.id === modelOptionId) ?? SUMMARY_MODEL_OPTIONS[0],
@@ -1201,7 +1208,7 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
                       {digestDate} 还没有工作总结
                     </h3>
                     <p className="text-xs leading-relaxed text-[var(--text-muted)]">
-                      默认使用本地 <span className="font-medium text-[var(--text-primary)]">Gemini 3.8 Flash</span>{' '}
+                      默认使用本地 <span className="font-medium text-[var(--text-primary)]">Gemini 4 Carbon (Low)</span>{' '}
                       汇总当天跨项目的完成对话、Handoff、算力作业、新产物与长期记忆背景，不消耗 Claude Opus 额度。
                       每晚 21:00 后若今天有推进记录，三剑客也会轻声提醒你一键整理。
                     </p>
