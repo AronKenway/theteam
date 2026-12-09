@@ -823,6 +823,22 @@ export interface RemoteAccessConfig {
   port: number;
   /** Optional custom public / tunnel URL (for future domain / Cloudflare Tunnel / VPS relay). */
   customPublicUrl?: string;
+  /** Optional saved SSH/VPS/NAS profile ID to maintain an encrypted reverse tunnel to a fixed relay IP. */
+  relayProfileId?: string | null;
+  /** Remote port exposed on the relay host (default 47822). */
+  relayRemotePort?: number;
+}
+
+export interface RemoteRelayStatus {
+  configured: boolean;
+  profileId?: string;
+  profileName?: string;
+  host?: string;
+  remotePort: number;
+  state: 'disabled' | 'connecting' | 'connected' | 'reconnecting' | 'error';
+  publicUrl: string | null;
+  connectedAt?: string;
+  lastError?: string;
 }
 
 export interface RemoteNetworkAddress {
@@ -852,6 +868,7 @@ export interface RemoteAccessStatus {
   bindHost: string;
   webDistAvailable: boolean;
   customPublicUrl?: string;
+  relay: RemoteRelayStatus;
   addresses: RemoteNetworkAddress[];
   primaryUrl: string | null;
   /** QR-scannable one-click pair URL (loopback-only; null when queried from remote). */

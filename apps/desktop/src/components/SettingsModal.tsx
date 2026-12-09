@@ -2028,6 +2028,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <RemoteAccessPanel
                 remoteMode={remoteMode}
                 remoteDeviceLabel={remoteDeviceLabel}
+                profiles={profiles}
                 onLogoutRemote={onLogoutRemote}
               />
             )}

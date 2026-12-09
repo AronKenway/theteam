@@ -199,4 +199,71 @@ describe('Remote / Mobile Multi-Device Authenticated Gateway', () => {
     const loopbackHealth = await fetch(`${daemon.url}/api/health`).then((r) => r.json());
     expect(loopbackHealth.ok).toBe(true);
   });
+
+  it('persists SSH/NAS relay config, validates relay port, and supports host=relay selection', async () => {
+    const dataDir = makeTempDir('theteam-remote-relay-db-');
+    const store = new HarnessStore(dataDir);
+    const nasProfile = store.saveVpsProfile({
+      name: 'Campus NAS Relay',
+      host: '10.101.8.6',
+      port: 2222,
+      username: 'root',
+      authMethod: 'key',
+      privateKeyPath: '/tmp/dummy_key',
+    });
+
+    const orch = new HarnessOrchestrator(store);
+    const daemon = await startDaemonServer({
+      port: 0,
+      orchestrator: orch,
+      disableRemoteAutoStart: true,
+    });
+    runningServers.push(daemon);
+
+    // 1. Default relay status
+    const initRes = await fetch(`${daemon.url}/api/remote-access/status`).then((r) => r.json());
+    expect(initRes.status.relay).toMatchObject({
+      configured: false,
+      state: 'disabled',
+      remotePort: 47822,
+      publicUrl: null,
+    });
+
+    // 2. Configure relay profile & custom port (gateway still disabled so no real SSH process spawns)
+    const cfgRes = await fetch(`${daemon.url}/api/remote-access/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ relayProfileId: nasProfile.id, relayRemotePort: 47900 }),
+    }).then((r) => r.json());
+    expect(cfgRes.status.relay).toMatchObject({
+      configured: true,
+      profileId: nasProfile.id,
+      profileName: 'Campus NAS Relay',
+      host: '10.101.8.6',
+      remotePort: 47900,
+      state: 'disabled',
+      publicUrl: 'http://10.101.8.6:47900',
+    });
+
+    // 3. Explicit host=relay selects the fixed relay URL
+    const relayUrlRes = await fetch(`${daemon.url}/api/remote-access/status?host=relay`).then((r) => r.json());
+    expect(relayUrlRes.status.primaryUrl).toBe('http://10.101.8.6:47900');
+
+    // 4. Invalid relay port rejected cleanly
+    const badPortRes = await fetch(`${daemon.url}/api/remote-access/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ relayRemotePort: 80 }),
+    });
+    expect(badPortRes.status).toBe(500);
+
+    // 5. Clearing relayProfileId disables relay cleanly
+    const clearRes = await fetch(`${daemon.url}/api/remote-access/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ relayProfileId: null }),
+    }).then((r) => r.json());
+    expect(clearRes.status.relay.configured).toBe(false);
+    expect(clearRes.status.relay.publicUrl).toBeNull();
+  });
 });

@@ -1592,6 +1592,8 @@ export class HarnessStore {
     enabled: boolean;
     port: number;
     customPublicUrl?: string;
+    relayProfileId?: string;
+    relayRemotePort: number;
     secretKey: string;
     sessions: import('@theteam/shared').RemoteDeviceSession[];
   }): void {
@@ -1610,6 +1612,8 @@ export class HarnessStore {
     enabled: boolean;
     port: number;
     customPublicUrl?: string;
+    relayProfileId?: string;
+    relayRemotePort: number;
     secretKey: string;
     sessions: import('@theteam/shared').RemoteDeviceSession[];
   } {
@@ -1623,6 +1627,8 @@ export class HarnessStore {
           enabled: boolean;
           port: number;
           customPublicUrl?: string;
+          relayProfileId?: string;
+          relayRemotePort?: number;
           secretKey: string;
           sessions: import('@theteam/shared').RemoteDeviceSession[];
         }>;
@@ -1634,6 +1640,11 @@ export class HarnessStore {
         const port =
           Number.isInteger(portNum) && portNum >= 1024 && portNum <= 65535 && portNum !== 47821
             ? portNum
+            : 47822;
+        const relayPortNum = Number(parsed.relayRemotePort);
+        const relayRemotePort =
+          Number.isInteger(relayPortNum) && relayPortNum >= 1024 && relayPortNum <= 65535
+            ? relayPortNum
             : 47822;
         const sessions = Array.isArray(parsed.sessions)
           ? parsed.sessions
@@ -1652,6 +1663,11 @@ export class HarnessStore {
             typeof parsed.customPublicUrl === 'string' && parsed.customPublicUrl.trim()
               ? parsed.customPublicUrl.trim().replace(/\/+$/, '')
               : undefined,
+          relayProfileId:
+            typeof parsed.relayProfileId === 'string' && parsed.relayProfileId.trim()
+              ? parsed.relayProfileId.trim()
+              : undefined,
+          relayRemotePort,
           secretKey,
           sessions,
         };
@@ -1663,6 +1679,8 @@ export class HarnessStore {
       enabled: false,
       port: 47822,
       customPublicUrl: undefined,
+      relayProfileId: undefined,
+      relayRemotePort: 47822,
       secretKey: randomBytes(32).toString('hex'),
       sessions: [] as import('@theteam/shared').RemoteDeviceSession[],
     };
@@ -1685,6 +1703,14 @@ export class HarnessStore {
       }
       nextPort = n;
     }
+    let nextRelayPort = cur.relayRemotePort;
+    if (patch.relayRemotePort !== undefined) {
+      const n = Number(patch.relayRemotePort);
+      if (!Number.isInteger(n) || n < 1024 || n > 65535) {
+        throw new Error('跳板远端端口必须在 1024 ~ 65535 之间');
+      }
+      nextRelayPort = n;
+    }
     let nextPublicUrl = cur.customPublicUrl;
     if (patch.customPublicUrl !== undefined) {
       const cleaned = patch.customPublicUrl.trim().replace(/\/+$/, '');
@@ -1696,11 +1722,18 @@ export class HarnessStore {
         nextPublicUrl = cleaned;
       }
     }
+    let nextRelayProfileId = cur.relayProfileId;
+    if (patch.relayProfileId !== undefined) {
+      const cleaned = String(patch.relayProfileId ?? '').trim();
+      nextRelayProfileId = cleaned || undefined;
+    }
     const next = {
       ...cur,
       enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : cur.enabled,
       port: nextPort,
       customPublicUrl: nextPublicUrl,
+      relayProfileId: nextRelayProfileId,
+      relayRemotePort: nextRelayPort,
     };
     this.writeRemoteAccessState(next);
     return next;

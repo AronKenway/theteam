@@ -1,6 +1,8 @@
+import { spawn, type ChildProcess } from 'node:child_process';
 import { createHmac, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,7 +14,10 @@ import type {
   RemoteDeviceSession,
   RemoteNetworkAddress,
   RemotePairingCodeInfo,
+  RemoteRelayStatus,
+  VpsProfile,
 } from '@theteam/shared';
+import { buildSshEnv } from '../bridge/ssh-relay.js';
 import type { HarnessStore } from '../storage/workspace-store.js';
 
 export const REMOTE_SESSION_COOKIE = 'tt_remote_session';
@@ -183,6 +188,18 @@ export class RemoteGatewayManager {
   private readonly remoteSocketsBySession = new Map<string, Set<WebSocket>>();
   private readonly webDistDirOverride?: string | null;
 
+  // Supervised reverse SSH tunnel (e.g. campus fixed-IP NAS 10.101.8.6:47822 or VPS)
+  private relayProc: ChildProcess | null = null;
+  private relayRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private relayWantRunning = false;
+  private relayRetryDelayMs = 3000;
+  private relayGeneration = 0;
+  private relayState: RemoteRelayStatus['state'] = 'disabled';
+  private relayConnectedAt: string | undefined;
+  private relayLastError: string | undefined;
+  private relayBoundProfile: VpsProfile | null = null;
+  private relayBoundRemotePort = 47822;
+
   constructor(
     private readonly store: HarnessStore,
     private readonly handlers: {
@@ -222,6 +239,9 @@ export class RemoteGatewayManager {
     if (!state.enabled) return;
     try {
       await this.start(state.port);
+      if (state.relayProfileId) {
+        await this.syncRelayTunnel(false);
+      }
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : String(err);
     }
@@ -234,16 +254,17 @@ export class RemoteGatewayManager {
       await this.stop();
       return this.getStatus(true);
     }
-    if (this.isRunning && this.runningPort === next.port) {
-      return this.getStatus(true);
+    const needRestartServer = !this.isRunning || this.runningPort !== next.port;
+    if (needRestartServer) {
+      await this.stop();
+      try {
+        await this.start(next.port);
+      } catch (err) {
+        this.lastError = err instanceof Error ? err.message : String(err);
+        throw err;
+      }
     }
-    await this.stop();
-    try {
-      await this.start(next.port);
-    } catch (err) {
-      this.lastError = err instanceof Error ? err.message : String(err);
-      throw err;
-    }
+    await this.syncRelayTunnel(true);
     return this.getStatus(true);
   }
 
@@ -299,6 +320,8 @@ export class RemoteGatewayManager {
   }
 
   async stop(): Promise<void> {
+    this.stopRelayTunnel();
+
     for (const set of this.remoteSocketsBySession.values()) {
       for (const ws of set) {
         try {
@@ -315,6 +338,221 @@ export class RemoteGatewayManager {
     this.runningPort = null;
     if (!srv) return;
     await new Promise<void>((resolve) => srv.close(() => resolve()));
+  }
+
+  private stopRelayTunnel(): void {
+    this.relayWantRunning = false;
+    this.relayGeneration += 1;
+    if (this.relayRetryTimer) {
+      clearTimeout(this.relayRetryTimer);
+      this.relayRetryTimer = null;
+    }
+    if (this.relayProc) {
+      const p = this.relayProc;
+      this.relayProc = null;
+      try {
+        p.kill();
+      } catch {
+        // ignore
+      }
+    }
+    this.relayState = 'disabled';
+    this.relayConnectedAt = undefined;
+    this.relayLastError = undefined;
+    this.relayBoundProfile = null;
+  }
+
+  /**
+   * Synchronizes the supervised reverse SSH tunnel (`-R 0.0.0.0:<remotePort>:127.0.0.1:<localPort>`)
+   * against persisted config. When `waitForConnect` is true, awaits up to ~2.5s so immediate UI
+   * toggles return live connected status and NAS/VPS QR code on the first response.
+   */
+  private async syncRelayTunnel(waitForConnect: boolean): Promise<void> {
+    const state = this.store.getRemoteAccessState();
+    if (!this.isRunning || !state.enabled || !state.relayProfileId) {
+      this.stopRelayTunnel();
+      return;
+    }
+    const profile = this.store.getVpsProfile(state.relayProfileId);
+    if (!profile) {
+      this.stopRelayTunnel();
+      this.relayState = 'error';
+      this.relayLastError = '选定的中继服务器配置不存在，请重新选择。';
+      return;
+    }
+
+    const sameTarget =
+      this.relayWantRunning &&
+      this.relayBoundProfile?.id === profile.id &&
+      this.relayBoundProfile?.host === profile.host &&
+      this.relayBoundProfile?.port === profile.port &&
+      this.relayBoundRemotePort === state.relayRemotePort &&
+      (this.relayState === 'connected' || this.relayState === 'connecting');
+    if (sameTarget) return;
+
+    this.stopRelayTunnel();
+    this.relayWantRunning = true;
+    this.relayRetryDelayMs = 3000;
+    this.relayBoundProfile = profile;
+    this.relayBoundRemotePort = state.relayRemotePort;
+    const gen = this.relayGeneration;
+
+    const launchPromise = this.launchRelayAttempt(profile, state.relayRemotePort, gen);
+    if (waitForConnect) {
+      await launchPromise;
+    }
+  }
+
+  private async launchRelayAttempt(
+    profile: VpsProfile,
+    remotePort: number,
+    gen: number,
+  ): Promise<void> {
+    if (!this.relayWantRunning || gen !== this.relayGeneration || !this.runningPort) return;
+    const localPort = this.runningPort;
+    this.relayState = this.relayConnectedAt ? 'reconnecting' : 'connecting';
+    this.relayLastError = undefined;
+
+    const password = this.store.getVpsProfilePassword(profile.id);
+    const usePassword = profile.authMethod === 'password' && Boolean(password);
+    const args: string[] = [
+      '-N',
+      '-p',
+      String(profile.port || 22),
+      '-l',
+      profile.username,
+      '-o',
+      'IPQoS=none',
+      '-o',
+      'TCPKeepAlive=yes',
+      '-o',
+      'ServerAliveInterval=15',
+      '-o',
+      'ServerAliveCountMax=3',
+      '-o',
+      'ConnectTimeout=10',
+      '-o',
+      'ExitOnForwardFailure=yes',
+      '-o',
+      'StrictHostKeyChecking=accept-new',
+    ];
+
+    if (usePassword) {
+      args.push(
+        '-o',
+        'PubkeyAuthentication=no',
+        '-o',
+        'PreferredAuthentications=password,keyboard-interactive',
+        '-o',
+        'NumberOfPasswordPrompts=1',
+      );
+    } else {
+      args.push('-o', 'BatchMode=yes');
+      if (profile.authMethod === 'key' && profile.privateKeyPath) {
+        args.push('-i', profile.privateKeyPath, '-o', 'IdentitiesOnly=yes');
+      }
+    }
+
+    args.push('-R', `0.0.0.0:${remotePort}:127.0.0.1:${localPort}`, '--', profile.host);
+
+    const env = buildSshEnv(profile, password);
+    const child = spawn('ssh', args, {
+      stdio: ['ignore', 'ignore', 'pipe'],
+      env,
+      windowsHide: true,
+    });
+    this.relayProc = child;
+
+    let stderrBuf = '';
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderrBuf += chunk.toString('utf8');
+      if (stderrBuf.length > 2000) stderrBuf = stderrBuf.slice(-2000);
+    });
+
+    let settled = false;
+    let resolveInitial!: () => void;
+    const initialDone = new Promise<void>((r) => {
+      resolveInitial = r;
+    });
+    const finishInitial = () => {
+      if (!settled) {
+        settled = true;
+        resolveInitial();
+      }
+    };
+
+    const probeTimer = setTimeout(async () => {
+      if (gen !== this.relayGeneration || this.relayProc !== child || child.exitCode !== null) {
+        finishInitial();
+        return;
+      }
+      // Verify the remote port actually accepts connections if reachable from this network
+      const reachable = await probeTcpReachable(profile.host, remotePort, 1500);
+      if (gen !== this.relayGeneration || this.relayProc !== child || child.exitCode !== null) {
+        finishInitial();
+        return;
+      }
+      this.relayState = 'connected';
+      this.relayConnectedAt = new Date().toISOString();
+      this.relayRetryDelayMs = 3000;
+      if (!reachable) {
+        this.relayLastError = `隧道已建立，但本机探测 ${profile.host}:${remotePort} 超时（请确认中继容器/防火墙已开放端口 ${remotePort}）`;
+      } else {
+        this.relayLastError = undefined;
+      }
+      finishInitial();
+    }, 1400);
+
+    const handleExit = (reason: string) => {
+      clearTimeout(probeTimer);
+      if (this.relayProc === child) this.relayProc = null;
+      if (gen !== this.relayGeneration || !this.relayWantRunning) {
+        finishInitial();
+        return;
+      }
+      const cleanErr = stderrBuf.trim().split(/\r?\n/).filter(Boolean).slice(-2).join(' | ');
+      this.relayLastError = cleanErr || reason;
+      this.relayState = 'reconnecting';
+      finishInitial();
+
+      const delay = this.relayRetryDelayMs;
+      this.relayRetryDelayMs = Math.min(15_000, Math.round(this.relayRetryDelayMs * 1.6));
+      this.relayRetryTimer = setTimeout(() => {
+        this.relayRetryTimer = null;
+        void this.launchRelayAttempt(profile, remotePort, gen);
+      }, delay);
+    };
+
+    child.once('error', (err) => handleExit(err.message));
+    child.once('exit', (code, signal) => {
+      handleExit(`SSH 跳板连接断开（exit=${code ?? 'null'}${signal ? `/${signal}` : ''}）`);
+    });
+
+    await initialDone;
+  }
+
+  private buildRelayStatus(state: ReturnType<HarnessStore['getRemoteAccessState']>): RemoteRelayStatus {
+    const profile = state.relayProfileId
+      ? this.relayBoundProfile?.id === state.relayProfileId
+        ? this.relayBoundProfile
+        : this.store.getVpsProfile(state.relayProfileId)
+      : null;
+    const configured = Boolean(state.relayProfileId && profile);
+    const publicUrl =
+      configured && profile
+        ? `http://${profile.host}:${state.relayRemotePort}`
+        : null;
+    return {
+      configured,
+      profileId: profile?.id,
+      profileName: profile?.name,
+      host: profile?.host,
+      remotePort: state.relayRemotePort,
+      state: !state.enabled || !configured ? 'disabled' : this.relayState,
+      publicUrl,
+      connectedAt: this.relayConnectedAt,
+      lastError: this.relayLastError,
+    };
   }
 
   generatePairingCode(): RemotePairingCodeInfo {
@@ -426,10 +664,23 @@ export class RemoteGatewayManager {
     const state = this.store.getRemoteAccessState();
     const effectivePort = this.runningPort ?? state.port;
     const addresses = discoverLanAddresses(effectivePort);
-    const chosenAddr =
-      (preferredHost ? addresses.find((a) => a.address === preferredHost) : undefined) ??
-      addresses[0];
-    const primaryUrl = state.customPublicUrl || chosenAddr?.url || null;
+    const relay = this.buildRelayStatus(state);
+
+    let chosenUrl: string | null = null;
+    if (preferredHost === 'relay' && relay.publicUrl) {
+      chosenUrl = relay.publicUrl;
+    } else if (preferredHost) {
+      chosenUrl = addresses.find((a) => a.address === preferredHost)?.url ?? null;
+    }
+
+    // Smart auto-priority: Custom URL > Connected Fixed Relay (e.g. Campus NAS) > Local LAN IP
+    const primaryUrl =
+      chosenUrl ||
+      state.customPublicUrl ||
+      (relay.state === 'connected' && relay.publicUrl ? relay.publicUrl : null) ||
+      addresses[0]?.url ||
+      relay.publicUrl ||
+      null;
     const pairingUrl =
       includeSecrets && this.isRunning && primaryUrl
         ? `${primaryUrl}/?pair=${encodeURIComponent(this.createPairToken())}`
@@ -444,6 +695,7 @@ export class RemoteGatewayManager {
       bindHost: '0.0.0.0',
       webDistAvailable: Boolean(this.getWebDistDir()),
       customPublicUrl: state.customPublicUrl,
+      relay,
       addresses,
       primaryUrl,
       pairingUrl,
@@ -668,6 +920,20 @@ export class RemoteGatewayManager {
     });
     fs.createReadStream(candidate).pipe(res);
   }
+}
+
+function probeTcpReachable(host: string, port: number, timeoutMs: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const sock = net.createConnection({ host, port });
+    const done = (ok: boolean) => {
+      clearTimeout(timer);
+      sock.destroy();
+      resolve(ok);
+    };
+    const timer = setTimeout(() => done(false), timeoutMs);
+    sock.once('connect', () => done(true));
+    sock.once('error', () => done(false));
+  });
 }
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {

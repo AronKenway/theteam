@@ -1,6 +1,6 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
-import type { RemoteAccessStatus } from '@theteam/shared';
+import type { RemoteAccessStatus, VpsProfile } from '@theteam/shared';
 import {
   Check,
   Copy,
@@ -10,6 +10,7 @@ import {
   LogOut,
   QrCode,
   RefreshCw,
+  Server,
   ShieldAlert,
   ShieldCheck,
   Smartphone,
@@ -22,49 +23,73 @@ import { copyTextToClipboard, daemonApi } from '../lib/api';
 interface RemoteAccessPanelProps {
   remoteMode: 'local' | 'remote';
   remoteDeviceLabel?: string;
+  profiles?: VpsProfile[];
   onLogoutRemote?: () => Promise<void>;
 }
 
 export const RemoteAccessPanel: React.FC<RemoteAccessPanelProps> = ({
   remoteMode,
   remoteDeviceLabel,
+  profiles = [],
   onLogoutRemote,
 }) => {
   const [status, setStatus] = useState<RemoteAccessStatus | null>(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [savingRelay, setSavingRelay] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [selectedHost, setSelectedHost] = useState<string>('');
+  const [manualHost, setManualHost] = useState<string | undefined>(undefined);
   const [portInput, setPortInput] = useState<string>('47822');
   const [publicUrlInput, setPublicUrlInput] = useState<string>('');
+  const [relayProfileIdInput, setRelayProfileIdInput] = useState<string>('');
+  const [relayPortInput, setRelayPortInput] = useState<string>('47822');
+  const relayFormDirtyRef = useRef(false);
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [confirmRotate, setConfirmRotate] = useState(false);
 
-  const loadStatus = useCallback(async (preferredHost?: string) => {
+  const syncInputsFromStatus = useCallback((next: RemoteAccessStatus, syncRelayFields: boolean) => {
+    setPortInput(String(next.port));
+    setPublicUrlInput(next.customPublicUrl || '');
+    if (syncRelayFields) {
+      setRelayProfileIdInput(next.relay.profileId || '');
+      setRelayPortInput(String(next.relay.remotePort || 47822));
+      relayFormDirtyRef.current = false;
+    }
+  }, []);
+
+  const loadStatus = useCallback(async (preferredHost?: string, silent = false) => {
     if (remoteMode === 'remote') return;
-    setLoading(true);
-    setError(null);
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       const res = await daemonApi.getRemoteAccessStatus(preferredHost || undefined);
       setStatus(res.status);
-      setPortInput(String(res.status.port));
-      setPublicUrlInput(res.status.customPublicUrl || '');
-      setSelectedHost((prev) => {
-        if (preferredHost) return preferredHost;
-        if (prev && res.status.addresses.some((a) => a.address === prev)) return prev;
-        return res.status.addresses[0]?.address || '';
-      });
+      syncInputsFromStatus(res.status, !silent && !relayFormDirtyRef.current);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '加载远程访问状态失败');
+      if (!silent) {
+        setError(err instanceof Error ? err.message : '加载远程访问状态失败');
+      }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
-  }, [remoteMode]);
+  }, [remoteMode, syncInputsFromStatus]);
 
   useEffect(() => {
     void loadStatus();
   }, [loadStatus]);
+
+  // Auto-poll every 3s while relay tunnel is connecting or reconnecting so status & QR flip automatically
+  useEffect(() => {
+    if (remoteMode === 'remote' || !status?.running) return;
+    if (status.relay.state !== 'connecting' && status.relay.state !== 'reconnecting') return;
+    const timer = window.setInterval(() => {
+      void loadStatus(manualHost, true);
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [remoteMode, status?.running, status?.relay.state, manualHost, loadStatus]);
 
   // Generate offline QR code SVG/PNG data URL whenever pairingUrl updates
   useEffect(() => {
@@ -104,10 +129,31 @@ export const RemoteAccessPanel: React.FC<RemoteAccessPanelProps> = ({
     try {
       const res = await daemonApi.updateRemoteAccessConfig({ enabled: !status.enabled });
       setStatus(res.status);
+      setManualHost(undefined);
     } catch (err) {
       setError(err instanceof Error ? err.message : '切换远程访问状态失败');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSaveRelayConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const relayPortNum = Number(relayPortInput.trim() || '47822');
+    setSavingRelay(true);
+    setError(null);
+    try {
+      const res = await daemonApi.updateRemoteAccessConfig({
+        relayProfileId: relayProfileIdInput.trim() || null,
+        relayRemotePort: relayPortNum,
+      });
+      setStatus(res.status);
+      setManualHost(undefined);
+      syncInputsFromStatus(res.status, true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '保存跳板配置失败');
+    } finally {
+      setSavingRelay(false);
     }
   };
 
@@ -122,6 +168,7 @@ export const RemoteAccessPanel: React.FC<RemoteAccessPanelProps> = ({
         customPublicUrl: publicUrlInput.trim(),
       });
       setStatus(res.status);
+      setManualHost(undefined);
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存配置失败');
     } finally {
@@ -133,7 +180,11 @@ export const RemoteAccessPanel: React.FC<RemoteAccessPanelProps> = ({
     setError(null);
     try {
       const res = await daemonApi.generateRemotePairingCode();
-      setStatus(res.status);
+      if (manualHost) {
+        await loadStatus(manualHost);
+      } else {
+        setStatus(res.status);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : '刷新配对码失败');
     }
@@ -193,6 +244,21 @@ export const RemoteAccessPanel: React.FC<RemoteAccessPanelProps> = ({
   const formattedCode = status?.pairingCode?.code
     ? `${status.pairingCode.code.slice(0, 3)} ${status.pairingCode.code.slice(3)}`
     : '';
+
+  const relayStatus = status?.relay;
+  const dropdownValue = (() => {
+    if (!status) return '';
+    if (manualHost) return manualHost;
+    if (relayStatus?.configured && relayStatus.publicUrl && status.primaryUrl === relayStatus.publicUrl) {
+      return 'relay';
+    }
+    const matchedLan = status.addresses.find((a) => a.url === status.primaryUrl)?.address;
+    return matchedLan || status.addresses[0]?.address || (relayStatus?.publicUrl ? 'relay' : '');
+  })();
+
+  const isUsingRelayUrl = Boolean(
+    status?.primaryUrl && relayStatus?.publicUrl && status.primaryUrl === relayStatus.publicUrl,
+  );
 
   return (
     <div className="space-y-5">
@@ -280,11 +346,31 @@ export const RemoteAccessPanel: React.FC<RemoteAccessPanelProps> = ({
           {/* URL, Interface Selector & 6-Digit Code */}
           <div className="flex min-w-0 flex-col justify-between space-y-3">
             <div className="space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-[var(--text-primary)]">本机局域网访问地址</span>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-xs font-semibold text-[var(--text-primary)]">远程访问地址</span>
+                  {isUsingRelayUrl && relayStatus?.state === 'connected' ? (
+                    <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                      <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                      固定跳板已连通（全校跨网段）
+                    </span>
+                  ) : relayStatus?.configured && relayStatus.state === 'reconnecting' ? (
+                    <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-300">
+                      跳板暂不可达 · 已回退局域网直连
+                    </span>
+                  ) : status.customPublicUrl ? (
+                    <span className="rounded-full border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-300">
+                      自定义访问地址
+                    </span>
+                  ) : (
+                    <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-hover)] px-2 py-0.5 text-[10px] text-[var(--text-muted)]">
+                      同局域网 Wi-Fi 直连
+                    </span>
+                  )}
+                </div>
                 <button
                   type="button"
-                  onClick={() => void loadStatus(selectedHost)}
+                  onClick={() => void loadStatus(manualHost)}
                   className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >
                   <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
@@ -292,24 +378,32 @@ export const RemoteAccessPanel: React.FC<RemoteAccessPanelProps> = ({
                 </button>
               </div>
 
-              {status.addresses.length > 0 && !status.customPublicUrl && (
-                <select
-                  value={selectedHost}
-                  onChange={(e) => {
-                    const nextHost = e.target.value;
-                    setSelectedHost(nextHost);
-                    void loadStatus(nextHost);
-                  }}
-                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
-                >
-                  {status.addresses.map((a) => (
-                    <option key={a.address} value={a.address} className="bg-[#141923] text-slate-100">
-                      {a.recommended ? '★ ' : ''}
-                      {a.name} — {a.url}
-                    </option>
-                  ))}
-                </select>
-              )}
+              {(status.addresses.length > 0 || Boolean(relayStatus?.configured && relayStatus.publicUrl)) &&
+                !status.customPublicUrl && (
+                  <select
+                    value={dropdownValue}
+                    onChange={(e) => {
+                      const nextHost = e.target.value;
+                      setManualHost(nextHost);
+                      void loadStatus(nextHost);
+                    }}
+                    className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                  >
+                    {relayStatus?.configured && relayStatus.publicUrl && (
+                      <option value="relay" className="bg-[#141923] text-slate-100">
+                        {relayStatus.state === 'connected' ? '★ ' : ''}
+                        固定跳板（{relayStatus.profileName || 'SSH 中继'}）— {relayStatus.publicUrl}
+                        {relayStatus.state === 'connected' ? ' · 全校跨网段推荐' : ' · 连接中/未连通'}
+                      </option>
+                    )}
+                    {status.addresses.map((a) => (
+                      <option key={a.address} value={a.address} className="bg-[#141923] text-slate-100">
+                        {!relayStatus?.configured && a.recommended ? '★ ' : ''}
+                        {a.name} — {a.url}（同局域网直连）
+                      </option>
+                    ))}
+                  </select>
+                )}
 
               {status.primaryUrl && (
                 <div className="flex items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2">
@@ -363,6 +457,114 @@ export const RemoteAccessPanel: React.FC<RemoteAccessPanelProps> = ({
           </div>
         </div>
       )}
+
+      {/* Campus Fixed NAS / SSH Reverse Relay Tunnel Card */}
+      <form
+        onSubmit={(e) => void handleSaveRelayConfig(e)}
+        className="space-y-3 rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-card)]/60 p-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
+            <Server className="h-3.5 w-3.5 text-emerald-400" />
+            <span>固定跳板映射（校园网 NAS / SSH 反向隧道 · 全校跨网段）</span>
+          </div>
+
+          {relayStatus?.state === 'connected' && relayStatus.publicUrl ? (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-0.5 font-mono text-[10.5px] font-medium text-emerald-300">
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+              已连通 · {relayStatus.publicUrl}
+            </span>
+          ) : relayStatus?.state === 'connecting' ? (
+            <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/40 bg-sky-500/15 px-2.5 py-0.5 text-[10.5px] font-medium text-sky-300">
+              <Loader2 className="h-3 w-3 animate-spin" />
+              正在连接跳板...
+            </span>
+          ) : relayStatus?.state === 'reconnecting' ? (
+            <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/15 px-2.5 py-0.5 text-[10.5px] font-medium text-amber-300">
+              <Loader2 className="h-3 w-3 animate-spin" />
+              断线自动重连中（已回退局域网）
+            </span>
+          ) : relayStatus?.state === 'error' ? (
+            <span className="rounded-full border border-rose-500/40 bg-rose-500/15 px-2.5 py-0.5 text-[10.5px] font-medium text-rose-300">
+              配置异常
+            </span>
+          ) : relayStatus?.configured ? (
+            <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-hover)] px-2.5 py-0.5 text-[10.5px] text-[var(--text-muted)]">
+              已配置（开启远程控制台后自动连通）
+            </span>
+          ) : (
+            <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-hover)] px-2.5 py-0.5 text-[10.5px] text-[var(--text-muted)]">
+              未启用
+            </span>
+          )}
+        </div>
+
+        <p className="text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+          绑定校内固定 IP 的 NAS（或公网 VPS）作为加密 SSH 反向跳板后，无论电脑在实验室路由器、宿舍还是图书馆切换 Wi-Fi，手机都只需访问同一个固定地址，主屏幕图标与 30 天登录态不会失效；若电脑带离校园网，会自动回退本机局域网直连。
+        </p>
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_140px]">
+          <label className="block space-y-1 text-xs">
+            <span className="text-[var(--text-secondary)]">中继服务器（复用已保存的 SSH / NAS 配置）</span>
+            <select
+              value={relayProfileIdInput}
+              onChange={(e) => {
+                setRelayProfileIdInput(e.target.value);
+                relayFormDirtyRef.current = true;
+              }}
+              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+            >
+              <option value="" className="bg-[#141923] text-slate-100">
+                不使用跳板（仅同局域网 Wi-Fi 直连）
+              </option>
+              {profiles.map((p) => (
+                <option key={p.id} value={p.id} className="bg-[#141923] text-slate-100">
+                  {p.name} ({p.host}:{p.port})
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="block space-y-1 text-xs">
+            <span className="text-[var(--text-secondary)]">跳板对外端口</span>
+            <input
+              type="number"
+              min={1024}
+              max={65535}
+              value={relayPortInput}
+              onChange={(e) => {
+                setRelayPortInput(e.target.value);
+                relayFormDirtyRef.current = true;
+              }}
+              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-1.5 font-mono text-xs outline-none focus:border-[var(--accent)]"
+            />
+          </label>
+        </div>
+
+        {relayStatus?.lastError && (
+          <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-200">
+            跳板状态提示：{relayStatus.lastError}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[11px] text-[var(--text-muted)]">
+            {profiles.length === 0
+              ? '暂无已保存的 SSH 服务器，可先在「模型与算力」页添加 NAS / VPS。'
+              : '提示：仅映射独立认证端口，NAS 本身不存聊天记录且不接管 AI 账号。'}
+          </span>
+          <button
+            type="submit"
+            disabled={savingRelay}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+          >
+            {savingRelay && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+            <span>
+              {!relayProfileIdInput && relayStatus?.configured ? '断开并关闭跳板' : '保存并连接跳板'}
+            </span>
+          </button>
+        </div>
+      </form>
 
       {/* Port & Optional Public URL (Phase 2 ready) */}
       <form
