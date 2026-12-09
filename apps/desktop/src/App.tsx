@@ -2222,7 +2222,7 @@ export function App() {
         style={isMobileViewport ? undefined : { width: leftSidebarWidth }}
         className={
           isMobileViewport
-            ? `fixed inset-y-0 left-0 z-50 flex w-[84vw] max-w-[304px] flex-col border-r border-[var(--border-strong)] bg-[var(--bg-sidebar)] shadow-2xl transition-transform duration-200 ${
+            ? `fixed inset-y-0 left-0 z-50 flex w-[84vw] max-w-[304px] flex-col border-r border-[var(--border-strong)] bg-[var(--bg-sidebar)] pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] shadow-2xl transition-transform duration-200 ${
                 mobileSidebarOpen ? 'translate-x-0' : '-translate-x-full pointer-events-none'
               }`
             : 'relative flex shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]'
@@ -2946,7 +2946,7 @@ export function App() {
           return (
             <header
               ref={headerRef}
-              className="relative z-30 flex h-13 shrink-0 items-center justify-between gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/90 px-2.5 backdrop-blur-md sm:gap-2 sm:px-3 xl:gap-3 xl:px-4"
+              className="relative z-30 flex h-[calc(3.25rem+env(safe-area-inset-top))] shrink-0 items-center justify-between gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/90 px-2.5 pt-[env(safe-area-inset-top)] backdrop-blur-md sm:gap-2 sm:px-3 xl:gap-3 xl:px-4"
             >
               <div className="flex min-w-0 flex-1 items-center gap-2 text-xs">
                 {isMobileViewport && (
@@ -3395,7 +3395,7 @@ export function App() {
               style={isMobileViewport ? undefined : { width: rightDrawerWidth }}
               className={
                 isMobileViewport
-                  ? 'fixed inset-y-0 right-0 z-50 w-[94vw] max-w-[440px] border-l border-[var(--border-strong)] bg-[var(--bg-sidebar)] shadow-2xl animate-prism-pop'
+                  ? 'fixed inset-y-0 right-0 z-50 w-[94vw] max-w-[440px] border-l border-[var(--border-strong)] bg-[var(--bg-sidebar)] pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] shadow-2xl animate-prism-pop'
                   : 'relative shrink-0 border-l border-[var(--border-subtle)] animate-prism-pop'
               }
             >
@@ -3404,7 +3404,7 @@ export function App() {
                   type="button"
                   onClick={() => setRightOpen(false)}
                   title="关闭抽屉"
-                  className="absolute right-2.5 top-2.5 z-40 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-popover)] p-1.5 text-[var(--text-secondary)] shadow"
+                  className="absolute right-2.5 top-[calc(0.625rem+env(safe-area-inset-top))] z-40 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-popover)] p-1.5 text-[var(--text-secondary)] shadow"
                 >
                   <X className="h-4 w-4" />
                 </button>
@@ -4304,7 +4304,7 @@ export function App() {
         );
         if (finishedWatches.length === 0) return null;
         return (
-          <div className="fixed right-5 top-14 z-50 flex w-96 max-w-[92vw] flex-col gap-2.5">
+          <div className="fixed right-5 top-[calc(3.5rem+env(safe-area-inset-top))] z-50 flex w-96 max-w-[92vw] flex-col gap-2.5">
             {finishedWatches.slice(0, 3).map((w) => {
               const ok = w.status === 'completed';
               const busy = analyzingWatchId === w.id;

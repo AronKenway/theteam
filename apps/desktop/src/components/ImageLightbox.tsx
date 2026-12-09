@@ -320,7 +320,7 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({ src, alt, onClose 
       aria-label={alt || '图片查看器'}
     >
       {/* Top Bar: Title + Native Dimensions + Close */}
-      <div className="pointer-events-none fixed inset-x-0 top-0 z-20 flex items-center justify-between gap-3 px-4 py-3 sm:px-6 sm:py-4">
+      <div className="pointer-events-none fixed inset-x-0 top-0 z-20 flex items-center justify-between gap-3 px-4 pb-3 pt-[max(0.75rem,env(safe-area-inset-top))] sm:px-6 sm:pb-4 sm:pt-[max(1rem,env(safe-area-inset-top))]">
         <div className="pointer-events-auto flex min-w-0 items-center gap-2 rounded-full border border-white/12 bg-black/60 px-3.5 py-1.5 text-xs text-white/90 backdrop-blur-md">
           <span className="max-w-[55vw] truncate font-medium">{alt || '图片预览'}</span>
           {naturalSize && (
@@ -375,7 +375,7 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({ src, alt, onClose 
       </div>
 
       {/* Bottom Floating Zoom Toolbar */}
-      <div className="pointer-events-none fixed inset-x-0 bottom-4 z-20 flex flex-col items-center gap-1.5 px-3">
+      <div className="pointer-events-none fixed inset-x-0 bottom-[max(1rem,env(safe-area-inset-bottom))] z-20 flex flex-col items-center gap-1.5 px-3">
         <div
           onClick={(e) => e.stopPropagation()}
           className="pointer-events-auto flex items-center gap-1 rounded-full border border-white/15 bg-[#0f131b]/88 px-2.5 py-1.5 text-white/90 shadow-2xl backdrop-blur-md"

@@ -541,7 +541,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-2 backdrop-blur-xs sm:p-4">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 px-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-[max(0.5rem,env(safe-area-inset-top))] backdrop-blur-xs sm:p-4">
       <div className="prism-popover animate-prism-pop flex h-[90dvh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl text-[var(--text-primary)] md:h-[82vh] md:flex-row">
         {/* Left Tab Navigation Sidebar (horizontal strip on mobile) */}
         <aside className="flex shrink-0 flex-col border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/80 p-2 md:w-[196px] md:border-b-0 md:border-r md:p-3">

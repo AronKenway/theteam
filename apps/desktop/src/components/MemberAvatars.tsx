@@ -483,7 +483,7 @@ export const HeaderQuotaAvatarBar: React.FC<HeaderQuotaAvatarBarProps> = ({
             {isOpen && (
               <>
                 <div className="fixed inset-0 z-40" onClick={closePopover} />
-                <div className="fixed inset-x-3 top-14 z-50 w-auto sm:absolute sm:inset-x-auto sm:left-1/2 sm:top-12 sm:w-[364px] sm:-translate-x-1/2">
+                <div className="fixed inset-x-3 top-[calc(3.5rem+env(safe-area-inset-top))] z-50 w-auto sm:absolute sm:inset-x-auto sm:left-1/2 sm:top-12 sm:w-[364px] sm:-translate-x-1/2">
                   <div className="prism-popover animate-prism-pop relative rounded-2xl p-4 text-xs">
                     {/* Top center pointer caret aligned to clicked member pill */}
                     <span
