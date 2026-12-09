@@ -114,8 +114,35 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
   const [logContent, setLogContent] = useState('');
   const [logOffset, setLogOffset] = useState(0);
   const logBoxRef = useRef<HTMLPreElement>(null);
+  const [deletingJobId, setDeletingJobId] = useState<string | null>(null);
+  const [cleaningJobs, setCleaningJobs] = useState(false);
+  const [jobContextMenu, setJobContextMenu] = useState<{
+    x: number;
+    y: number;
+    job: ComputeJobRecord;
+  } | null>(null);
   const [upgradingAgent, setUpgradingAgent] = useState(false);
   const [upgradeNotice, setUpgradeNotice] = useState<{ ok: boolean; text: string } | null>(null);
+
+  useEffect(() => {
+    if (!jobContextMenu) return;
+    const close = () => setJobContextMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('resize', close);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('resize', close);
+    };
+  }, [jobContextMenu]);
+
+  useEffect(() => {
+    if (!open) setJobContextMenu(null);
+  }, [open]);
 
   const selectedNode = useMemo(
     () => (selectedId === 'local' ? null : nodes.find((n) => n.id === selectedId) ?? null),
@@ -499,6 +526,55 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
       void probeNode(selectedNode.id);
     } catch (err) {
       setJobError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDeleteJob = async (jobId: string) => {
+    if (!selectedNode || deletingJobId) return;
+    setDeletingJobId(jobId);
+    setJobError(null);
+    try {
+      await daemonApi.deleteComputeJob(selectedNode.id, jobId);
+      setJobs((prev) => {
+        const next = prev.filter((j) => j.id !== jobId);
+        if (activeLogJobId === jobId) {
+          setActiveLogJobId(next[0]?.id ?? null);
+          setLogContent('');
+          setLogOffset(0);
+        }
+        return next;
+      });
+      void probeNode(selectedNode.id, true);
+    } catch (err) {
+      setJobError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDeletingJobId(null);
+    }
+  };
+
+  const handleCleanupJobs = async (statuses: Array<'failed' | 'killed' | 'completed'>) => {
+    if (!selectedNode || cleaningJobs) return;
+    setCleaningJobs(true);
+    setJobError(null);
+    try {
+      const res = await daemonApi.cleanupComputeJobs(selectedNode.id, { statuses });
+      const deletedSet = new Set(res.deletedIds);
+      if (deletedSet.size > 0) {
+        setJobs((prev) => {
+          const next = prev.filter((j) => !deletedSet.has(j.id));
+          if (activeLogJobId && deletedSet.has(activeLogJobId)) {
+            setActiveLogJobId(next[0]?.id ?? null);
+            setLogContent('');
+            setLogOffset(0);
+          }
+          return next;
+        });
+      }
+      void probeNode(selectedNode.id, true);
+    } catch (err) {
+      setJobError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCleaningJobs(false);
     }
   };
 
@@ -1366,101 +1442,143 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                     </div>
 
                     {/* Jobs List + Live Log */}
-                    <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-                      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/60 p-3">
-                        <div className="mb-2 flex items-center justify-between">
-                          <span className="text-xs font-semibold text-[var(--text-primary)]">
-                            作业记录 ({jobs.length})
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => void refreshJobs(selectedNode.id)}
-                            className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                          >
-                            <RefreshCw className={`h-3 w-3 ${loadingJobs ? 'animate-spin' : ''}`} />
-                            刷新
-                          </button>
-                        </div>
-                        <div className="max-h-64 space-y-1.5 overflow-y-auto">
-                          {jobs.length === 0 ? (
-                            <div className="py-8 text-center text-[11px] text-[var(--text-muted)]">
-                              暂无远程作业记录
+                    {(() => {
+                      const failedOrKilledCount = jobs.filter(
+                        (j) => j.status === 'failed' || j.status === 'killed',
+                      ).length;
+                      return (
+                        <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+                          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/60 p-3">
+                            <div className="mb-2 flex items-center justify-between gap-2">
+                              <span className="text-xs font-semibold text-[var(--text-primary)]">
+                                作业记录 ({jobs.length})
+                              </span>
+                              <div className="flex items-center gap-2.5">
+                                {failedOrKilledCount > 0 && (
+                                  <button
+                                    type="button"
+                                    disabled={cleaningJobs}
+                                    onClick={() => void handleCleanupJobs(['failed', 'killed'])}
+                                    title="一键清理所有失败与已终止的作业记录"
+                                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-rose-300/85 transition hover:bg-rose-500/15 hover:text-rose-200 disabled:opacity-50"
+                                  >
+                                    {cleaningJobs ? (
+                                      <Loader2 className="h-3 w-3 animate-spin" />
+                                    ) : (
+                                      <Trash2 className="h-3 w-3" />
+                                    )}
+                                    清理失败 ({failedOrKilledCount})
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => void refreshJobs(selectedNode.id)}
+                                  className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                                >
+                                  <RefreshCw className={`h-3 w-3 ${loadingJobs ? 'animate-spin' : ''}`} />
+                                  刷新
+                                </button>
+                              </div>
                             </div>
-                          ) : (
-                            jobs.map((job) => (
-                              <div
-                                key={job.id}
-                                onClick={() => {
-                                  setActiveLogJobId(job.id);
-                                  setLogContent('');
-                                  setLogOffset(0);
-                                }}
-                                className={`cursor-pointer rounded-lg border p-2.5 transition ${
-                                  activeLogJobId === job.id
-                                    ? 'border-[var(--accent)]/60 bg-[var(--bg-active)]'
-                                    : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 hover:bg-[var(--bg-hover)]'
-                                }`}
-                              >
-                                <div className="flex items-center justify-between gap-2">
-                                  <span className="truncate text-xs font-medium text-[var(--text-primary)]">
-                                    {job.label}
-                                  </span>
-                                  <span
-                                    className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
-                                      job.status === 'running'
-                                        ? 'bg-amber-500/20 text-amber-300'
-                                        : job.status === 'completed'
-                                          ? 'bg-emerald-500/15 text-emerald-400'
-                                          : 'bg-rose-500/15 text-rose-300'
+                            <div
+                              onScroll={() => {
+                                if (jobContextMenu) setJobContextMenu(null);
+                              }}
+                              className="max-h-64 space-y-1.5 overflow-y-auto"
+                            >
+                              {jobs.length === 0 ? (
+                                <div className="py-8 text-center text-[11px] text-[var(--text-muted)]">
+                                  暂无远程作业记录
+                                </div>
+                              ) : (
+                                jobs.map((job) => (
+                                  <div
+                                    key={job.id}
+                                    title="左键查看日志 · 右键删除或管理记录"
+                                    onClick={() => {
+                                      setActiveLogJobId(job.id);
+                                      setLogContent('');
+                                      setLogOffset(0);
+                                    }}
+                                    onContextMenu={(e) => {
+                                      e.preventDefault();
+                                      e.stopPropagation();
+                                      setJobContextMenu({
+                                        x: Math.max(8, Math.min(e.clientX, window.innerWidth - 228)),
+                                        y: Math.max(8, Math.min(e.clientY, window.innerHeight - 200)),
+                                        job,
+                                      });
+                                    }}
+                                    className={`cursor-pointer rounded-lg border p-2.5 transition ${
+                                      deletingJobId === job.id ? 'pointer-events-none opacity-45' : ''
+                                    } ${
+                                      activeLogJobId === job.id
+                                        ? 'border-[var(--accent)]/60 bg-[var(--bg-active)]'
+                                        : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 hover:bg-[var(--bg-hover)]'
                                     }`}
                                   >
-                                    {job.status === 'running'
-                                      ? '运行中'
-                                      : job.status === 'completed'
-                                        ? '已完成'
-                                        : job.status === 'killed'
-                                          ? '已终止'
-                                          : `失败 (${job.exitCode ?? '?'})`}
-                                  </span>
-                                </div>
-                                <div className="mt-1 flex items-center justify-between text-[10px] text-[var(--text-muted)]">
-                                  <span className="font-mono uppercase">
-                                    {job.kind} · {formatTimeShort(job.startedAt)}
-                                  </span>
-                                  {job.status === 'running' && (
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        void handleKillJob(job.id);
-                                      }}
-                                      className="inline-flex items-center gap-0.5 rounded bg-rose-500/15 px-1.5 py-0.5 text-rose-300 hover:bg-rose-500/25"
-                                    >
-                                      <Square className="h-2.5 w-2.5 fill-current" />
-                                      终止
-                                    </button>
-                                  )}
-                                </div>
-                              </div>
-                            ))
-                          )}
-                        </div>
-                      </div>
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className="truncate text-xs font-medium text-[var(--text-primary)]">
+                                        {job.label}
+                                      </span>
+                                      <span
+                                        className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                                          job.status === 'running'
+                                            ? 'bg-amber-500/20 text-amber-300'
+                                            : job.status === 'completed'
+                                              ? 'bg-emerald-500/15 text-emerald-400'
+                                              : 'bg-rose-500/15 text-rose-300'
+                                        }`}
+                                      >
+                                        {job.status === 'running'
+                                          ? '运行中'
+                                          : job.status === 'completed'
+                                            ? '已完成'
+                                            : job.status === 'killed'
+                                              ? '已终止'
+                                              : `失败 (${job.exitCode ?? '?'})`}
+                                      </span>
+                                    </div>
+                                    <div className="mt-1 flex items-center justify-between text-[10px] text-[var(--text-muted)]">
+                                      <span className="font-mono uppercase">
+                                        {job.kind} · {formatTimeShort(job.startedAt)}
+                                      </span>
+                                      {job.status === 'running' && (
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            void handleKillJob(job.id);
+                                          }}
+                                          className="inline-flex items-center gap-0.5 rounded bg-rose-500/15 px-1.5 py-0.5 text-rose-300 hover:bg-rose-500/25"
+                                        >
+                                          <Square className="h-2.5 w-2.5 fill-current" />
+                                          终止
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                ))
+                              )}
+                            </div>
+                          </div>
 
-                      <div className="flex flex-col rounded-xl border border-[var(--border-subtle)] bg-black/45 p-3">
-                        <div className="mb-1.5 flex items-center justify-between text-[11px] text-zinc-400">
-                          <span>实时输出日志 {activeLogJobId ? `(#${activeLogJobId})` : ''}</span>
+                          <div className="flex flex-col rounded-xl border border-[var(--border-subtle)] bg-black/45 p-3">
+                            <div className="mb-1.5 flex items-center justify-between text-[11px] text-zinc-400">
+                              <span>实时输出日志 {activeLogJobId ? `(#${activeLogJobId})` : ''}</span>
+                            </div>
+                            <pre
+                              ref={logBoxRef}
+                              className="h-64 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-zinc-200"
+                            >
+                              {activeLogJobId
+                                ? logContent || '等待远程输出...'
+                                : '点击左侧任意任务查看实时日志'}
+                            </pre>
+                          </div>
                         </div>
-                        <pre
-                          ref={logBoxRef}
-                          className="h-64 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-zinc-200"
-                        >
-                          {activeLogJobId
-                            ? logContent || '等待远程输出...'
-                            : '点击左侧任意任务查看实时日志'}
-                        </pre>
-                      </div>
-                    </div>
+                      );
+                    })()}
                   </div>
                 )}
               </div>
@@ -1468,6 +1586,95 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
           </div>
         </div>
       </div>
+
+      {jobContextMenu && (
+        <div
+          style={{ left: jobContextMenu.x, top: jobContextMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
+          className="fixed z-[70] w-52 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-popover)] p-1.5 text-xs shadow-2xl"
+        >
+          <button
+            type="button"
+            onClick={() => {
+              const targetId = jobContextMenu.job.id;
+              setJobContextMenu(null);
+              setActiveLogJobId(targetId);
+              setLogContent('');
+              setLogOffset(0);
+            }}
+            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+          >
+            <Terminal className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+            <span>查看输出日志</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const targetId = jobContextMenu.job.id;
+              setJobContextMenu(null);
+              void navigator.clipboard.writeText(targetId).catch(() => {});
+            }}
+            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+          >
+            <Copy className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+            <span>复制任务 ID</span>
+          </button>
+
+          <div className="my-1 border-t border-[var(--border-subtle)]" />
+
+          {jobContextMenu.job.status === 'running' ? (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  const targetId = jobContextMenu.job.id;
+                  setJobContextMenu(null);
+                  void handleKillJob(targetId);
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-rose-300 hover:bg-rose-500/15"
+              >
+                <Square className="h-3.5 w-3.5 fill-current" />
+                <span>终止此任务</span>
+              </button>
+              <div className="flex items-center gap-2 px-2.5 py-1.5 text-[11px] text-[var(--text-muted)] opacity-60">
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>删除记录（需先终止）</span>
+              </div>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  const targetId = jobContextMenu.job.id;
+                  setJobContextMenu(null);
+                  void handleDeleteJob(targetId);
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-rose-300 hover:bg-rose-500/15"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>删除此作业记录</span>
+              </button>
+              {jobs.some((j) => j.status === 'failed' || j.status === 'killed') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setJobContextMenu(null);
+                    void handleCleanupJobs(['failed', 'killed']);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-amber-300 hover:bg-amber-500/15"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>
+                    清理全部失败/已终止 ({jobs.filter((j) => j.status === 'failed' || j.status === 'killed').length})
+                  </span>
+                </button>
+              )}
+            </>
+          )}
+        </div>
+      )}
     </div>
   );
 };

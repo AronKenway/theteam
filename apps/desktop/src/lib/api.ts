@@ -765,6 +765,19 @@ export const daemonApi = {
       `/api/compute/nodes/${encodeURIComponent(id)}/jobs/${encodeURIComponent(jobId)}/kill`,
       { method: 'POST', body: JSON.stringify({}) },
     ),
+  deleteComputeJob: (id: string, jobId: string) =>
+    apiFetch<{ ok: boolean; deletedJobId: string }>(
+      `/api/compute/nodes/${encodeURIComponent(id)}/jobs/${encodeURIComponent(jobId)}`,
+      { method: 'DELETE' },
+    ),
+  cleanupComputeJobs: (
+    id: string,
+    input?: { statuses?: Array<'failed' | 'killed' | 'completed'>; jobIds?: string[] },
+  ) =>
+    apiFetch<{ ok: boolean; deletedIds: string[]; deletedCount: number }>(
+      `/api/compute/nodes/${encodeURIComponent(id)}/jobs/cleanup`,
+      { method: 'POST', body: JSON.stringify(input ?? {}) },
+    ),
   listComputeWatches: () =>
     apiFetch<{ watches: ComputeWatchRecord[] }>('/api/compute/watches'),
   analyzeComputeWatch: (watchId: string) =>

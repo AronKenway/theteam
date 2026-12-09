@@ -37,7 +37,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-AGENT_VERSION = "1.1.1"
+AGENT_VERSION = "1.1.2"
 IS_WINDOWS = os.name == "nt"
 CREATE_NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
 CREATE_NEW_PROCESS_GROUP = 0x00000200 if IS_WINDOWS else 0
@@ -625,6 +625,63 @@ class ComputeAgentState:
             proc.terminate()
         return meta_copy
 
+    def _remove_job_dir(self, job_id: str) -> None:
+        if not job_id or "/" in job_id or "\\" in job_id or job_id in (".", ".."):
+            return
+        try:
+            target = self.safe_resolve(job_id, must_stay_under=self.jobs_dir)
+            if target.exists() and target != self.jobs_dir.resolve():
+                shutil.rmtree(target, ignore_errors=True)
+        except Exception:
+            pass
+
+    def delete_job(self, job_id: str) -> Dict[str, Any]:
+        clean_id = str(job_id or "").strip()
+        if not clean_id or "/" in clean_id or "\\" in clean_id or clean_id in (".", ".."):
+            raise ValueError(f"Invalid job id: {job_id}")
+        self._reconcile_adopted_jobs(force=True)
+        with self._jobs_lock:
+            meta = self._jobs.get(clean_id)
+            if not meta:
+                raise KeyError(f"Job not found: {clean_id}")
+            if meta.get("status") == "running":
+                raise ValueError("运行中的任务不能直接删除，请先终止任务后再删除。")
+            self._jobs.pop(clean_id, None)
+            self._procs.pop(clean_id, None)
+        self._remove_job_dir(clean_id)
+        return {"ok": True, "deletedJobId": clean_id}
+
+    def cleanup_jobs(
+        self,
+        statuses: Optional[List[str]] = None,
+        job_ids: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        self._reconcile_adopted_jobs(force=True)
+        allowed_statuses = {"failed", "killed", "completed"}
+        target_statuses = (
+            {str(s).strip().lower() for s in statuses if str(s).strip().lower() in allowed_statuses}
+            if statuses
+            else set()
+        )
+        target_ids = {str(j).strip() for j in job_ids if str(j).strip()} if job_ids else set()
+        if not target_statuses and not target_ids:
+            target_statuses = {"failed", "killed"}
+
+        deleted: List[str] = []
+        with self._jobs_lock:
+            for jid, meta in list(self._jobs.items()):
+                status = str(meta.get("status") or "").lower()
+                if status == "running":
+                    continue
+                if (target_ids and jid in target_ids) or (target_statuses and status in target_statuses):
+                    self._jobs.pop(jid, None)
+                    self._procs.pop(jid, None)
+                    deleted.append(jid)
+
+        for jid in deleted:
+            self._remove_job_dir(jid)
+        return {"ok": True, "deletedIds": deleted, "deletedCount": len(deleted)}
+
     def manifest(self, subdir: str) -> Dict[str, Any]:
         base = self.safe_resolve(subdir or "workspaces/default")
         files: Dict[str, Dict[str, Any]] = {}
@@ -855,6 +912,19 @@ def make_handler(state: ComputeAgentState):
                         job = state.kill_job(parts[2])
                         self._send_json(HTTPStatus.OK, {"job": job})
                         return
+                if path == "/jobs/cleanup":
+                    res = state.cleanup_jobs(
+                        statuses=body.get("statuses") if isinstance(body.get("statuses"), list) else None,
+                        job_ids=body.get("jobIds") if isinstance(body.get("jobIds"), list) else None,
+                    )
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+                if path.startswith("/jobs/") and path.endswith("/delete"):
+                    parts = path.split("/")
+                    if len(parts) == 4:
+                        res = state.delete_job(parts[2])
+                        self._send_json(HTTPStatus.OK, res)
+                        return
                 if path == "/sync/manifest":
                     self._send_json(HTTPStatus.OK, state.manifest(str(body.get("subdir") or "workspaces/default")))
                     return
@@ -877,6 +947,23 @@ def make_handler(state: ComputeAgentState):
                         str(body.get("sourceBase64") or ""),
                         str(body.get("sha256") or ""),
                     )
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+            except KeyError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+
+        def do_DELETE(self) -> None:
+            if not self._check_auth():
+                return
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            try:
+                parts = path.split("/")
+                if len(parts) == 3 and parts[1] == "jobs" and parts[2]:
+                    res = state.delete_job(parts[2])
                     self._send_json(HTTPStatus.OK, res)
                     return
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})

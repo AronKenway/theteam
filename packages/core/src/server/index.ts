@@ -1271,6 +1271,23 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         const job = await computeManager.killNodeJob(id, jobId);
         return sendJson(res, 200, { job });
       }
+      const computeJobsCleanupMatch = pathname.match(/^\/api\/compute\/nodes\/([^/]+)\/jobs\/cleanup$/);
+      if (method === 'POST' && computeJobsCleanupMatch) {
+        const id = decodeURIComponent(computeJobsCleanupMatch[1]);
+        const body = await readJsonBody<{
+          statuses?: Array<'failed' | 'killed' | 'completed'>;
+          jobIds?: string[];
+        }>(req);
+        const result = await computeManager.cleanupNodeJobs(id, body);
+        return sendJson(res, 200, result);
+      }
+      const computeJobDeleteMatch = pathname.match(/^\/api\/compute\/nodes\/([^/]+)\/jobs\/([^/]+)$/);
+      if (method === 'DELETE' && computeJobDeleteMatch) {
+        const id = decodeURIComponent(computeJobDeleteMatch[1]);
+        const jobId = decodeURIComponent(computeJobDeleteMatch[2]);
+        const result = await computeManager.deleteNodeJob(id, jobId);
+        return sendJson(res, 200, result);
+      }
       if (method === 'GET' && pathname === '/api/compute/watches') {
         return sendJson(res, 200, { watches: orchestrator.store.listComputeWatches(30) });
       }

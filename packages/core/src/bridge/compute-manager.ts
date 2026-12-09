@@ -1459,6 +1459,59 @@ export class ComputeManager {
     return { ...res.data.job, nodeId };
   }
 
+  async deleteNodeJob(nodeId: string, jobId: string): Promise<{ ok: boolean; deletedJobId: string }> {
+    try {
+      const res = await this.callNode<{ ok: boolean; deletedJobId: string }>(
+        nodeId,
+        'POST',
+        `/jobs/${encodeURIComponent(jobId)}/delete`,
+        {},
+        10_000,
+      );
+      return { ok: Boolean(res.data.ok), deletedJobId: res.data.deletedJobId || jobId };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.trim().toLowerCase() === 'not found') {
+        throw new Error(
+          `远程算力机 Agent 版本较旧，暂不支持删除作业记录；请先点击上方「一键热升级 Agent」升级到 v${getBundledComputeAgentVersion()} 后重试。`,
+        );
+      }
+      throw err;
+    }
+  }
+
+  async cleanupNodeJobs(
+    nodeId: string,
+    opts?: { statuses?: Array<'failed' | 'killed' | 'completed'>; jobIds?: string[] },
+  ): Promise<{ ok: boolean; deletedIds: string[]; deletedCount: number }> {
+    try {
+      const res = await this.callNode<{ ok: boolean; deletedIds: string[]; deletedCount: number }>(
+        nodeId,
+        'POST',
+        '/jobs/cleanup',
+        {
+          ...(opts?.statuses ? { statuses: opts.statuses } : {}),
+          ...(opts?.jobIds ? { jobIds: opts.jobIds } : {}),
+        },
+        12_000,
+      );
+      const deletedIds = Array.isArray(res.data.deletedIds) ? res.data.deletedIds : [];
+      return {
+        ok: Boolean(res.data.ok),
+        deletedIds,
+        deletedCount: typeof res.data.deletedCount === 'number' ? res.data.deletedCount : deletedIds.length,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.trim().toLowerCase() === 'not found') {
+        throw new Error(
+          `远程算力机 Agent 版本较旧，暂不支持批量清理作业记录；请先点击上方「一键热升级 Agent」升级到 v${getBundledComputeAgentVersion()} 后重试。`,
+        );
+      }
+      throw err;
+    }
+  }
+
   /**
    * Zero-downtime remote hot-upgrade of compute-agent.py on the target compute node.
    * - Uses native POST /agent/upgrade on v1.1.0+ agents.

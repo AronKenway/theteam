@@ -259,6 +259,51 @@ describe('ComputeManager & Python Compute Agent', () => {
       expect(fs.readFileSync(path.join(localWs, 'compute_outputs', 'result.txt'), 'utf8')).toBe(
         'SYNC_ROUNDTRIP_OK_99',
       );
+
+      // Verify deleting failed job records (single delete + batch cleanup) while protecting running jobs
+      const failJob1 = await mgr.runNodeJob(node.id, {
+        kind: 'python',
+        command: 'import sys; print("boom1"); sys.exit(1)',
+        label: 'Failing Job 1',
+      });
+      const failJob2 = await mgr.runNodeJob(node.id, {
+        kind: 'python',
+        command: 'import sys; print("boom2"); sys.exit(2)',
+        label: 'Failing Job 2',
+      });
+      for (let i = 0; i < 30; i++) {
+        const list = await mgr.listNodeJobs(node.id);
+        const f1 = list.find((j) => j.id === failJob1.id);
+        const f2 = list.find((j) => j.id === failJob2.id);
+        if (f1?.status === 'failed' && f2?.status === 'failed') break;
+        await new Promise((r) => setTimeout(r, 150));
+      }
+
+      const del1 = await mgr.deleteNodeJob(node.id, failJob1.id);
+      expect(del1.ok).toBe(true);
+      expect(del1.deletedJobId).toBe(failJob1.id);
+      expect(fs.existsSync(path.join(workRoot, 'jobs', failJob1.id))).toBe(false);
+      expect((await mgr.listNodeJobs(node.id)).some((j) => j.id === failJob1.id)).toBe(false);
+
+      // Running jobs cannot be deleted directly
+      const runningJob = await mgr.runNodeJob(node.id, {
+        kind: 'python',
+        command: 'import time; time.sleep(10)',
+        label: 'Active Sleep Job',
+      });
+      await expect(mgr.deleteNodeJob(node.id, runningJob.id)).rejects.toThrow();
+
+      // Batch cleanup of failed/killed jobs removes failJob2 while keeping completed & running jobs intact
+      const cleaned = await mgr.cleanupNodeJobs(node.id, { statuses: ['failed', 'killed'] });
+      expect(cleaned.ok).toBe(true);
+      expect(cleaned.deletedIds).toContain(failJob2.id);
+      expect(cleaned.deletedIds).not.toContain(runningJob.id);
+      const afterClean = await mgr.listNodeJobs(node.id);
+      expect(afterClean.some((j) => j.id === failJob2.id)).toBe(false);
+      expect(afterClean.some((j) => j.id === runningJob.id)).toBe(true);
+      expect(afterClean.some((j) => j.id === job.id && j.status === 'completed')).toBe(true);
+
+      await mgr.killNodeJob(node.id, runningJob.id);
     } finally {
       killProcessTree(child);
       mgr.closeAll();
@@ -333,7 +378,7 @@ describe('ComputeManager & Python Compute Agent', () => {
       const beforeMetrics = await mgr.getNodeMetrics(node.id);
       expect(beforeMetrics.online).toBe(true);
       expect(beforeMetrics.agentVersion).toBe('1.0.0');
-      expect(beforeMetrics.bundledAgentVersion).toBe('1.1.1');
+      expect(beforeMetrics.bundledAgentVersion).toBe('1.1.2');
 
       // Launch a detached 4-second job BEFORE hot-upgrade and verify it survives the agent swap!
       const longJob = await mgr.runNodeJob(node.id, {
@@ -344,16 +389,16 @@ describe('ComputeManager & Python Compute Agent', () => {
         subdir: 'workspaces/survivor',
       });
 
-      // Perform zero-downtime hot-upgrade from v1.0.0 -> v1.1.1 via legacy-bootstrap!
+      // Perform zero-downtime hot-upgrade from v1.0.0 -> v1.1.2 via legacy-bootstrap!
       const up = await mgr.upgradeNodeAgent(node.id);
       expect(up.ok).toBe(true);
       expect(up.method).toBe('legacy-bootstrap');
       expect(up.previousVersion).toBe('1.0.0');
-      expect(up.currentVersion).toBe('1.1.1');
+      expect(up.currentVersion).toBe('1.1.2');
 
       const afterMetrics = await mgr.getNodeMetrics(node.id);
       expect(afterMetrics.online).toBe(true);
-      expect(afterMetrics.agentVersion).toBe('1.1.1');
+      expect(afterMetrics.agentVersion).toBe('1.1.2');
 
       // Wait for the adopted survivor job to finish cleanly and check its output!
       let finalStatus = 'running';
@@ -373,11 +418,11 @@ describe('ComputeManager & Python Compute Agent', () => {
       expect(second.ok).toBe(true);
       expect(second.method).toBe('already-latest');
 
-      // Force native hot-upgrade (v1.1.1 -> v1.1.1) to verify native POST /agent/upgrade path too!
+      // Force native hot-upgrade (v1.1.2 -> v1.1.2) to verify native POST /agent/upgrade path too!
       const nativeRes = await mgr.upgradeNodeAgent(node.id, true);
       expect(nativeRes.ok).toBe(true);
       expect(nativeRes.method).toBe('native');
-      expect(nativeRes.currentVersion).toBe('1.1.1');
+      expect(nativeRes.currentVersion).toBe('1.1.2');
 
       // Cleanly terminate the respawned temp agent via a tiny self-exit job so no test process lingers
       try {
