@@ -96,21 +96,42 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
   const vpsClaudeLoginManager = new VpsClaudeLoginManager();
   const computeManager = orchestrator.compute;
   const wsClients = new Set<WebSocket>();
+  const wsAlive = new WeakMap<WebSocket, boolean>();
   let localMcpsAutoSeeded = false;
+
+  const dropWsClient = (client: WebSocket) => {
+    wsClients.delete(client);
+    try {
+      if (client.readyState === client.OPEN || client.readyState === client.CONNECTING) {
+        client.terminate();
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const safeWsSend = (client: WebSocket, text: string) => {
+    if (client.readyState !== client.OPEN) return;
+    try {
+      client.send(text, (err) => {
+        if (err) dropWsClient(client);
+      });
+    } catch {
+      dropWsClient(client);
+    }
+  };
 
   const onEvent = (event: NormalizedEvent) => {
     const payload = JSON.stringify(event);
-    for (const client of wsClients) {
-      if (client.readyState === client.OPEN) {
-        client.send(payload);
-      }
+    for (const client of Array.from(wsClients)) {
+      safeWsSend(client, payload);
     }
   };
   orchestrator.on('event', onEvent);
   const broadcast = (payload: Record<string, unknown>) => {
     const text = JSON.stringify(payload);
-    for (const client of wsClients) {
-      if (client.readyState === client.OPEN) client.send(text);
+    for (const client of Array.from(wsClients)) {
+      safeWsSend(client, text);
     }
   };
   const onResearch = (payload: Record<string, unknown>) => broadcast(payload);
@@ -122,11 +143,43 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
 
   const wss = new WebSocketServer({ noServer: true });
   const wssBrowser = new WebSocketServer({ noServer: true });
+  wss.on('error', (err) => {
+    console.error('[theteam-core] WebSocketServer error:', err);
+  });
+  wssBrowser.on('error', (err) => {
+    console.error('[theteam-core] Browser WebSocketServer error:', err);
+  });
 
   wss.on('connection', (socket) => {
     wsClients.add(socket);
-    socket.on('close', () => wsClients.delete(socket));
+    wsAlive.set(socket, true);
+    socket.on('pong', () => {
+      wsAlive.set(socket, true);
+    });
+    socket.on('error', () => {
+      dropWsClient(socket);
+    });
+    socket.on('close', () => {
+      wsClients.delete(socket);
+    });
   });
+
+  // Sweep half-open zombie TCP sockets (e.g. locked phones / Wi-Fi drops) every 30s
+  const wsHeartbeatTimer = setInterval(() => {
+    for (const client of Array.from(wsClients)) {
+      if (wsAlive.get(client) === false) {
+        dropWsClient(client);
+        continue;
+      }
+      wsAlive.set(client, false);
+      try {
+        client.ping();
+      } catch {
+        dropWsClient(client);
+      }
+    }
+  }, 30_000);
+  wsHeartbeatTimer.unref?.();
 
   const handleWsUpgrade = (
     req: http.IncomingMessage,
@@ -134,6 +187,13 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
     head: Buffer,
     onConnected?: (ws: WebSocket) => void,
   ) => {
+    socket.on('error', () => {
+      try {
+        socket.destroy();
+      } catch {
+        // ignore
+      }
+    });
     try {
       const reqUrl = new URL(req.url || '/', `http://${host}`);
       if (reqUrl.pathname === '/ws') {
@@ -147,6 +207,13 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
       if (browserMatch) {
         const sessionId = decodeURIComponent(browserMatch[1]);
         wssBrowser.handleUpgrade(req, socket, head, (ws) => {
+          ws.on('error', () => {
+            try {
+              ws.terminate();
+            } catch {
+              // ignore
+            }
+          });
           vpsBrowserManager.attachWebSocket(sessionId, ws);
           onConnected?.(ws);
         });
@@ -1702,13 +1769,28 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
     void handleApiRequest(req, res, { isRemote: false });
   });
 
+  server.on('clientError', (_err, socket) => {
+    try {
+      if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+      socket.destroy();
+    } catch {
+      // ignore
+    }
+  });
+
   server.on('upgrade', (req, socket, head) => {
     handleWsUpgrade(req, socket, head);
   });
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
-    server.listen(port, host, () => resolve());
+    server.listen(port, host, () => {
+      server.off('error', reject);
+      server.on('error', (err) => {
+        console.error('[theteam-core] HTTP server error:', err);
+      });
+      resolve();
+    });
   });
 
   if (!options.disableRemoteAutoStart) {
@@ -1725,6 +1807,7 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
     orchestrator,
     remoteGateway,
     close: async () => {
+      clearInterval(wsHeartbeatTimer);
       orchestrator.off('event', onEvent);
       orchestrator.off('research', onResearch);
       orchestrator.off('compute-watch', onComputeWatch);

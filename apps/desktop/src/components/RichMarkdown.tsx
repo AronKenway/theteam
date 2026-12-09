@@ -25,6 +25,7 @@ import {
   resolveMarkdownImageSrc,
 } from '../lib/markdownHelpers';
 import { stripHandoffForDisplay } from '../lib/timelineMessage';
+import { ImageLightbox } from './ImageLightbox';
 
 const WorkspaceMarkdownContext = createContext<string | undefined>(undefined);
 
@@ -261,15 +262,6 @@ function WorkspaceImage({ src, alt }: { src?: string; alt?: string }) {
     setFailed(false);
   }, [src, workspaceId, daemonBaseUrl]);
 
-  useEffect(() => {
-    if (!lightboxOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setLightboxOpen(false);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [lightboxOpen]);
-
   const { url } = resolveMarkdownImageSrc(src, workspaceId, daemonBaseUrl);
   if (!url || failed) {
     return (
@@ -285,7 +277,7 @@ function WorkspaceImage({ src, alt }: { src?: string; alt?: string }) {
       <figure className="group/img my-3 inline-block max-w-full">
         <div
           onClick={() => setLightboxOpen(true)}
-          title="点击放大查看高清原图"
+          title="点击放大查看高清原图（支持滚轮缩放与拖拽）"
           className="relative cursor-zoom-in overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/80 shadow-sm transition hover:border-[var(--border-strong)]"
         >
           <img
@@ -305,29 +297,7 @@ function WorkspaceImage({ src, alt }: { src?: string; alt?: string }) {
         )}
       </figure>
 
-      {lightboxOpen &&
-        createPortal(
-          <div
-            onClick={() => setLightboxOpen(false)}
-            className="fixed inset-0 z-[100] flex flex-col items-center justify-center bg-black/82 p-6 backdrop-blur-sm"
-          >
-            <button
-              type="button"
-              onClick={() => setLightboxOpen(false)}
-              className="fixed right-5 top-5 rounded-full border border-white/15 bg-black/60 p-2 text-white/80 transition hover:bg-black/80 hover:text-white"
-            >
-              <X className="h-5 w-5" />
-            </button>
-            <img
-              src={url}
-              alt={alt || '图片预览'}
-              onClick={(e) => e.stopPropagation()}
-              className="max-h-[86vh] max-w-[92vw] rounded-xl border border-white/15 object-contain shadow-2xl"
-            />
-            {alt && <div className="mt-3 text-xs text-white/80">{alt}</div>}
-          </div>,
-          document.body,
-        )}
+      {lightboxOpen && <ImageLightbox src={url} alt={alt} onClose={() => setLightboxOpen(false)} />}
     </>
   );
 }

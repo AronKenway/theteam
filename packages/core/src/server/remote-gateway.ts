@@ -276,10 +276,30 @@ export class RemoteGatewayManager {
       void this.onRemoteHttpRequest(req, res);
     });
 
+    srv.on('clientError', (_err, socket) => {
+      try {
+        if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+        socket.destroy();
+      } catch {
+        // ignore
+      }
+    });
+
     srv.on('upgrade', (req, socket, head) => {
+      socket.on('error', () => {
+        try {
+          socket.destroy();
+        } catch {
+          // ignore
+        }
+      });
       const session = this.authenticateRequest(req);
       if (!session) {
-        socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+        try {
+          socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+        } catch {
+          // ignore
+        }
         socket.destroy();
         return;
       }
@@ -291,12 +311,14 @@ export class RemoteGatewayManager {
           this.remoteSocketsBySession.set(session.id, set);
         }
         set.add(ws);
-        ws.on('close', () => {
+        const cleanup = () => {
           set?.delete(ws);
           if (set && set.size === 0) {
             this.remoteSocketsBySession.delete(session.id);
           }
-        });
+        };
+        ws.on('error', cleanup);
+        ws.on('close', cleanup);
       });
     });
 
@@ -311,6 +333,9 @@ export class RemoteGatewayManager {
       srv.once('error', onError);
       srv.listen(port, '0.0.0.0', () => {
         srv.off('error', onError);
+        srv.on('error', (err) => {
+          console.error('[theteam-core] Remote gateway server error:', err);
+        });
         const addr = srv.address();
         this.runningPort = typeof addr === 'object' && addr ? addr.port : port;
         this.server = srv;

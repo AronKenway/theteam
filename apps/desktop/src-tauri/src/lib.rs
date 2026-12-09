@@ -108,11 +108,17 @@ fn spawn_daemon_if_needed(port: u16) -> Option<Child> {
         })
         .and_then(|dir| {
             let _ = std::fs::create_dir_all(&dir);
+            let log_path = dir.join("daemon.log");
+            if let Ok(meta) = std::fs::metadata(&log_path) {
+                if meta.len() > 0 {
+                    let _ = std::fs::rename(&log_path, dir.join("daemon.prev.log"));
+                }
+            }
             std::fs::OpenOptions::new()
                 .create(true)
                 .write(true)
                 .truncate(true)
-                .open(dir.join("daemon.log"))
+                .open(log_path)
                 .ok()
         })
         .map(Stdio::from)

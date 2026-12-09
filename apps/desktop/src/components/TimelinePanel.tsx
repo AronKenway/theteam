@@ -53,6 +53,7 @@ import { daemonApi, getDaemonUrl } from '../lib/api';
 import { getProviderContextSpec } from '../lib/modelCatalog';
 import { parseTimelineMessage, stripHandoffForDisplay } from '../lib/timelineMessage';
 import { AmbientAuraCanvas } from './AmbientAuraCanvas';
+import { ImageLightbox } from './ImageLightbox';
 import { ArtifactContextMenu, type ArtifactMenuState } from './ArtifactContextMenu';
 import { ComputeRoutingApprovalCard } from './ComputeRoutingApprovalCard';
 import { ContextVialPopover } from './ContextVialPopover';
@@ -2935,33 +2936,13 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           </div>
         </div>
       </div>
-      {/* Full-Screen Image Attachment Lightbox */}
+      {/* Full-Screen Image Attachment Lightbox (with zoom & pan) */}
       {lightboxImg && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-6 backdrop-blur-sm"
-          onClick={() => setLightboxImg(null)}
-        >
-          <div
-            className="relative flex max-h-[90vh] max-w-[92vw] flex-col items-center gap-3"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex w-full items-center justify-between gap-4 text-xs text-white/80">
-              <span className="truncate font-mono">{lightboxImg.name}</span>
-              <button
-                type="button"
-                onClick={() => setLightboxImg(null)}
-                className="rounded-lg bg-white/10 p-1.5 text-white hover:bg-white/20"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <img
-              src={lightboxImg.url}
-              alt={lightboxImg.name}
-              className="max-h-[82vh] max-w-[90vw] rounded-2xl border border-white/15 object-contain shadow-2xl"
-            />
-          </div>
-        </div>
+        <ImageLightbox
+          src={lightboxImg.url}
+          alt={lightboxImg.name}
+          onClose={() => setLightboxImg(null)}
+        />
       )}
 
       {/* Isolated Floating Selection Toolbar (Copy + Side-Ask) */}

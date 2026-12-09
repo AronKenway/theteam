@@ -38,6 +38,7 @@ import {
   X,
 } from 'lucide-react';
 import { daemonApi, getCachedDaemonUrl, getDaemonUrl } from '../lib/api';
+import { ImageLightbox } from './ImageLightbox';
 import { RichMarkdown } from './RichMarkdown';
 
 export interface WorkJournalModalProps {
@@ -228,6 +229,7 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [exportingLab, setExportingLab] = useState(false);
   const [exportTitle, setExportTitle] = useState('');
+  const [lightboxFigure, setLightboxFigure] = useState<{ src: string; alt: string } | null>(null);
   const [exportSectionFilter, setExportSectionFilter] = useState<string>('');
   const [polishingEntryId, setPolishingEntryId] = useState<string | null>(null);
   const [polishPromptOpen, setPolishPromptOpen] = useState(false);
@@ -2150,25 +2152,37 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
                             <div className="space-y-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-popover)]/50 p-4">
                               <div className="text-xs font-semibold text-[var(--text-secondary)]">关联实验图表</div>
                               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                                {extraFigs.map((fig) => (
-                                  <figure
-                                    key={fig}
-                                    className="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2"
-                                  >
-                                    <img
-                                      src={`${daemonBaseUrl}/api/workspaces/${encodeURIComponent(labWsId)}/file-raw?path=${encodeURIComponent(fig)}`}
-                                      alt={fig}
-                                      className="max-h-64 w-full rounded-lg object-contain"
-                                    />
-                                    <figcaption className="mt-1.5 truncate text-center font-mono text-[10px] text-[var(--text-muted)]">
-                                      {fig}
-                                    </figcaption>
-                                  </figure>
-                                ))}
+                                {extraFigs.map((fig) => {
+                                  const figUrl = `${daemonBaseUrl}/api/workspaces/${encodeURIComponent(labWsId)}/file-raw?path=${encodeURIComponent(fig)}`;
+                                  return (
+                                    <figure
+                                      key={fig}
+                                      className="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2"
+                                    >
+                                      <img
+                                        src={figUrl}
+                                        alt={fig}
+                                        onClick={() => setLightboxFigure({ src: figUrl, alt: fig })}
+                                        title="点击放大查看高清原图（支持滚轮缩放与拖拽）"
+                                        className="max-h-64 w-full cursor-zoom-in rounded-lg object-contain transition hover:opacity-90"
+                                      />
+                                      <figcaption className="mt-1.5 truncate text-center font-mono text-[10px] text-[var(--text-muted)]">
+                                        {fig}
+                                      </figcaption>
+                                    </figure>
+                                  );
+                                })}
                               </div>
                             </div>
                           );
                         })()}
+                        {lightboxFigure && (
+                          <ImageLightbox
+                            src={lightboxFigure.src}
+                            alt={lightboxFigure.alt}
+                            onClose={() => setLightboxFigure(null)}
+                          />
+                        )}
                       </div>
                     </div>
                   </>

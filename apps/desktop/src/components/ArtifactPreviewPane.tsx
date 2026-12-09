@@ -17,6 +17,7 @@ import {
 import type { ArtifactItem, WorkspaceConfig } from '@theteam/shared';
 import { copyTextToClipboard, daemonApi, openExternalPath, revealInExplorer } from '../lib/api';
 import { ArtifactContextMenu, type ArtifactMenuState } from './ArtifactContextMenu';
+import { ImageLightbox } from './ImageLightbox';
 import { RichMarkdown } from './RichMarkdown';
 
 interface ArtifactPreviewPaneProps {
@@ -43,6 +44,7 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
   const [addingError, setAddingError] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ArtifactMenuState | null>(null);
   const [copyToast, setCopyToast] = useState<string | null>(null);
+  const [imageLightboxOpen, setImageLightboxOpen] = useState(false);
 
   const showCopyToast = (msg: string) => {
     setCopyToast(msg);
@@ -306,8 +308,17 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
                   <img
                     src={rawUrl}
                     alt={selectedArtifact.title}
-                    className="max-h-full max-w-full rounded-xl border border-[var(--border-subtle)] object-contain shadow-lg"
+                    onClick={() => setImageLightboxOpen(true)}
+                    title="点击放大查看高清原图（支持滚轮缩放与拖拽）"
+                    className="max-h-full max-w-full cursor-zoom-in rounded-xl border border-[var(--border-subtle)] object-contain shadow-lg transition hover:border-[var(--border-strong)]"
                   />
+                  {imageLightboxOpen && (
+                    <ImageLightbox
+                      src={rawUrl}
+                      alt={selectedArtifact.title}
+                      onClose={() => setImageLightboxOpen(false)}
+                    />
+                  )}
                 </div>
               )}
 
