@@ -81,11 +81,20 @@ export const PROVIDER_MODELS: Record<ProviderId, ModelSpec[]> = {
       note: '无 Max 档',
     },
     {
+      id: 'gemini-4-carbon',
+      label: 'Gemini 4 Carbon',
+      group: 'Gemini 4 系列',
+      efforts: ['low', 'medium', 'high'],
+      defaultEffort: 'high',
+      note: '旗舰重推理（最高档）',
+    },
+    {
       id: 'gemini-4-neon',
       label: 'Gemini 4 Neon',
       group: 'Gemini 4 系列',
       efforts: ['low', 'medium', 'high', 'xhigh'],
       defaultEffort: 'high',
+      note: '均衡中档主力',
     },
     {
       id: 'gemini-4-hydrogen',
@@ -93,13 +102,7 @@ export const PROVIDER_MODELS: Record<ProviderId, ModelSpec[]> = {
       group: 'Gemini 4 系列',
       efforts: ['low', 'medium', 'high', 'xhigh'],
       defaultEffort: 'high',
-    },
-    {
-      id: 'gemini-4-carbon',
-      label: 'Gemini 4 Carbon',
-      group: 'Gemini 4 系列',
-      efforts: ['low', 'medium', 'high'],
-      defaultEffort: 'high',
+      note: '轻量高速（最省额度）',
     },
     {
       id: 'gemini-pro-orchestrator-neon',
@@ -251,7 +254,7 @@ export function normalizeModelId(provider: ProviderId, modelId: string): string 
   if (provider === 'gemini-local') {
     const stripped = trimmed.replace(/-(low|medium|high|xhigh)$/i, '');
     if (stripped.toLowerCase() === 'gemini-3.8-flash' || stripped.toLowerCase() === 'gemini-4-argon') {
-      return 'gemini-4-carbon';
+      return 'gemini-4-hydrogen';
     }
     if (PROVIDER_MODELS['gemini-local'].some((m) => m.id === stripped)) {
       return stripped;

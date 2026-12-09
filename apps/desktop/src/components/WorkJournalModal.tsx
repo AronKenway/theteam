@@ -62,18 +62,25 @@ interface SummaryModelOption {
 
 const SUMMARY_MODEL_OPTIONS: SummaryModelOption[] = [
   {
-    id: 'gemini-carbon-low',
-    label: 'Gemini 4 Carbon · Low（默认 · 极速省额度）',
-    shortLabel: 'Gemini 4 Carbon',
+    id: 'gemini-hydrogen-low',
+    label: 'Gemini 4 Hydrogen · Low（默认 · 最轻最省额度）',
+    shortLabel: 'Gemini 4 Hydrogen',
     provider: 'gemini-local',
-    model: 'gemini-4-carbon',
+    model: 'gemini-4-hydrogen',
   },
   {
     id: 'gemini-neon-low',
-    label: 'Gemini 4 Neon · Low（本地 · 均衡强）',
+    label: 'Gemini 4 Neon · Low（本地 · 均衡中档）',
     shortLabel: 'Gemini 4 Neon',
     provider: 'gemini-local',
     model: 'gemini-4-neon',
+  },
+  {
+    id: 'gemini-carbon-low',
+    label: 'Gemini 4 Carbon · Low（本地 · 旗舰精排）',
+    shortLabel: 'Gemini 4 Carbon',
+    provider: 'gemini-local',
+    model: 'gemini-4-carbon',
   },
   {
     id: 'claude-haiku',
@@ -142,7 +149,7 @@ function triggerFileDownload(filename: string, content: string, mimeType: string
   window.setTimeout(() => URL.revokeObjectURL(url), 1500);
 }
 
-const STORAGE_MODEL_PREF_KEY = 'theteam_journal_summary_model_v1';
+const STORAGE_MODEL_PREF_KEY = 'theteam_journal_summary_model_v2';
 
 export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
   open,
@@ -163,7 +170,7 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
     } catch {
       // ignore
     }
-    return 'gemini-carbon-low';
+    return 'gemini-hydrogen-low';
   });
   const selectedModelOpt = useMemo(
     () => SUMMARY_MODEL_OPTIONS.find((o) => o.id === modelOptionId) ?? SUMMARY_MODEL_OPTIONS[0],
@@ -1208,7 +1215,7 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
                       {digestDate} 还没有工作总结
                     </h3>
                     <p className="text-xs leading-relaxed text-[var(--text-muted)]">
-                      默认使用本地 <span className="font-medium text-[var(--text-primary)]">Gemini 4 Carbon (Low)</span>{' '}
+                      默认使用本地 <span className="font-medium text-[var(--text-primary)]">Gemini 4 Hydrogen (Low)</span>{' '}
                       汇总当天跨项目的完成对话、Handoff、算力作业、新产物与长期记忆背景，不消耗 Claude Opus 额度。
                       每晚 21:00 后若今天有推进记录，三剑客也会轻声提醒你一键整理。
                     </p>

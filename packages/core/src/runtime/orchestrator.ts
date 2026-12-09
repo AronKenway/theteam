@@ -1057,13 +1057,13 @@ export class HarnessOrchestrator extends EventEmitter {
     let chosenModel = explicitModel;
     let chosenEffort: ReasoningEffort | undefined;
     if (chosenProvider === 'gemini-local') {
-      // Retired agy model IDs automatically normalize to the live lightweight Gemini 4 Carbon tier
+      // Default & retired agy model IDs normalize to the lightest/fastest Gemini 4 Hydrogen tier
       if (
         !chosenModel ||
         chosenModel.toLowerCase().startsWith('gemini-3.8-flash') ||
         chosenModel.toLowerCase().startsWith('gemini-4-argon')
       ) {
-        chosenModel = 'gemini-4-carbon';
+        chosenModel = 'gemini-4-hydrogen';
       }
       chosenEffort = 'low';
     } else if (chosenProvider === 'claude-vps') {
