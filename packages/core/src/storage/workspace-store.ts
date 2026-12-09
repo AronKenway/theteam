@@ -13,6 +13,9 @@ import type {
   ComputeWatchRecord,
   ComputeWatchStatus,
   CreateResearchNodeInput,
+  DailyActivityOverview,
+  DailyDigestRecord,
+  DailyDigestStats,
   NormalizedEvent,
   ProviderId,
   ProviderQuota,
@@ -223,6 +226,18 @@ export class HarnessStore {
       CREATE TABLE IF NOT EXISTS app_settings (
         key TEXT PRIMARY KEY,
         value_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS daily_digests (
+        date_key TEXT PRIMARY KEY,
+        kind TEXT NOT NULL DEFAULT 'daily',
+        title TEXT NOT NULL,
+        markdown TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT,
+        stats_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
     `);
@@ -1940,6 +1955,397 @@ export class HarnessStore {
     return deduped;
   }
 
+  // ---- Daily Work Digests (今日工作总结) ----
+
+  listDailyDigests(limit = 45): DailyDigestRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM daily_digests ORDER BY date_key DESC LIMIT ?')
+      .all(Math.max(1, Math.min(200, limit))) as Record<string, unknown>[];
+    return rows.map(rowToDailyDigest);
+  }
+
+  getDailyDigest(dateKey: string): DailyDigestRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM daily_digests WHERE date_key = ?')
+      .get(dateKey) as Record<string, unknown> | undefined;
+    return row ? rowToDailyDigest(row) : null;
+  }
+
+  saveDailyDigest(input: {
+    dateKey: string;
+    kind: 'daily' | 'weekly';
+    title: string;
+    markdown: string;
+    provider: ProviderId;
+    model?: string;
+    stats: DailyDigestStats;
+  }): DailyDigestRecord {
+    const existing = this.getDailyDigest(input.dateKey);
+    const now = new Date().toISOString();
+    const createdAt = existing?.createdAt ?? now;
+    this.db
+      .prepare(
+        `INSERT INTO daily_digests (date_key, kind, title, markdown, provider, model, stats_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(date_key) DO UPDATE SET
+           kind = excluded.kind,
+           title = excluded.title,
+           markdown = excluded.markdown,
+           provider = excluded.provider,
+           model = excluded.model,
+           stats_json = excluded.stats_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        input.dateKey,
+        input.kind,
+        input.title.trim() || input.dateKey,
+        input.markdown,
+        input.provider,
+        input.model ?? null,
+        JSON.stringify(input.stats),
+        createdAt,
+        now,
+      );
+    return this.getDailyDigest(input.dateKey)!;
+  }
+
+  updateDailyDigestContent(dateKey: string, patch: { title?: string; markdown?: string }): DailyDigestRecord | null {
+    const existing = this.getDailyDigest(dateKey);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    const nextTitle = patch.title !== undefined && patch.title.trim() ? patch.title.trim() : existing.title;
+    const nextMd = patch.markdown !== undefined ? patch.markdown : existing.markdown;
+    this.db
+      .prepare('UPDATE daily_digests SET title = ?, markdown = ?, updated_at = ? WHERE date_key = ?')
+      .run(nextTitle, nextMd, now, dateKey);
+    return this.getDailyDigest(dateKey);
+  }
+
+  deleteDailyDigest(dateKey: string): boolean {
+    const res = this.db.prepare('DELETE FROM daily_digests WHERE date_key = ?').run(dateKey);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  getDailyActivityOverview(dateKey: string): DailyActivityOverview {
+    const { startIso, endIso } = localDateWindowToUtcIso(dateKey, 1);
+    const runRows = this.db
+      .prepare(
+        `SELECT r.workspace_id, r.task_id, w.name AS ws_name
+         FROM runs r
+         JOIN tasks t ON t.id = r.task_id
+         JOIN workspaces w ON w.id = r.workspace_id
+         WHERE r.status = 'completed'
+           AND t.status != 'trashed'
+           AND COALESCE(r.finished_at, r.started_at) >= ?
+           AND COALESCE(r.finished_at, r.started_at) <= ?`,
+      )
+      .all(startIso, endIso) as Array<{ workspace_id: string; task_id: string; ws_name: string }>;
+
+    const byWs = new Map<string, { name: string; runCount: number; taskIds: Set<string> }>();
+    for (const row of runRows) {
+      const cur = byWs.get(row.workspace_id) ?? {
+        name: row.ws_name,
+        runCount: 0,
+        taskIds: new Set<string>(),
+      };
+      cur.runCount += 1;
+      cur.taskIds.add(row.task_id);
+      byWs.set(row.workspace_id, cur);
+    }
+
+    const computeCountRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM compute_watches
+         WHERE COALESCE(finished_at, started_at) >= ? AND COALESCE(finished_at, started_at) <= ?`,
+      )
+      .get(startIso, endIso) as { cnt: number };
+
+    const artifactCountRow = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM artifacts WHERE created_at >= ? AND created_at <= ?')
+      .get(startIso, endIso) as { cnt: number };
+
+    return {
+      dateKey,
+      hasDigest: Boolean(this.getDailyDigest(dateKey)),
+      runsCount: runRows.length,
+      workspacesActive: Array.from(byWs.entries())
+        .map(([workspaceId, info]) => ({
+          workspaceId,
+          name: info.name,
+          runCount: info.runCount,
+          taskCount: info.taskIds.size,
+        }))
+        .sort((a, b) => b.runCount - a.runCount),
+      computeCount: Number(computeCountRow?.cnt ?? 0),
+      artifactCount: Number(artifactCountRow?.cnt ?? 0),
+    };
+  }
+
+  collectDigestMaterial(params: {
+    dateKey: string;
+    days?: number;
+    workspaceId?: string;
+    taskId?: string;
+  }): {
+    startIso: string;
+    endIso: string;
+    stats: DailyDigestStats;
+    workspaces: Array<{
+      workspace: WorkspaceConfig;
+      memorySnippet: string;
+      tasks: Array<{
+        taskId: string;
+        taskTitle: string;
+        handoffSnippet: string;
+        runs: Array<{
+          id: string;
+          provider: ProviderId;
+          startedAt: string;
+          userMessage: string;
+          finalText: string;
+        }>;
+      }>;
+      computeWatches: Array<{
+        label: string;
+        kind: string;
+        status: string;
+        nodeName: string;
+        exitCode?: number | null;
+        pulledFiles: string[];
+      }>;
+      artifacts: Array<{
+        title: string;
+        kind: string;
+        localPath: string;
+        createdAt: string;
+      }>;
+      researchNodes: Array<{
+        title: string;
+        status: string;
+        cardMd: string;
+        rejectReason: string;
+      }>;
+    }>;
+  } {
+    const days = Math.max(1, Math.min(30, params.days ?? 1));
+    const { startIso, endIso } = localDateWindowToUtcIso(params.dateKey, days);
+
+    const runSqlParts = [
+      `SELECT r.id, r.workspace_id, r.task_id, r.provider, r.user_message, r.final_text, r.started_at, r.finished_at,
+              t.title AS task_title, t.handoff_path
+       FROM runs r
+       JOIN tasks t ON t.id = r.task_id
+       WHERE r.status = 'completed'
+         AND t.status != 'trashed'`,
+    ];
+    const runBindings: Array<string> = [];
+    if (params.taskId) {
+      runSqlParts.push('AND r.task_id = ?');
+      runBindings.push(params.taskId);
+    } else {
+      runSqlParts.push('AND COALESCE(r.finished_at, r.started_at) >= ? AND COALESCE(r.finished_at, r.started_at) <= ?');
+      runBindings.push(startIso, endIso);
+    }
+    if (params.workspaceId) {
+      runSqlParts.push('AND r.workspace_id = ?');
+      runBindings.push(params.workspaceId);
+    }
+    runSqlParts.push('ORDER BY r.started_at ASC LIMIT 120');
+
+    const runRows = this.db.prepare(runSqlParts.join(' ')).all(...runBindings) as Array<{
+      id: string;
+      workspace_id: string;
+      task_id: string;
+      provider: string;
+      user_message: string;
+      final_text: string;
+      started_at: string;
+      finished_at: string | null;
+      task_title: string;
+      handoff_path: string;
+    }>;
+
+    const watchRows = this.db
+      .prepare(
+        `SELECT workspace_id, label, kind, status, node_name, exit_code, pulled_files_json
+         FROM compute_watches
+         WHERE COALESCE(finished_at, started_at) >= ? AND COALESCE(finished_at, started_at) <= ?
+         ${params.workspaceId ? 'AND workspace_id = ?' : ''}
+         ORDER BY started_at ASC LIMIT 40`,
+      )
+      .all(...(params.workspaceId ? [startIso, endIso, params.workspaceId] : [startIso, endIso])) as Array<{
+      workspace_id: string;
+      label: string;
+      kind: string;
+      status: string;
+      node_name: string;
+      exit_code: number | null;
+      pulled_files_json: string;
+    }>;
+
+    const artRows = this.db
+      .prepare(
+        `SELECT workspace_id, title, kind, local_path, created_at
+         FROM artifacts
+         WHERE created_at >= ? AND created_at <= ?
+         ${params.workspaceId ? 'AND workspace_id = ?' : ''}
+         ORDER BY created_at ASC LIMIT 50`,
+      )
+      .all(...(params.workspaceId ? [startIso, endIso, params.workspaceId] : [startIso, endIso])) as Array<{
+      workspace_id: string;
+      title: string;
+      kind: string;
+      local_path: string;
+      created_at: string;
+    }>;
+
+    const nodeRows = this.db
+      .prepare(
+        `SELECT workspace_id, title, status, card_md, reject_reason
+         FROM research_nodes
+         WHERE updated_at >= ? AND updated_at <= ?
+         ${params.workspaceId ? 'AND workspace_id = ?' : ''}
+         ORDER BY updated_at ASC LIMIT 30`,
+      )
+      .all(...(params.workspaceId ? [startIso, endIso, params.workspaceId] : [startIso, endIso])) as Array<{
+      workspace_id: string;
+      title: string;
+      status: string;
+      card_md: string;
+      reject_reason: string;
+    }>;
+
+    const wsIds = new Set<string>();
+    for (const r of runRows) wsIds.add(r.workspace_id);
+    for (const w of watchRows) wsIds.add(w.workspace_id);
+    for (const a of artRows) wsIds.add(a.workspace_id);
+    for (const n of nodeRows) wsIds.add(n.workspace_id);
+    if (params.workspaceId) wsIds.add(params.workspaceId);
+
+    const taskSet = new Set<string>();
+    const workspacesOut: ReturnType<HarnessStore['collectDigestMaterial']>['workspaces'] = [];
+
+    for (const wsId of wsIds) {
+      const ws = this.getWorkspace(wsId);
+      if (!ws) continue;
+      let memorySnippet = '';
+      try {
+        const memPath = path.join(this.getWorkspaceMetaDir(ws), 'memory.md');
+        if (fs.existsSync(memPath)) {
+          memorySnippet = fs.readFileSync(memPath, 'utf8').trim().slice(0, 1400);
+        }
+      } catch {
+        // ignore
+      }
+
+      const taskMap = new Map<
+        string,
+        {
+          taskId: string;
+          taskTitle: string;
+          handoffPath: string;
+          runs: Array<{ id: string; provider: ProviderId; startedAt: string; userMessage: string; finalText: string }>;
+        }
+      >();
+      for (const r of runRows) {
+        if (r.workspace_id !== wsId) continue;
+        taskSet.add(r.task_id);
+        const cur = taskMap.get(r.task_id) ?? {
+          taskId: r.task_id,
+          taskTitle: r.task_title,
+          handoffPath: r.handoff_path,
+          runs: [],
+        };
+        cur.runs.push({
+          id: r.id,
+          provider: r.provider as ProviderId,
+          startedAt: r.started_at,
+          userMessage: r.user_message,
+          finalText: r.final_text,
+        });
+        taskMap.set(r.task_id, cur);
+      }
+
+      const tasks = Array.from(taskMap.values()).map((t) => {
+        let handoffSnippet = '';
+        try {
+          if (t.handoffPath && fs.existsSync(t.handoffPath)) {
+            handoffSnippet = fs.readFileSync(t.handoffPath, 'utf8').trim().slice(0, 1600);
+          }
+        } catch {
+          // ignore
+        }
+        return {
+          taskId: t.taskId,
+          taskTitle: t.taskTitle,
+          handoffSnippet,
+          runs: t.runs,
+        };
+      });
+
+      const computeWatches = watchRows
+        .filter((w) => w.workspace_id === wsId)
+        .map((w) => {
+          let pulledFiles: string[] = [];
+          try {
+            const p = JSON.parse(w.pulled_files_json || '[]');
+            if (Array.isArray(p)) pulledFiles = p.map(String);
+          } catch {
+            pulledFiles = [];
+          }
+          return {
+            label: w.label,
+            kind: w.kind,
+            status: w.status,
+            nodeName: w.node_name,
+            exitCode: w.exit_code,
+            pulledFiles,
+          };
+        });
+
+      const artifacts = artRows
+        .filter((a) => a.workspace_id === wsId)
+        .map((a) => ({
+          title: a.title,
+          kind: a.kind,
+          localPath: a.local_path,
+          createdAt: a.created_at,
+        }));
+
+      const researchNodes = nodeRows
+        .filter((n) => n.workspace_id === wsId)
+        .map((n) => ({
+          title: n.title,
+          status: n.status,
+          cardMd: (n.card_md || '').slice(0, 600),
+          rejectReason: (n.reject_reason || '').slice(0, 260),
+        }));
+
+      workspacesOut.push({
+        workspace: ws,
+        memorySnippet,
+        tasks,
+        computeWatches,
+        artifacts,
+        researchNodes,
+      });
+    }
+
+    return {
+      startIso,
+      endIso,
+      stats: {
+        workspaceCount: workspacesOut.length,
+        taskCount: taskSet.size,
+        runCount: runRows.length,
+        computeJobCount: watchRows.length,
+        artifactCount: artRows.length,
+      },
+      workspaces: workspacesOut,
+    };
+  }
+
   // ---- Provider Quotas ----
 
   saveProviderQuota(quota: ProviderQuota): void {
@@ -2013,6 +2419,50 @@ function rowToVpsProfile(row: Record<string, unknown>): VpsProfile {
     privateKeyPath: row.private_key_path ? String(row.private_key_path) : undefined,
     runAsUser: row.run_as_user ? String(row.run_as_user) : undefined,
     claudeBinPath: row.claude_bin_path ? String(row.claude_bin_path) : undefined,
+  };
+}
+
+function localDateWindowToUtcIso(dateKey: string, days = 1): { startIso: string; endIso: string } {
+  const m = dateKey.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  const now = new Date();
+  const y = m ? Number(m[1]) : now.getFullYear();
+  const mo = m ? Number(m[2]) - 1 : now.getMonth();
+  const d = m ? Number(m[3]) : now.getDate();
+  const start = new Date(y, mo, d - Math.max(0, days - 1), 0, 0, 0, 0);
+  const end = new Date(y, mo, d, 23, 59, 59, 999);
+  return { startIso: start.toISOString(), endIso: end.toISOString() };
+}
+
+function rowToDailyDigest(row: Record<string, unknown>): DailyDigestRecord {
+  let stats: DailyDigestStats = {
+    workspaceCount: 0,
+    taskCount: 0,
+    runCount: 0,
+    computeJobCount: 0,
+    artifactCount: 0,
+  };
+  try {
+    const parsed = JSON.parse(String(row.stats_json || '{}')) as Partial<DailyDigestStats>;
+    stats = {
+      workspaceCount: Number(parsed.workspaceCount ?? 0),
+      taskCount: Number(parsed.taskCount ?? 0),
+      runCount: Number(parsed.runCount ?? 0),
+      computeJobCount: Number(parsed.computeJobCount ?? 0),
+      artifactCount: Number(parsed.artifactCount ?? 0),
+    };
+  } catch {
+    // default zeros
+  }
+  return {
+    dateKey: String(row.date_key),
+    kind: row.kind === 'weekly' ? 'weekly' : 'daily',
+    title: String(row.title),
+    markdown: String(row.markdown ?? ''),
+    provider: (row.provider ? String(row.provider) : 'gemini-local') as ProviderId,
+    model: row.model ? String(row.model) : undefined,
+    stats,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
   };
 }
 

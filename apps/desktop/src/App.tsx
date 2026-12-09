@@ -5,9 +5,11 @@ import {
   ArrowDown,
   ArrowUp,
   ArrowUpToLine,
+  BookOpenCheck,
   ChevronDown,
   ChevronRight,
   CloudDownload,
+  FlaskConical,
   Folder,
   FolderCog,
   FolderInput,
@@ -40,6 +42,7 @@ import type {
   ComputeWatchRecord,
   ComputeWatchUpdatedEvent,
   ContextPack,
+  DailyActivityOverview,
   LocalCliInstallTarget,
   McpServerConfig,
   NormalizedEvent,
@@ -82,6 +85,7 @@ import {
 import { TimelinePanel, type CollabModeId, type LiveRunView } from './components/TimelinePanel';
 import { TrashModal } from './components/TrashModal';
 import { VpsBrowserFloat } from './components/VpsBrowserFloat';
+import { WorkJournalModal } from './components/WorkJournalModal';
 import {
   ResearchBreadcrumb,
   ResearchCanvas,
@@ -444,6 +448,18 @@ export function App() {
   const [computeModalOpen, setComputeModalOpen] = useState(false);
   const [trashModalOpen, setTrashModalOpen] = useState(false);
   const [trashedTasks, setTrashedTasks] = useState<TrashedTaskItem[]>([]);
+  const [journalModalOpen, setJournalModalOpen] = useState(false);
+  const [journalInitialTab, setJournalInitialTab] = useState<'daily' | 'lab'>('daily');
+  const [journalInitialWsId, setJournalInitialWsId] = useState<string | null>(null);
+  const [todayActivity, setTodayActivity] = useState<DailyActivityOverview | null>(null);
+  const [currentHour, setCurrentHour] = useState<number>(() => new Date().getHours());
+  const [eveningDismissedDate, setEveningDismissedDate] = useState<string>(() => {
+    try {
+      return localStorage.getItem('theteam.eveningNudgeDismissedDate') || '';
+    } catch {
+      return '';
+    }
+  });
   const [computePolicy, setComputePolicy] = useState<ComputePolicy>(() => {
     try {
       const saved = localStorage.getItem('myharness.computePolicy');
@@ -791,6 +807,14 @@ export function App() {
         .listTrashedTasks()
         .then((r) => setTrashedTasks(r.tasks))
         .catch(() => {});
+      {
+        const now = new Date();
+        const todayKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+        daemonApi
+          .getDailyActivityOverview(todayKey)
+          .then((r) => setTodayActivity(r.overview))
+          .catch(() => {});
+      }
 
       // Preload research graphs for workspaces that have research mode enabled
       const researchWorkspaces = wsRes.workspaces.filter((w) => w.researchEnabled);
@@ -833,6 +857,25 @@ export function App() {
   useEffect(() => {
     void refreshGlobal();
   }, [refreshGlobal]);
+
+  const refreshTodayActivity = useCallback(async () => {
+    const now = new Date();
+    setCurrentHour(now.getHours());
+    const todayKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    try {
+      const res = await daemonApi.getDailyActivityOverview(todayKey);
+      setTodayActivity(res.overview);
+    } catch {
+      // ignore if daemon booting
+    }
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      void refreshTodayActivity();
+    }, 5 * 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, [refreshTodayActivity]);
 
   const refreshSkills = useCallback(async () => {
     try {
@@ -1145,6 +1188,9 @@ export function App() {
                 [meta.taskId]: ev.exitCode === 0 ? 'completed' : 'error',
               }));
             }
+          }
+          if (ev.exitCode === 0) {
+            void refreshTodayActivity();
           }
         }
         setRuns((prev) =>
@@ -2669,6 +2715,32 @@ export function App() {
           <button
             type="button"
             onClick={() => {
+              setJournalInitialTab('daily');
+              setJournalInitialWsId(activeWorkspaceId);
+              setJournalModalOpen(true);
+            }}
+            title="每日工作总结 & 随项目存储的科研实验记录本（支持自定义分组排版与一键导出）"
+            className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-xs text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <span className="inline-flex items-center gap-2">
+              <BookOpenCheck className="h-3.5 w-3.5 text-amber-400" />
+              今日工作 · 实验本
+            </span>
+            {todayActivity && todayActivity.runsCount > 0 && !todayActivity.hasDigest && currentHour >= 21 ? (
+              <span
+                title="今晚 21:00 后有未整理的今日工作"
+                className="h-2 w-2 rounded-full bg-amber-400 shadow-[0_0_8px_#fbbf24]"
+              />
+            ) : todayActivity && todayActivity.runsCount > 0 ? (
+              <span className="rounded-full bg-[var(--bg-active)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-muted)]">
+                {todayActivity.runsCount}
+              </span>
+            ) : null}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
               void refreshTrashedTasks();
               setTrashModalOpen(true);
             }}
@@ -3073,6 +3145,40 @@ export function App() {
                       setRightTab('context');
                       setRightOpen(true);
                     }}
+                    eveningNudge={(() => {
+                      const now = new Date();
+                      const todayKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+                      if (
+                        currentHour < 21 ||
+                        !todayActivity ||
+                        todayActivity.dateKey !== todayKey ||
+                        todayActivity.runsCount <= 0 ||
+                        todayActivity.hasDigest ||
+                        eveningDismissedDate === todayKey
+                      ) {
+                        return null;
+                      }
+                      return {
+                        runsCount: todayActivity.runsCount,
+                        workspaceCount: todayActivity.workspacesActive.length,
+                        onOpenDaily: () => {
+                          setJournalInitialTab('daily');
+                          setJournalModalOpen(true);
+                        },
+                        onOpenLab: () => {
+                          setJournalInitialTab('lab');
+                          setJournalModalOpen(true);
+                        },
+                        onDismiss: () => {
+                          setEveningDismissedDate(todayKey);
+                          try {
+                            localStorage.setItem('theteam.eveningNudgeDismissedDate', todayKey);
+                          } catch {
+                            // ignore
+                          }
+                        },
+                      };
+                    })()}
                   />
                 </div>
               </>
@@ -3882,6 +3988,19 @@ export function App() {
                   type="button"
                   onClick={() => {
                     setWorkspaceContextMenu(null);
+                    setJournalInitialTab('lab');
+                    setJournalInitialWsId(ws.id);
+                    setJournalModalOpen(true);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition hover:bg-[var(--bg-hover)]"
+                >
+                  <FlaskConical className="h-3.5 w-3.5 text-emerald-400" />
+                  <span>打开科研实验记录本</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWorkspaceContextMenu(null);
                     handleOpenEditWorkspace(ws);
                   }}
                   className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition hover:bg-[var(--bg-hover)]"
@@ -4091,6 +4210,24 @@ export function App() {
         onRestore={handleRestoreTrashedTask}
         onPermanentDelete={handlePermanentDeleteTrashedTask}
         onEmptyTrash={handleEmptyTrash}
+      />
+
+      {/* Daily Work Digest & Project-Local Research Lab Notebook Modal */}
+      <WorkJournalModal
+        open={journalModalOpen}
+        initialTab={journalInitialTab}
+        initialWorkspaceId={journalInitialWsId}
+        workspaces={workspaces}
+        activeWorkspaceId={activeWorkspaceId}
+        activeTaskId={activeTaskId}
+        onClose={() => setJournalModalOpen(false)}
+        onDigestChanged={() => void refreshTodayActivity()}
+        onJumpToTask={(wsId, taskId) => {
+          setActiveWorkspaceId(wsId);
+          setActiveTaskId(taskId);
+          setPendingResearchNodeId(null);
+          setResearchCanvasOpen(false);
+        }}
       />
 
       {/* Compute Devices & Remote GPU Nodes Modal */}

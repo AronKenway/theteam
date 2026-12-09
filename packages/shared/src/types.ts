@@ -723,3 +723,94 @@ export interface ComputeDeployBundle {
   posixInstallScript: string;
   notes: string[];
 }
+
+// ---- Daily Work Digest & Research Lab Notebook (今日工作 & 科研实验记录本) ----
+
+export interface DailyDigestStats {
+  workspaceCount: number;
+  taskCount: number;
+  runCount: number;
+  computeJobCount: number;
+  artifactCount: number;
+}
+
+export interface DailyDigestRecord {
+  /** Local date key YYYY-MM-DD (or 'week:YYYY-MM-DD' for 7-day weekly rollups). */
+  dateKey: string;
+  kind: 'daily' | 'weekly';
+  title: string;
+  markdown: string;
+  provider: ProviderId;
+  model?: string;
+  stats: DailyDigestStats;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DailyActivityWorkspaceStat {
+  workspaceId: string;
+  name: string;
+  runCount: number;
+  taskCount: number;
+}
+
+export interface DailyActivityOverview {
+  dateKey: string;
+  hasDigest: boolean;
+  runsCount: number;
+  workspacesActive: DailyActivityWorkspaceStat[];
+  computeCount: number;
+  artifactCount: number;
+}
+
+export type LabEntryStatus = 'verified' | 'exploring' | 'inconclusive' | 'rejected';
+
+export interface LabNotebookEntry {
+  id: string;
+  title: string;
+  /** Local calendar date YYYY-MM-DD */
+  date: string;
+  /** Custom topic/chapter name so related analyses can be grouped together. */
+  section: string;
+  status: LabEntryStatus;
+  tags: string[];
+  /** Rich Markdown body supporting KaTeX formulas, tables, code, and inline /workspace/... images. */
+  bodyMd: string;
+  /** Optional attached virtual image paths (/workspace/... or /extra/...) embedded in HTML export. */
+  figures: string[];
+  sourceTaskId?: string;
+  sourceTaskTitle?: string;
+  sortOrder: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LabNotebookDocument {
+  workspaceId: string;
+  workspaceName: string;
+  sectionOrder: string[];
+  entries: LabNotebookEntry[];
+  /** Human-readable Markdown mirror filename inside the project root (e.g. "lab-notebook.md"). */
+  markdownFilePath: string;
+  updatedAt: string;
+}
+
+export interface SaveLabEntryInput {
+  id?: string;
+  title: string;
+  date?: string;
+  section?: string;
+  status?: LabEntryStatus;
+  tags?: string[];
+  bodyMd: string;
+  figures?: string[];
+  sourceTaskId?: string;
+  sourceTaskTitle?: string;
+}
+
+export interface LabNotebookExportResult {
+  filename: string;
+  mimeType: string;
+  content: string;
+  entryCount: number;
+}

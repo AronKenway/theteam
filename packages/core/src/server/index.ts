@@ -20,6 +20,7 @@ import type {
   RoundtableInput,
   RunComputeJobInput,
   SaveComputeNodeInput,
+  SaveLabEntryInput,
   SaveVpsProfileInput,
   SideAskInput,
   StartRunInput,
@@ -56,6 +57,17 @@ import {
   startDownloadAndInstallUpdate,
 } from '../runtime/updater.js';
 import { installOrUpdateLocalCli } from '../runtime/cli-installer.js';
+import {
+  deleteLabEntry,
+  exportLabNotebook,
+  getLocalDateKey,
+  listWorkspaceImageFiles,
+  mergeLabEntries,
+  readLabNotebook,
+  renameLabSection,
+  reorderLabNotebook,
+  upsertLabEntry,
+} from '../storage/lab-notebook-store.js';
 
 export interface DaemonServerOptions {
   host?: string;
@@ -1382,6 +1394,208 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
         const status = orchestrator.handleLocalPeerStatus(runId, token, peerRunId);
         return sendJson(res, status ? 200 : 404, status ?? { error: 'Peer run not found' });
+      }
+
+      // ---- Daily Work Digest (今日工作总结) ----
+      if (method === 'GET' && pathname === '/api/daily-digests') {
+        const limit = Number(url.searchParams.get('limit') ?? 60);
+        const todayKey = url.searchParams.get('date')?.trim() || getLocalDateKey();
+        return sendJson(res, 200, {
+          digests: orchestrator.store.listDailyDigests(Number.isFinite(limit) ? limit : 60),
+          todayOverview: orchestrator.store.getDailyActivityOverview(todayKey),
+        });
+      }
+
+      if (method === 'GET' && pathname === '/api/daily-digests/overview') {
+        const dateKey = url.searchParams.get('date')?.trim() || getLocalDateKey();
+        return sendJson(res, 200, {
+          overview: orchestrator.store.getDailyActivityOverview(dateKey),
+        });
+      }
+
+      if (method === 'POST' && pathname === '/api/daily-digests/generate') {
+        const body = await readJsonBody<{
+          dateKey?: string;
+          kind?: 'daily' | 'weekly';
+          provider?: ProviderId;
+          model?: string;
+        }>(req).catch(() => ({} as { dateKey?: string; kind?: 'daily' | 'weekly'; provider?: ProviderId; model?: string }));
+        const result = await orchestrator.generateDailyDigest({
+          dateKey: body.dateKey,
+          kind: body.kind,
+          provider: body.provider,
+          model: body.model,
+        });
+        return sendJson(res, 200, result);
+      }
+
+      const dailyDigestItemMatch = pathname.match(/^\/api\/daily-digests\/([^/]+)$/);
+      if (dailyDigestItemMatch) {
+        const dateKey = decodeURIComponent(dailyDigestItemMatch[1]);
+        if (method === 'PATCH') {
+          const body = await readJsonBody<{ title?: string; markdown?: string }>(req);
+          const digest = orchestrator.store.updateDailyDigestContent(dateKey, body);
+          if (!digest) return sendJson(res, 404, { error: '工作总结不存在' });
+          return sendJson(res, 200, { digest });
+        }
+        if (method === 'DELETE') {
+          const ok = orchestrator.store.deleteDailyDigest(dateKey);
+          return sendJson(res, 200, { ok });
+        }
+      }
+
+      // ---- Project-Local Research Lab Notebook (科研实验记录本) ----
+      const labBaseMatch = pathname.match(/^\/api\/workspaces\/([^/]+)\/lab-notebook$/);
+      if (method === 'GET' && labBaseMatch) {
+        const ws = orchestrator.store.getWorkspace(decodeURIComponent(labBaseMatch[1]));
+        if (!ws) return sendJson(res, 404, { error: 'Workspace not found' });
+        return sendJson(res, 200, { notebook: readLabNotebook(ws) });
+      }
+
+      const labImagesMatch = pathname.match(/^\/api\/workspaces\/([^/]+)\/lab-notebook\/images$/);
+      if (method === 'GET' && labImagesMatch) {
+        const ws = orchestrator.store.getWorkspace(decodeURIComponent(labImagesMatch[1]));
+        if (!ws) return sendJson(res, 404, { error: 'Workspace not found' });
+        return sendJson(res, 200, { images: listWorkspaceImageFiles(ws, 80) });
+      }
+
+      const labEntriesMatch = pathname.match(/^\/api\/workspaces\/([^/]+)\/lab-notebook\/entries$/);
+      if (method === 'POST' && labEntriesMatch) {
+        const ws = orchestrator.store.getWorkspace(decodeURIComponent(labEntriesMatch[1]));
+        if (!ws) return sendJson(res, 404, { error: 'Workspace not found' });
+        const body = await readJsonBody<SaveLabEntryInput>(req);
+        if (!body.title?.trim()) return sendJson(res, 400, { error: '实验记录标题不能为空' });
+        const result = upsertLabEntry(ws, body);
+        return sendJson(res, 200, result);
+      }
+
+      const labEntryPolishMatch = pathname.match(/^\/api\/workspaces\/([^/]+)\/lab-notebook\/entries\/([^/]+)\/polish$/);
+      if (method === 'POST' && labEntryPolishMatch) {
+        const wsId = decodeURIComponent(labEntryPolishMatch[1]);
+        const entryId = decodeURIComponent(labEntryPolishMatch[2]);
+        const body = await readJsonBody<{
+          instruction?: string;
+          provider?: ProviderId;
+          model?: string;
+        }>(req).catch(() => ({} as { instruction?: string; provider?: ProviderId; model?: string }));
+        const result = await orchestrator.polishLabNotebookEntry({
+          workspaceId: wsId,
+          entryId,
+          instruction: body.instruction,
+          provider: body.provider,
+          model: body.model,
+        });
+        return sendJson(res, 200, result);
+      }
+
+      const labEntryItemMatch = pathname.match(/^\/api\/workspaces\/([^/]+)\/lab-notebook\/entries\/([^/]+)$/);
+      if (labEntryItemMatch) {
+        const ws = orchestrator.store.getWorkspace(decodeURIComponent(labEntryItemMatch[1]));
+        if (!ws) return sendJson(res, 404, { error: 'Workspace not found' });
+        const entryId = decodeURIComponent(labEntryItemMatch[2]);
+        if (method === 'PATCH') {
+          const body = await readJsonBody<Partial<SaveLabEntryInput>>(req);
+          const cur = readLabNotebook(ws).entries.find((e) => e.id === entryId);
+          if (!cur) return sendJson(res, 404, { error: '实验记录不存在' });
+          const result = upsertLabEntry(ws, {
+            id: entryId,
+            title: body.title ?? cur.title,
+            date: body.date ?? cur.date,
+            section: body.section ?? cur.section,
+            status: body.status ?? cur.status,
+            tags: body.tags ?? cur.tags,
+            bodyMd: body.bodyMd ?? cur.bodyMd,
+            figures: body.figures ?? cur.figures,
+            sourceTaskId: body.sourceTaskId !== undefined ? body.sourceTaskId : cur.sourceTaskId,
+            sourceTaskTitle: body.sourceTaskTitle !== undefined ? body.sourceTaskTitle : cur.sourceTaskTitle,
+          });
+          return sendJson(res, 200, result);
+        }
+        if (method === 'DELETE') {
+          const result = deleteLabEntry(ws, entryId);
+          return sendJson(res, 200, result);
+        }
+      }
+
+      const labReorderMatch = pathname.match(/^\/api\/workspaces\/([^/]+)\/lab-notebook\/reorder$/);
+      if (method === 'POST' && labReorderMatch) {
+        const ws = orchestrator.store.getWorkspace(decodeURIComponent(labReorderMatch[1]));
+        if (!ws) return sendJson(res, 404, { error: 'Workspace not found' });
+        const body = await readJsonBody<{
+          orderedIds?: string[];
+          sectionOrder?: string[];
+          entrySectionUpdates?: Record<string, string>;
+        }>(req);
+        const notebook = reorderLabNotebook(ws, body);
+        return sendJson(res, 200, { notebook });
+      }
+
+      const labRenameSecMatch = pathname.match(/^\/api\/workspaces\/([^/]+)\/lab-notebook\/sections\/rename$/);
+      if (method === 'POST' && labRenameSecMatch) {
+        const ws = orchestrator.store.getWorkspace(decodeURIComponent(labRenameSecMatch[1]));
+        if (!ws) return sendJson(res, 404, { error: 'Workspace not found' });
+        const body = await readJsonBody<{ oldName?: string; newName?: string }>(req);
+        if (!body.oldName?.trim() || !body.newName?.trim()) {
+          return sendJson(res, 400, { error: '原专题名与新专题名不能为空' });
+        }
+        const notebook = renameLabSection(ws, body.oldName, body.newName);
+        return sendJson(res, 200, { notebook });
+      }
+
+      const labMergeMatch = pathname.match(/^\/api\/workspaces\/([^/]+)\/lab-notebook\/merge$/);
+      if (method === 'POST' && labMergeMatch) {
+        const ws = orchestrator.store.getWorkspace(decodeURIComponent(labMergeMatch[1]));
+        if (!ws) return sendJson(res, 404, { error: 'Workspace not found' });
+        const body = await readJsonBody<{ entryIds?: string[]; title?: string; section?: string }>(req);
+        const result = mergeLabEntries(ws, {
+          entryIds: Array.isArray(body.entryIds) ? body.entryIds : [],
+          title: body.title,
+          section: body.section,
+        });
+        return sendJson(res, 200, result);
+      }
+
+      const labExtractMatch = pathname.match(/^\/api\/workspaces\/([^/]+)\/lab-notebook\/extract$/);
+      if (method === 'POST' && labExtractMatch) {
+        const wsId = decodeURIComponent(labExtractMatch[1]);
+        const body = await readJsonBody<{
+          dateKey?: string;
+          days?: number;
+          taskId?: string;
+          provider?: ProviderId;
+          model?: string;
+        }>(req).catch(() => ({} as { dateKey?: string; days?: number; taskId?: string; provider?: ProviderId; model?: string }));
+        const result = await orchestrator.extractLabNotebookEntries({
+          workspaceId: wsId,
+          dateKey: body.dateKey,
+          days: body.days,
+          taskId: body.taskId,
+          provider: body.provider,
+          model: body.model,
+        });
+        return sendJson(res, 200, result);
+      }
+
+      const labExportMatch = pathname.match(/^\/api\/workspaces\/([^/]+)\/lab-notebook\/export$/);
+      if (method === 'POST' && labExportMatch) {
+        const ws = orchestrator.store.getWorkspace(decodeURIComponent(labExportMatch[1]));
+        if (!ws) return sendJson(res, 404, { error: 'Workspace not found' });
+        const body = await readJsonBody<{
+          format?: 'html' | 'markdown';
+          entryIds?: string[];
+          sections?: string[];
+          title?: string;
+        }>(req).catch(() => ({} as { format?: 'html' | 'markdown'; entryIds?: string[]; sections?: string[]; title?: string }));
+        const exported = exportLabNotebook(
+          ws,
+          body.format === 'markdown' ? 'markdown' : 'html',
+          {
+            entryIds: body.entryIds,
+            sections: body.sections,
+            title: body.title,
+          },
+        );
+        return sendJson(res, 200, { exported });
       }
 
       sendJson(res, 404, { error: `Route not found: ${method} ${pathname}` });

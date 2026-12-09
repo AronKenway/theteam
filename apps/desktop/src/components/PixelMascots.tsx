@@ -8,6 +8,14 @@ export interface MascotFreshHint {
   high: boolean;
 }
 
+export interface MascotEveningNudge {
+  runsCount: number;
+  workspaceCount: number;
+  onOpenDaily: () => void;
+  onOpenLab: () => void;
+  onDismiss: () => void;
+}
+
 interface PixelMascotsProps {
   visible: boolean;
   isBusy: boolean;
@@ -15,6 +23,7 @@ interface PixelMascotsProps {
   freshHint?: MascotFreshHint | null;
   onAcceptFreshHint?: () => void;
   onDismissFreshHint?: () => void;
+  eveningNudge?: MascotEveningNudge | null;
 }
 
 type BuddyMood = 'idle' | 'walk' | 'sleep' | 'cuddle' | 'excited';
@@ -49,6 +58,7 @@ export const PixelMascots: React.FC<PixelMascotsProps> = ({
   freshHint,
   onAcceptFreshHint,
   onDismissFreshHint,
+  eveningNudge,
 }) => {
   const [claudeX, setClaudeX] = useState(8);
   const [irisX, setIrisX] = useState(66);
@@ -339,6 +349,51 @@ export const PixelMascots: React.FC<PixelMascotsProps> = ({
             className="rounded-full px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             忽略
+          </button>
+        </div>
+      ) : eveningNudge ? (
+        <div className="pointer-events-auto animate-prism-pop absolute -top-10 right-0 flex items-center gap-1.5 whitespace-nowrap rounded-full border border-amber-400/45 bg-[var(--bg-popover)] py-1 pl-2.5 pr-1.5 text-[11px] shadow-lg backdrop-blur-md">
+          <span
+            className="h-2 w-2 shrink-0 rounded-full"
+            style={{
+              backgroundColor: '#FBBF24',
+              boxShadow: '0 0 6px #FBBF24',
+            }}
+          />
+          <span className="font-medium text-[var(--text-primary)]">
+            🌙 21点啦，今天推进了 {eveningNudge.runsCount} 轮，要顺手整理复盘吗？
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              spawnBurst(irisXRef.current + 14, 10, 'pixel');
+              setMood('excited');
+              setTimeout(() => {
+                if (!isBusy) setMood('idle');
+              }, 900);
+              eveningNudge.onOpenDaily();
+            }}
+            className="rounded-full border border-amber-400/45 bg-amber-400/15 px-2 py-0.5 text-[10px] font-semibold text-amber-300 transition hover:bg-amber-400/25"
+          >
+            今日总结
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              spawnBurst(claudeXRef.current + 14, 10, 'pixel');
+              eveningNudge.onOpenLab();
+            }}
+            className="rounded-full border border-emerald-400/40 bg-emerald-400/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300 transition hover:bg-emerald-400/25"
+          >
+            实验本
+          </button>
+          <button
+            type="button"
+            onClick={() => eveningNudge.onDismiss()}
+            title="今晚不再提醒"
+            className="rounded-full px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            今晚忽略
           </button>
         </div>
       ) : null}

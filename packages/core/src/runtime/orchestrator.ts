@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import type {
@@ -10,8 +11,13 @@ import type {
   ComputePolicy,
   ComputeWatchNotifyMode,
   ComputeWatchRecord,
+  DailyActivityOverview,
+  DailyDigestRecord,
   ImportVpsSessionInput,
   ImportVpsSessionResult,
+  LabEntryStatus,
+  LabNotebookDocument,
+  LabNotebookEntry,
   NormalizedEvent,
   ParallelReviewInput,
   ProviderHealth,
@@ -20,6 +26,7 @@ import type {
   RoundtableInput,
   RunRecord,
   RunRequest,
+  SaveLabEntryInput,
   SideAskInput,
   StartRunInput,
   VpsClaudeSessionSummary,
@@ -56,6 +63,14 @@ import {
   listVpsClaudeSessions,
 } from '../bridge/claudeweb-importer.js';
 import { ContextEngine } from '../context/context-engine.js';
+import { VirtualPathMapper } from '../bridge/virtual-fs.js';
+import {
+  DEFAULT_LAB_SECTION,
+  getLocalDateKey,
+  listWorkspaceImageFiles,
+  readLabNotebook,
+  upsertLabEntry,
+} from '../storage/lab-notebook-store.js';
 import { HarnessStore } from '../storage/workspace-store.js';
 import { ApprovalGate } from './approval-gate.js';
 import { detectArtifactFromPath, scanTextForArtifacts } from './artifact-detector.js';
@@ -113,6 +128,97 @@ export const DOC_SYNC_SPEC_START = '<!-- THETEAM_SPEC_START -->';
 export const DOC_SYNC_SPEC_END = '<!-- THETEAM_SPEC_END -->';
 export const DOC_SYNC_MEMORY_START = '<!-- THETEAM_MEMORY_START -->';
 export const DOC_SYNC_MEMORY_END = '<!-- THETEAM_MEMORY_END -->';
+export const DAILY_DIGEST_START = '<!-- THETEAM_DIGEST_START -->';
+export const DAILY_DIGEST_END = '<!-- THETEAM_DIGEST_END -->';
+export const LAB_EXTRACT_START = '<!-- THETEAM_LAB_START -->';
+export const LAB_EXTRACT_END = '<!-- THETEAM_LAB_END -->';
+export const LAB_POLISH_START = '<!-- THETEAM_LAB_POLISH_START -->';
+export const LAB_POLISH_END = '<!-- THETEAM_LAB_POLISH_END -->';
+
+export function extractMarkedMarkdown(raw: string, startMarker: string, endMarker: string): string {
+  const end = raw.lastIndexOf(endMarker);
+  if (end !== -1) {
+    const start = raw.lastIndexOf(startMarker, end);
+    if (start !== -1) {
+      let inner = raw.slice(start + startMarker.length, end).trim();
+      inner = inner.replace(/^```(?:markdown|md)?\s*/i, '').replace(/\s*```$/, '').trim();
+      if (inner) return inner;
+    }
+  }
+  const trimmed = raw.trim();
+  const stripped = trimmed.replace(/^```(?:markdown|md)?\s*/i, '').replace(/\s*```$/, '').trim();
+  return stripped;
+}
+
+export function parseExtractedLabEntries(raw: string): SaveLabEntryInput[] {
+  let jsonText = '';
+  const end = raw.lastIndexOf(LAB_EXTRACT_END);
+  if (end !== -1) {
+    const start = raw.lastIndexOf(LAB_EXTRACT_START, end);
+    if (start !== -1) {
+      jsonText = raw.slice(start + LAB_EXTRACT_START.length, end).trim();
+    }
+  }
+  if (!jsonText) {
+    const firstBracket = raw.indexOf('[');
+    const lastBracket = raw.lastIndexOf(']');
+    if (firstBracket !== -1 && lastBracket > firstBracket) {
+      jsonText = raw.slice(firstBracket, lastBracket + 1).trim();
+    }
+  }
+  jsonText = jsonText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+  if (!jsonText) return [];
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonText);
+  } catch {
+    return [];
+  }
+  const items = Array.isArray(parsed)
+    ? parsed
+    : parsed && typeof parsed === 'object' && Array.isArray((parsed as { entries?: unknown }).entries)
+      ? ((parsed as { entries: unknown[] }).entries)
+      : [];
+
+  const validStatuses = new Set<LabEntryStatus>(['verified', 'exploring', 'inconclusive', 'rejected']);
+  const out: SaveLabEntryInput[] = [];
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const title = typeof obj.title === 'string' ? obj.title.trim().slice(0, 120) : '';
+    const bodyMd = typeof obj.bodyMd === 'string' ? obj.bodyMd.trim() : '';
+    if (!title || !bodyMd) continue;
+    const statusRaw = typeof obj.status === 'string' ? obj.status.trim() : 'exploring';
+    const status: LabEntryStatus = validStatuses.has(statusRaw as LabEntryStatus)
+      ? (statusRaw as LabEntryStatus)
+      : 'exploring';
+    const section = typeof obj.section === 'string' && obj.section.trim()
+      ? obj.section.trim().slice(0, 60)
+      : DEFAULT_LAB_SECTION;
+    const tags = Array.isArray(obj.tags)
+      ? obj.tags.map((t) => String(t ?? '').trim()).filter(Boolean).slice(0, 8)
+      : [];
+    const figures = Array.isArray(obj.figures)
+      ? obj.figures
+          .map((f) => String(f ?? '').trim().replace(/\\/g, '/'))
+          .filter((f) => f.startsWith('/workspace/') || f.startsWith('/extra/'))
+          .slice(0, 8)
+      : [];
+    out.push({
+      title,
+      date: typeof obj.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(obj.date.trim()) ? obj.date.trim() : undefined,
+      section,
+      status,
+      tags,
+      bodyMd,
+      figures,
+      sourceTaskId: typeof obj.sourceTaskId === 'string' && obj.sourceTaskId.trim() ? obj.sourceTaskId.trim() : undefined,
+      sourceTaskTitle: typeof obj.sourceTaskTitle === 'string' && obj.sourceTaskTitle.trim() ? obj.sourceTaskTitle.trim() : undefined,
+    });
+  }
+  return out;
+}
 const DEFAULT_MAX_DISPATCH_DEPTH = 3;
 const DEFAULT_MAX_CHAIN_DISPATCHES = 4;
 
@@ -874,6 +980,508 @@ export class HarnessOrchestrator extends EventEmitter {
     } finally {
       clearTimeout(timeout);
     }
+  }
+
+  /**
+   * Runs a lightweight, read-only, off-thread AI call for summaries, lab notebook extraction,
+   * and typography polishing. Defaults to local `Gemini 3.8 Flash` to preserve Claude Opus quota,
+   * and never pollutes chat timelines or active conversation caches.
+   */
+  private async runCheapSummaryAi(opts: {
+    prompt: string;
+    workspace?: WorkspaceConfig;
+    preferredProvider?: ProviderId;
+    preferredModel?: string;
+    timeoutMs?: number;
+  }): Promise<{ text: string; provider: ProviderId; model?: string }> {
+    const allWorkspaces = this.store.listWorkspaces();
+    const execWorkspace: WorkspaceConfig = opts.workspace ?? allWorkspaces[0] ?? {
+      id: 'journal-ephemeral',
+      name: 'The Team',
+      rootPath: os.tmpdir(),
+      storageMode: 'external',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+
+    const allVps = this.store.listVpsProfiles();
+    const vpsProfile =
+      (execWorkspace.vpsProfileId ? this.store.getVpsProfile(execWorkspace.vpsProfileId) : null) ??
+      allVps.find((p) => Boolean(p.runAsUser?.trim())) ??
+      allVps[0] ??
+      undefined;
+    const vpsPassword = vpsProfile ? this.store.getVpsProfilePassword(vpsProfile.id) : null;
+
+    const candidates: ProviderId[] = [];
+    if (opts.preferredProvider) candidates.push(opts.preferredProvider);
+    for (const p of ['gemini-local', 'claude-vps', 'codex-local'] as ProviderId[]) {
+      if (!candidates.includes(p)) candidates.push(p);
+    }
+
+    let chosenProvider: ProviderId | null = null;
+    let chosenAdapter: WorkerAdapter | null = null;
+    for (const p of candidates) {
+      const adapter = this.adapters.get(p);
+      if (!adapter) continue;
+      if (p === 'claude-vps' && !vpsProfile) continue;
+      try {
+        const health = await adapter.checkHealth(vpsProfile, vpsPassword);
+        if (health.available) {
+          chosenProvider = p;
+          chosenAdapter = adapter;
+          break;
+        }
+      } catch {
+        // try next candidate
+      }
+    }
+
+    if (!chosenProvider || !chosenAdapter) {
+      throw new Error('当前没有可用的模型来执行总结排版，请确认本地 Gemini/Codex 或 VPS Claude 已连通。');
+    }
+
+    const explicitModel =
+      opts.preferredModel?.trim() && (!opts.preferredProvider || opts.preferredProvider === chosenProvider)
+        ? opts.preferredModel.trim()
+        : undefined;
+
+    let chosenModel = explicitModel;
+    let chosenEffort: ReasoningEffort | undefined;
+    if (chosenProvider === 'gemini-local') {
+      chosenModel = chosenModel || 'gemini-3.8-flash';
+      chosenEffort = 'medium';
+    } else if (chosenProvider === 'claude-vps') {
+      chosenModel = chosenModel || 'haiku';
+      chosenEffort = 'low';
+    } else if (chosenProvider === 'codex-local') {
+      chosenEffort = 'low';
+    }
+
+    let promptToSend = opts.prompt;
+    if (chosenProvider === 'claude-vps') {
+      try {
+        const mapper = new VirtualPathMapper(execWorkspace.rootPath, execWorkspace.extraRootPaths);
+        promptToSend = mapper.sanitizeOutput(promptToSend);
+      } catch {
+        // continue with regex scrubbing below
+      }
+      // Also redact any remaining Windows drive paths before sending to remote VPS
+      promptToSend = promptToSend.replace(/[A-Za-z]:\\[^\s"'`<>|)\]]+/g, '<local-path>');
+    }
+
+    const abortController = new AbortController();
+    const timeout = setTimeout(() => abortController.abort(), opts.timeoutMs ?? 120_000);
+    const dummyRunId = `journal-ai-${randomUUID()}`;
+
+    try {
+      const result = await chosenAdapter.run(
+        {
+          runId: dummyRunId,
+          workspaceId: execWorkspace.id,
+          taskId: 'journal-ephemeral',
+          provider: chosenProvider,
+          model: chosenModel,
+          effort: chosenEffort,
+          permission: 'read-only',
+          sessionStrategy: 'fresh',
+          noSessionPersistence: true,
+          userMessage: promptToSend,
+          contextPack: {
+            taskId: 'journal-ephemeral',
+            items: [],
+            totalEstimatedTokens: 0,
+            renderedPromptPrefix: '',
+          },
+          requireStructuredHandoff: false,
+        },
+        {
+          workspace: execWorkspace,
+          vpsProfile,
+          vpsPassword,
+          renderedPrompt: promptToSend,
+          abortSignal: abortController.signal,
+          emit: () => {},
+          requestApproval: async () => 'deny',
+        },
+      );
+
+      if (result.exitCode !== 0 || !result.finalText.trim()) {
+        throw new Error(`摘要模型执行未完成（${PROVIDER_DISPLAY[chosenProvider]} exit=${result.exitCode}）`);
+      }
+
+      return {
+        text: result.finalText,
+        provider: chosenProvider,
+        model: chosenModel,
+      };
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  /**
+   * Generates and saves a daily (or 7-day weekly) work digest across all active projects.
+   * Uses completed runs, handoffs, compute jobs, artifacts, research node updates, and
+   * brief memory.md as background context. Defaults to Gemini 3.8 Flash.
+   */
+  async generateDailyDigest(opts?: {
+    dateKey?: string;
+    kind?: 'daily' | 'weekly';
+    provider?: ProviderId;
+    model?: string;
+  }): Promise<{ digest: DailyDigestRecord; overview: DailyActivityOverview }> {
+    const dateKey = opts?.dateKey?.trim() || getLocalDateKey();
+    const kind: 'daily' | 'weekly' = opts?.kind === 'weekly' ? 'weekly' : 'daily';
+    const days = kind === 'weekly' ? 7 : 1;
+    const storageKey = kind === 'weekly' ? `week:${dateKey}` : dateKey;
+
+    const material = this.store.collectDigestMaterial({ dateKey, days });
+    const hasResearchUpdates = material.workspaces.some((w) => w.researchNodes.length > 0);
+    if (
+      material.stats.runCount === 0 &&
+      material.stats.computeJobCount === 0 &&
+      material.stats.artifactCount === 0 &&
+      !hasResearchUpdates
+    ) {
+      throw new Error(
+        kind === 'weekly'
+          ? `截至 ${dateKey} 的近 7 天内暂无已完成的对话、算力作业或实验产物记录。`
+          : `${dateKey} 当天暂无已完成的对话、算力作业或实验产物记录，无需生成总结。`,
+      );
+    }
+
+    const sections: string[] = [];
+    for (const w of material.workspaces) {
+      let mapper: VirtualPathMapper | null = null;
+      try {
+        mapper = new VirtualPathMapper(w.workspace.rootPath, w.workspace.extraRootPaths);
+      } catch {
+        mapper = null;
+      }
+
+      const lines: string[] = [`## 项目：${w.workspace.name}`];
+      if (w.memorySnippet) {
+        lines.push('【项目长期背景（memory.md 节选，仅作背景理解，不要当成今日新增工作）】');
+        lines.push(w.memorySnippet.slice(0, 700));
+      }
+      for (const t of w.tasks) {
+        lines.push(`\n### 对话：${t.taskTitle}（共 ${t.runs.length} 轮）`);
+        if (t.handoffSnippet) {
+          lines.push(`最新 Handoff 摘要：\n${t.handoffSnippet.slice(0, 900)}`);
+        }
+        const recentRuns = t.runs.slice(-10);
+        for (const r of recentRuns) {
+          const tStr = new Date(r.startedAt).toLocaleTimeString('zh-CN', {
+            hour12: false,
+            hour: '2-digit',
+            minute: '2-digit',
+          });
+          lines.push(
+            `- [${tStr} · ${PROVIDER_DISPLAY[r.provider]}] 用户：${r.userMessage.replace(/\s+/g, ' ').slice(0, 260)}\n  回复要点：${r.finalText.slice(0, 850)}`,
+          );
+        }
+      }
+      if (w.computeWatches.length > 0) {
+        lines.push('\n### 远程算力作业');
+        for (const cw of w.computeWatches) {
+          const pulled = cw.pulledFiles.length > 0 ? `，拉回文件：${cw.pulledFiles.slice(0, 5).join(', ')}` : '';
+          lines.push(`- ${cw.label}（${cw.nodeName} · ${cw.kind} · 状态 ${cw.status}${pulled}）`);
+        }
+      }
+      if (w.artifacts.length > 0) {
+        lines.push('\n### 生成文件与图表');
+        for (const a of w.artifacts.slice(0, 15)) {
+          const vp = mapper ? mapper.toVirtualPath(a.localPath) : a.title;
+          lines.push(`- ${a.title}（${a.kind} · ${vp}）`);
+        }
+      }
+      if (w.researchNodes.length > 0) {
+        lines.push('\n### 研究树节点更新');
+        for (const n of w.researchNodes) {
+          const detail = n.rejectReason ? `淘汰原因：${n.rejectReason}` : n.cardMd.slice(0, 240);
+          lines.push(`- ${n.title} [${n.status}] ${detail}`);
+        }
+      }
+      sections.push(lines.join('\n'));
+    }
+
+    const materialText = sections.join('\n\n---\n\n').slice(0, 28_000);
+    const periodLabel = kind === 'weekly' ? `近 7 日工作周报（截至 ${dateKey}）` : `今日工作总结（${dateKey}）`;
+    const prompt = [
+      `你是「奇迹小组 · The Team」的科研与工程复盘助手。请基于下方真实记录，为用户撰写一份清晰、精炼、可直接回顾或用于组会汇报的「${periodLabel}」。`,
+      '',
+      '【撰写要求】',
+      '1. 严格区分「背景记忆」与「本周期实际完成的工作」：不要把 memory.md 里的旧背景写成今天刚做完的事；',
+      '2. 只基于下方素材，绝不编造未出现的数值、实验指标、代码文件或结论；',
+      '3. 保留关键定量数字、公式、结论、避坑点以及重要产出文件路径（如 `/workspace/...`）；',
+      '4. 使用如下清晰结构（用中文 Markdown 撰写，数学公式用 `$...$` / `$$...$$`）：',
+      '   - `## 核心进展总览`（3~6 条高密度要点，一眼看清今天推进了什么）',
+      '   - `## 分项目工作明细`（按项目分小节，列出完成内容、关键数据/结论、解决的问题）',
+      '   - `## 算力与关键产出`（若无算力/图表产物可精简合并）',
+      '   - `## 待推进与下一步建议`（列出未收口事项与明天最值得优先推进的 2~4 件事）',
+      '5. 严格将最终 Markdown 内容放在以下标记之间，不要输出多余寒暄：',
+      DAILY_DIGEST_START,
+      '## 核心进展总览',
+      '...',
+      DAILY_DIGEST_END,
+      '',
+      `统计概览：涉及 ${material.stats.workspaceCount} 个项目、${material.stats.taskCount} 个对话、${material.stats.runCount} 轮协作、${material.stats.computeJobCount} 个算力任务、${material.stats.artifactCount} 个新产物。`,
+      '',
+      '===== 真实工作素材 =====',
+      materialText,
+    ].join('\n');
+
+    const aiRes = await this.runCheapSummaryAi({
+      prompt,
+      preferredProvider: opts?.provider ?? 'gemini-local',
+      preferredModel: opts?.model,
+      timeoutMs: 120_000,
+    });
+
+    const markdown = extractMarkedMarkdown(aiRes.text, DAILY_DIGEST_START, DAILY_DIGEST_END);
+    if (!markdown) {
+      throw new Error('模型未返回有效的工作总结内容，请重试。');
+    }
+
+    const digest = this.store.saveDailyDigest({
+      dateKey: storageKey,
+      kind,
+      title: periodLabel,
+      markdown,
+      provider: aiRes.provider,
+      model: aiRes.model,
+      stats: material.stats,
+    });
+    const overview = this.store.getDailyActivityOverview(dateKey);
+    return { digest, overview };
+  }
+
+  /**
+   * AI-extracts structured, report-ready research experiment entries from a project's
+   * recent runs/handoffs/compute jobs/figures into the project-local lab notebook.
+   */
+  async extractLabNotebookEntries(opts: {
+    workspaceId: string;
+    dateKey?: string;
+    days?: number;
+    taskId?: string;
+    provider?: ProviderId;
+    model?: string;
+  }): Promise<{
+    added: LabNotebookEntry[];
+    notebook: LabNotebookDocument;
+    provider: ProviderId;
+    model?: string;
+  }> {
+    const ws = this.store.getWorkspace(opts.workspaceId);
+    if (!ws) throw new Error('项目不存在');
+
+    const dateKey = opts.dateKey?.trim() || getLocalDateKey();
+    const days = Math.max(1, Math.min(30, opts.days ?? 1));
+    const material = this.store.collectDigestMaterial({
+      dateKey,
+      days,
+      workspaceId: ws.id,
+      taskId: opts.taskId,
+    });
+    const wsMat = material.workspaces.find((w) => w.workspace.id === ws.id);
+    if (
+      !wsMat ||
+      (wsMat.tasks.length === 0 && wsMat.computeWatches.length === 0 && wsMat.researchNodes.length === 0)
+    ) {
+      throw new Error('选定范围内该项目暂无已完成的对话或算力记录可供提炼实验记录。');
+    }
+
+    const existing = readLabNotebook(ws);
+    const recentImages = listWorkspaceImageFiles(ws, 24);
+    let mapper: VirtualPathMapper | null = null;
+    try {
+      mapper = new VirtualPathMapper(ws.rootPath, ws.extraRootPaths);
+    } catch {
+      mapper = null;
+    }
+
+    const matLines: string[] = [];
+    for (const t of wsMat.tasks) {
+      matLines.push(`### 对话 [${t.taskId}] ${t.taskTitle}`);
+      if (t.handoffSnippet) {
+        matLines.push(`Handoff 摘要：\n${t.handoffSnippet.slice(0, 1200)}`);
+      }
+      for (const r of t.runs.slice(-14)) {
+        matLines.push(
+          `- [${PROVIDER_DISPLAY[r.provider]}] 提问：${r.userMessage.replace(/\s+/g, ' ').slice(0, 320)}\n  回复：\n${r.finalText.slice(0, 1600)}`,
+        );
+      }
+    }
+    if (wsMat.computeWatches.length > 0) {
+      matLines.push('\n### 远程算力作业');
+      for (const cw of wsMat.computeWatches) {
+        matLines.push(
+          `- ${cw.label}（${cw.nodeName} · ${cw.kind} · ${cw.status}${cw.pulledFiles.length ? ` · 结果文件: ${cw.pulledFiles.join(', ')}` : ''}）`,
+        );
+      }
+    }
+    if (wsMat.artifacts.length > 0) {
+      matLines.push('\n### 本期产物文件');
+      for (const a of wsMat.artifacts) {
+        const vp = mapper ? mapper.toVirtualPath(a.localPath) : a.title;
+        matLines.push(`- ${a.title}（${a.kind} · ${vp}）`);
+      }
+    }
+    if (wsMat.researchNodes.length > 0) {
+      matLines.push('\n### 研究树节点');
+      for (const n of wsMat.researchNodes) {
+        matLines.push(`- ${n.title} [${n.status}] ${n.cardMd || n.rejectReason}`);
+      }
+    }
+
+    const existingSectionsText = existing.sectionOrder.length > 0
+      ? existing.sectionOrder.join('、')
+      : '（暂无已有专题，请根据实验主题拟定简洁的中文专题名，如「正演敏感性分析」「反演重构实验」「硬件与标定」）';
+    const existingTitlesText = existing.entries.slice(0, 12).map((e) => `- [${e.section}] ${e.title} (${e.date})`).join('\n');
+    const imageListText = recentImages.length > 0
+      ? recentImages.map((img) => `- ${img.virtualPath}`).join('\n')
+      : '（未扫描到近期图片文件）';
+
+    const prompt = [
+      `你是科研实验记录整理专家，正在为项目「${ws.name}」自动整理、排版可直接查看与汇报的「科研实验记录本」。`,
+      '',
+      '【核心要求】',
+      '1. 从下方素材中提炼 1~5 条有实质科研/实验/分析价值的独立实验记录（纯寒暄或无实质实验结论的对话不要强行成条）；',
+      '2. 每条记录必须高度忠实于原始数据、参数、公式、误差和结论，严禁编造或篡改任何数值；',
+      '3. 尽量复用下方「已有专题」名称将同类分析归到一块；如属新专题，请取简洁明确的中文专题名；不要重复提炼「已有记录标题」里明显已经记录过的同一项实验；',
+      '4. `bodyMd` 要排版成可直接用于组会/论文整理的规范科研 Markdown：',
+      '   - 清晰分块：**实验目的与参数**、**核心定量结果**（优先使用 Markdown 表格展示多组工况对比，数学公式用 `$...$` / `$$...$$`）、**结论与机制解释**、**遗留问题与下一步**；',
+      '   - 如果素材中提到了下方「项目可用图表列表」里的图片文件，请把对应虚拟路径（如 `/workspace/output/fig.png`）填入 `figures` 数组，并在 `bodyMd` 合适位置插入 `![图注](/workspace/...)`；',
+      '5. `status` 只能是 `"verified"`（已验证结论）、`"exploring"`（探索/推进中）、`"inconclusive"`（结果待补测）、`"rejected"`（已证伪/淘汰方案）；',
+      '6. 如果能明确对应到某条源对话，填入其 `sourceTaskId` 和 `sourceTaskTitle`（来自 `### 对话 [taskId] 标题`）；',
+      '7. 严格只输出一个合法 JSON 数组，放在以下标记之间，不要附加任何多余文字：',
+      LAB_EXTRACT_START,
+      '[{"title":"简洁明确的实验标题","date":"YYYY-MM-DD","section":"所属专题名","status":"verified","tags":["关键词1","关键词2"],"bodyMd":"排版完整的科研 Markdown 正文","figures":["/workspace/path/to/fig.png"],"sourceTaskId":"可选","sourceTaskTitle":"可选"}]',
+      LAB_EXTRACT_END,
+      '',
+      `默认记录日期：${dateKey}`,
+      `已有专题：${existingSectionsText}`,
+      existingTitlesText ? `已有近期记录（避免重复）：\n${existingTitlesText}` : '',
+      `项目可用图表列表（仅可引用真实存在于此列表或素材中的虚拟路径）：\n${imageListText}`,
+      '',
+      '===== 项目真实工作素材 =====',
+      matLines.join('\n').slice(0, 26_000),
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const aiRes = await this.runCheapSummaryAi({
+      prompt,
+      workspace: ws,
+      preferredProvider: opts.provider ?? 'gemini-local',
+      preferredModel: opts.model,
+      timeoutMs: 120_000,
+    });
+
+    const parsed = parseExtractedLabEntries(aiRes.text);
+    if (parsed.length === 0) {
+      throw new Error('模型未能从当前素材中提取出结构化的实验记录（可能该时段不含明确实验数据，或输出格式异常），请稍后重试。');
+    }
+
+    const added: LabNotebookEntry[] = [];
+    let notebook = existing;
+    // Insert in reverse so the first extracted entry ends up at the top of the notebook
+    for (let i = parsed.length - 1; i >= 0; i -= 1) {
+      const item = parsed[i];
+      const res = upsertLabEntry(ws, {
+        ...item,
+        date: item.date || dateKey,
+      });
+      added.unshift(res.entry);
+      notebook = res.notebook;
+    }
+
+    return {
+      added,
+      notebook,
+      provider: aiRes.provider,
+      model: aiRes.model,
+    };
+  }
+
+  /**
+   * AI-polishes a single (or freshly merged) lab notebook entry's Markdown layout
+   * for cleaner tables, KaTeX math, and presentation readiness without changing any numbers.
+   */
+  async polishLabNotebookEntry(opts: {
+    workspaceId: string;
+    entryId: string;
+    instruction?: string;
+    provider?: ProviderId;
+    model?: string;
+  }): Promise<{
+    entry: LabNotebookEntry;
+    notebook: LabNotebookDocument;
+    provider: ProviderId;
+    model?: string;
+  }> {
+    const ws = this.store.getWorkspace(opts.workspaceId);
+    if (!ws) throw new Error('项目不存在');
+    const doc = readLabNotebook(ws);
+    const target = doc.entries.find((e) => e.id === opts.entryId);
+    if (!target) throw new Error('该实验记录不存在');
+
+    const prompt = [
+      '你是科研论文与组会汇报排版专家。请将下方这条实验记录的 Markdown 正文重新整理排版，使其结构更清晰、适合直接阅读与汇报。',
+      '',
+      '【严格要求】',
+      '1. 严禁修改、删减或编造任何实验参数、数值、误差、结论或文件路径；',
+      '2. 完整保留原文中所有的图片链接 `![...](/workspace/...)` 或 `![...](/extra/...)`；',
+      '3. 把散落的参数/对比数据整理成规整的 Markdown 表格，数学符号和公式统一用规范 LaTeX（`$...$` / `$$...$$`）；',
+      '4. 如果这是由多条记录合并而来的综合分析，请把它们融合成连贯统一的对比分析结构（目的与设置 → 综合数据对比 → 关键发现与机制 → 下一步建议），消除重复废话；',
+      opts.instruction?.trim() ? `5. 用户补充排版要求：${opts.instruction.trim()}` : '',
+      '6. 严格只输出排版后的 Markdown 正文，放在以下标记之间：',
+      LAB_POLISH_START,
+      '排版后的 Markdown 正文...',
+      LAB_POLISH_END,
+      '',
+      `记录标题：${target.title}`,
+      `所属专题：${target.section} · 日期：${target.date}`,
+      '',
+      '===== 原始正文 =====',
+      target.bodyMd,
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const aiRes = await this.runCheapSummaryAi({
+      prompt,
+      workspace: ws,
+      preferredProvider: opts.provider ?? 'gemini-local',
+      preferredModel: opts.model,
+      timeoutMs: 90_000,
+    });
+
+    const polished = extractMarkedMarkdown(aiRes.text, LAB_POLISH_START, LAB_POLISH_END);
+    if (!polished) {
+      throw new Error('模型未返回有效的排版正文，请重试。');
+    }
+
+    const updated = upsertLabEntry(ws, {
+      id: target.id,
+      title: target.title,
+      date: target.date,
+      section: target.section,
+      status: target.status,
+      tags: target.tags,
+      bodyMd: polished,
+      figures: target.figures,
+      sourceTaskId: target.sourceTaskId,
+      sourceTaskTitle: target.sourceTaskTitle,
+    });
+
+    return {
+      entry: updated.entry,
+      notebook: updated.notebook,
+      provider: aiRes.provider,
+      model: aiRes.model,
+    };
   }
 
   /**

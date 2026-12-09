@@ -20,10 +20,16 @@ import type {
   CreateResearchNodeInput,
   CreateTaskInput,
   CreateWorkspaceInput,
+  DailyActivityOverview,
+  DailyDigestRecord,
+  LabNotebookDocument,
+  LabNotebookEntry,
+  LabNotebookExportResult,
   ProviderId,
   ResearchGraph,
   ResearchNode,
   ResearchStage,
+  SaveLabEntryInput,
   UpdateResearchNodeInput,
   ImportVpsSessionInput,
   ImportVpsSessionResult,
@@ -799,6 +805,103 @@ export const daemonApi = {
       method: 'POST',
       body: JSON.stringify({ target }),
     }),
+
+  // Daily Work Digest (今日工作总结)
+  listDailyDigests: (dateKey?: string) =>
+    apiFetch<{ digests: DailyDigestRecord[]; todayOverview: DailyActivityOverview }>(
+      `/api/daily-digests${dateKey ? `?date=${encodeURIComponent(dateKey)}` : ''}`,
+    ),
+  getDailyActivityOverview: (dateKey?: string) =>
+    apiFetch<{ overview: DailyActivityOverview }>(
+      `/api/daily-digests/overview${dateKey ? `?date=${encodeURIComponent(dateKey)}` : ''}`,
+    ),
+  generateDailyDigest: (input?: {
+    dateKey?: string;
+    kind?: 'daily' | 'weekly';
+    provider?: ProviderId;
+    model?: string;
+  }) =>
+    apiFetch<{ digest: DailyDigestRecord; overview: DailyActivityOverview }>('/api/daily-digests/generate', {
+      method: 'POST',
+      body: JSON.stringify(input ?? {}),
+    }),
+  updateDailyDigest: (dateKey: string, patch: { title?: string; markdown?: string }) =>
+    apiFetch<{ digest: DailyDigestRecord }>(`/api/daily-digests/${encodeURIComponent(dateKey)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  deleteDailyDigest: (dateKey: string) =>
+    apiFetch<{ ok: boolean }>(`/api/daily-digests/${encodeURIComponent(dateKey)}`, {
+      method: 'DELETE',
+    }),
+
+  // Project-Local Research Lab Notebook (科研实验记录本)
+  getLabNotebook: (workspaceId: string) =>
+    apiFetch<{ notebook: LabNotebookDocument }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/lab-notebook`,
+    ),
+  listLabNotebookImages: (workspaceId: string) =>
+    apiFetch<{ images: Array<{ virtualPath: string; name: string; mtimeMs: number; sizeBytes: number }> }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/lab-notebook/images`,
+    ),
+  createLabEntry: (workspaceId: string, input: SaveLabEntryInput) =>
+    apiFetch<{ entry: LabNotebookEntry; notebook: LabNotebookDocument }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/lab-notebook/entries`,
+      { method: 'POST', body: JSON.stringify(input) },
+    ),
+  updateLabEntry: (workspaceId: string, entryId: string, patch: Partial<SaveLabEntryInput>) =>
+    apiFetch<{ entry: LabNotebookEntry; notebook: LabNotebookDocument }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/lab-notebook/entries/${encodeURIComponent(entryId)}`,
+      { method: 'PATCH', body: JSON.stringify(patch) },
+    ),
+  deleteLabEntry: (workspaceId: string, entryId: string) =>
+    apiFetch<{ deleted: boolean; notebook: LabNotebookDocument }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/lab-notebook/entries/${encodeURIComponent(entryId)}`,
+      { method: 'DELETE' },
+    ),
+  reorderLabNotebook: (
+    workspaceId: string,
+    payload: { orderedIds?: string[]; sectionOrder?: string[]; entrySectionUpdates?: Record<string, string> },
+  ) =>
+    apiFetch<{ notebook: LabNotebookDocument }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/lab-notebook/reorder`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
+  renameLabSection: (workspaceId: string, oldName: string, newName: string) =>
+    apiFetch<{ notebook: LabNotebookDocument }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/lab-notebook/sections/rename`,
+      { method: 'POST', body: JSON.stringify({ oldName, newName }) },
+    ),
+  mergeLabEntries: (workspaceId: string, payload: { entryIds: string[]; title?: string; section?: string }) =>
+    apiFetch<{ merged: LabNotebookEntry; notebook: LabNotebookDocument }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/lab-notebook/merge`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
+  extractLabEntries: (
+    workspaceId: string,
+    payload?: { dateKey?: string; days?: number; taskId?: string; provider?: ProviderId; model?: string },
+  ) =>
+    apiFetch<{ added: LabNotebookEntry[]; notebook: LabNotebookDocument; provider: ProviderId; model?: string }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/lab-notebook/extract`,
+      { method: 'POST', body: JSON.stringify(payload ?? {}) },
+    ),
+  polishLabEntry: (
+    workspaceId: string,
+    entryId: string,
+    payload?: { instruction?: string; provider?: ProviderId; model?: string },
+  ) =>
+    apiFetch<{ entry: LabNotebookEntry; notebook: LabNotebookDocument; provider: ProviderId; model?: string }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/lab-notebook/entries/${encodeURIComponent(entryId)}/polish`,
+      { method: 'POST', body: JSON.stringify(payload ?? {}) },
+    ),
+  exportLabNotebook: (
+    workspaceId: string,
+    payload: { format: 'html' | 'markdown'; entryIds?: string[]; sections?: string[]; title?: string },
+  ) =>
+    apiFetch<{ exported: LabNotebookExportResult }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/lab-notebook/export`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
 };
 
 export function subscribeEvents(

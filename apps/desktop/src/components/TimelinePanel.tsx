@@ -59,7 +59,7 @@ import { ContextVialPopover } from './ContextVialPopover';
 import { LiveWorkProcess } from './LiveWorkProcess';
 import { AgentAvatar, GROUP_MEMBERS, type MemberConfig } from './MemberAvatars';
 import { ModelPickerPopover } from './ModelPickerPopover';
-import { PixelMascots, type MascotFreshHint } from './PixelMascots';
+import { PixelMascots, type MascotEveningNudge, type MascotFreshHint } from './PixelMascots';
 import { RichMarkdown } from './RichMarkdown';
 import type { PrismThemeId } from './SettingsModal';
 import { SideAskFloat, type SideAskTarget } from './SideAskFloat';
@@ -339,6 +339,7 @@ interface TimelinePanelProps {
   onOpenArtifact: (artifact: ArtifactItem) => void;
   onDropToArtifacts?: (paths: string[]) => Promise<void>;
   onOpenContext: () => void;
+  eveningNudge?: MascotEveningNudge | null;
 }
 
 const PERMISSION_LABEL: Record<PermissionTier, string> = {
@@ -1255,6 +1256,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   onOpenArtifact,
   onDropToArtifacts,
   onOpenContext,
+  eveningNudge,
 }) => {
   const draftKey = `${workspaceId}:${taskId || (researchNodePreview?.id ? `node:${researchNodePreview.id}` : 'new')}`;
   const draftTextMapRef = useRef<Record<string, string> | null>(null);
@@ -2111,6 +2113,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             freshHint={mascotFreshHint}
             onAcceptFreshHint={() => onArmOneShotFresh?.()}
             onDismissFreshHint={handleDismissFreshHint}
+            eveningNudge={eveningNudge}
           />
 
           {/* Popovers */}
