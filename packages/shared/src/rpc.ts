@@ -15,12 +15,15 @@ import type {
 export interface CreateWorkspaceInput {
   name: string;
   rootPath: string;
+  extraRootPaths?: string[];
   storageMode?: StorageMode;
   vpsProfileId?: string;
 }
 
 export interface UpdateWorkspaceInput {
   name?: string;
+  rootPath?: string;
+  extraRootPaths?: string[];
   storageMode?: StorageMode;
   vpsProfileId?: string | null;
 }

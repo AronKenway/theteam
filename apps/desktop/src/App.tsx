@@ -9,6 +9,7 @@ import {
   ChevronRight,
   CloudDownload,
   Folder,
+  FolderCog,
   FolderInput,
   FolderOpen,
   FolderPlus,
@@ -16,6 +17,7 @@ import {
   GitBranch,
   Globe,
   Layers,
+  Loader2,
   MessageSquare,
   PanelRight,
   Pencil,
@@ -27,8 +29,10 @@ import {
   Settings,
   Sparkles,
   Trash2,
+  X,
 } from 'lucide-react';
 import type {
+  ActiveRunSummary,
   ApprovalDecision,
   ArtifactItem,
   AttachmentItem,
@@ -335,6 +339,12 @@ export function App() {
   const [expandedWsIds, setExpandedWsIds] = useState<Record<string, boolean>>({});
   const [expandedArchiveIds, setExpandedArchiveIds] = useState<Record<string, boolean>>({});
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
+  const activeTaskIdRef = useRef<string | null>(null);
+  const [activeRunsByTask, setActiveRunsByTask] = useState<Record<string, string[]>>({});
+  const [unreadByTask, setUnreadByTask] = useState<
+    Record<string, 'completed' | 'error' | 'waiting'>
+  >({});
+  const runTaskMapRef = useRef<Map<string, { taskId: string; workspaceId: string }>>(new Map());
   const [pendingResearchNodeId, setPendingResearchNodeId] = useState<string | null>(null);
   const [renamingWsId, setRenamingWsId] = useState<string | null>(null);
   const [wsRenameDraft, setWsRenameDraft] = useState('');
@@ -478,7 +488,26 @@ export function App() {
   const [newWsModal, setNewWsModal] = useState(false);
   const [newWsName, setNewWsName] = useState('');
   const [newWsPath, setNewWsPath] = useState('');
+  const [newWsExtraPaths, setNewWsExtraPaths] = useState<string[]>([]);
+  const [editWsModal, setEditWsModal] = useState<WorkspaceConfig | null>(null);
+  const [editWsName, setEditWsName] = useState('');
+  const [editWsRootPath, setEditWsRootPath] = useState('');
+  const [editWsExtraPaths, setEditWsExtraPaths] = useState<string[]>([]);
+  const [editWsExtraInput, setEditWsExtraInput] = useState('');
+  const [savingEditWs, setSavingEditWs] = useState(false);
   const [pickingFolder, setPickingFolder] = useState(false);
+
+  useEffect(() => {
+    activeTaskIdRef.current = activeTaskId;
+    if (activeTaskId) {
+      setUnreadByTask((prev) => {
+        if (!prev[activeTaskId]) return prev;
+        const next = { ...prev };
+        delete next[activeTaskId];
+        return next;
+      });
+    }
+  }, [activeTaskId]);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-prism-theme', theme);
@@ -715,7 +744,7 @@ export function App() {
 
   const refreshGlobal = useCallback(async () => {
     try {
-      const [wsRes, vpsRes, healthRes, quotaRes, mcpRes, profileRes, watchesRes] = await Promise.all([
+      const [wsRes, vpsRes, healthRes, quotaRes, mcpRes, profileRes, watchesRes, activeRunsRes] = await Promise.all([
         daemonApi.listWorkspaces(),
         daemonApi.listVpsProfiles(),
         daemonApi.providersHealth(activeWorkspaceId ?? undefined),
@@ -723,6 +752,7 @@ export function App() {
         daemonApi.listMcpServers().catch(() => ({ servers: [] as McpServerConfig[] })),
         daemonApi.getUserProfile().catch(() => ({ profile: { displayName: '', avatarPreset: 'prism-blue' } as UserProfile })),
         daemonApi.listComputeWatches().catch(() => ({ watches: [] as ComputeWatchRecord[] })),
+        daemonApi.listActiveRuns().catch(() => ({ runs: [] as ActiveRunSummary[] })),
       ]);
       setWorkspaces(wsRes.workspaces);
       setVpsProfiles(vpsRes.profiles);
@@ -730,6 +760,13 @@ export function App() {
       setMcpServers(mcpRes.servers);
       setUserProfile(profileRes.profile);
       setComputeWatches(watchesRes.watches);
+      const nextActiveByTask: Record<string, string[]> = {};
+      for (const r of activeRunsRes.runs) {
+        runTaskMapRef.current.set(r.runId, { taskId: r.taskId, workspaceId: r.workspaceId });
+        if (!nextActiveByTask[r.taskId]) nextActiveByTask[r.taskId] = [];
+        if (!nextActiveByTask[r.taskId].includes(r.runId)) nextActiveByTask[r.taskId].push(r.runId);
+      }
+      setActiveRunsByTask(nextActiveByTask);
       setProviderQuotas((prev) => {
         const next = { ...prev };
         for (const q of quotaRes.quotas) {
@@ -1009,6 +1046,17 @@ export function App() {
           return;
         }
         if (ev.type === 'run.created') {
+          runTaskMapRef.current.set(ev.record.id, {
+            taskId: ev.record.taskId,
+            workspaceId: ev.record.workspaceId,
+          });
+          if (ev.record.status === 'running' || ev.record.status === 'queued') {
+            setActiveRunsByTask((prev) => {
+              const cur = prev[ev.record.taskId] ?? [];
+              if (cur.includes(ev.record.id)) return prev;
+              return { ...prev, [ev.record.taskId]: [...cur, ev.record.id] };
+            });
+          }
           if (ev.record.taskId !== activeTaskId) return;
           setRuns((prev) => {
             if (prev.some((r) => r.record.id === ev.record.id)) return prev;
@@ -1029,12 +1077,75 @@ export function App() {
           return;
         }
         if (ev.type === 'run.cancelled') {
+          const meta = runTaskMapRef.current.get(ev.runId);
+          if (meta) {
+            runTaskMapRef.current.delete(ev.runId);
+            setActiveRunsByTask((prev) => {
+              const cur = prev[meta.taskId];
+              if (!cur) return prev;
+              const filtered = cur.filter((id) => id !== ev.runId);
+              if (filtered.length === 0) {
+                const next = { ...prev };
+                delete next[meta.taskId];
+                return next;
+              }
+              return { ...prev, [meta.taskId]: filtered };
+            });
+          }
           setRuns((prev) => {
             if (!prev.some((r) => r.record.id === ev.runId)) return prev;
             setRunsTotalCount((c) => Math.max(0, c - 1));
             return prev.filter((r) => r.record.id !== ev.runId);
           });
           return;
+        }
+        if (ev.type === 'run.queued' || ev.type === 'run.started') {
+          const meta = runTaskMapRef.current.get(ev.runId);
+          if (meta) {
+            setActiveRunsByTask((prev) => {
+              const cur = prev[meta.taskId] ?? [];
+              if (cur.includes(ev.runId)) return prev;
+              return { ...prev, [meta.taskId]: [...cur, ev.runId] };
+            });
+          }
+        } else if (ev.type === 'approval.required') {
+          const meta = runTaskMapRef.current.get(ev.runId);
+          if (meta && meta.taskId !== activeTaskIdRef.current) {
+            setUnreadByTask((prev) => ({ ...prev, [meta.taskId]: 'waiting' }));
+          }
+        } else if (ev.type === 'run.completed') {
+          const meta = runTaskMapRef.current.get(ev.runId);
+          if (meta) {
+            runTaskMapRef.current.delete(ev.runId);
+            setActiveRunsByTask((prev) => {
+              const cur = prev[meta.taskId];
+              if (!cur) return prev;
+              const filtered = cur.filter((id) => id !== ev.runId);
+              if (filtered.length === 0) {
+                const next = { ...prev };
+                delete next[meta.taskId];
+                return next;
+              }
+              return { ...prev, [meta.taskId]: filtered };
+            });
+            const doneIso = new Date(ev.ts).toISOString();
+            setTasksByWorkspace((prev) => {
+              const list = prev[meta.workspaceId];
+              if (!list) return prev;
+              return {
+                ...prev,
+                [meta.workspaceId]: list.map((item) =>
+                  item.id === meta.taskId ? { ...item, updatedAt: doneIso } : item,
+                ),
+              };
+            });
+            if (meta.taskId !== activeTaskIdRef.current && ev.exitCode !== 130) {
+              setUnreadByTask((prev) => ({
+                ...prev,
+                [meta.taskId]: ev.exitCode === 0 ? 'completed' : 'error',
+              }));
+            }
+          }
         }
         setRuns((prev) =>
           prev.map((item) => {
@@ -1205,16 +1316,88 @@ export function App() {
     const { workspace } = await daemonApi.createWorkspace({
       name: newWsName.trim() || newWsPath.split(/[\\/]/).filter(Boolean).pop() || 'Project',
       rootPath: newWsPath.trim(),
+      extraRootPaths: newWsExtraPaths.length > 0 ? newWsExtraPaths : undefined,
       vpsProfileId: vpsProfiles[0]?.id,
     });
     const { task } = await daemonApi.createTask(workspace.id, { title: '新对话' });
     setNewWsModal(false);
     setNewWsName('');
     setNewWsPath('');
+    setNewWsExtraPaths([]);
     setExpandedWsIds((prev) => ({ ...prev, [workspace.id]: true }));
     await refreshGlobal();
     setActiveWorkspaceId(workspace.id);
     setActiveTaskId(task.id);
+  };
+
+  const handleOpenEditWorkspace = (ws: WorkspaceConfig) => {
+    setEditWsModal(ws);
+    setEditWsName(ws.name);
+    setEditWsRootPath(ws.rootPath);
+    setEditWsExtraPaths(ws.extraRootPaths ? [...ws.extraRootPaths] : []);
+    setEditWsExtraInput('');
+  };
+
+  const appendUniqueFolder = (list: string[], candidate: string, primaryRoot: string) => {
+    const clean = candidate.trim();
+    if (!clean) return list;
+    const norm = (p: string) => p.trim().replace(/[\\/]+$/, '').toLowerCase();
+    if (norm(clean) === norm(primaryRoot)) return list;
+    if (list.some((p) => norm(p) === norm(clean))) return list;
+    return [...list, clean];
+  };
+
+  const handlePickExtraFolder = async (target: 'new' | 'edit') => {
+    setPickingFolder(true);
+    try {
+      const selected = await pickLocalFolder();
+      if (!selected) return;
+      if (target === 'new') {
+        setNewWsExtraPaths((prev) => appendUniqueFolder(prev, selected, newWsPath));
+      } else {
+        setEditWsExtraPaths((prev) => appendUniqueFolder(prev, selected, editWsRootPath));
+      }
+    } finally {
+      setPickingFolder(false);
+    }
+  };
+
+  const handlePickEditRootFolder = async () => {
+    setPickingFolder(true);
+    try {
+      const selected = await pickLocalFolder();
+      if (selected) {
+        setEditWsRootPath(selected);
+        const norm = (p: string) => p.trim().replace(/[\\/]+$/, '').toLowerCase();
+        setEditWsExtraPaths((prev) => prev.filter((p) => norm(p) !== norm(selected)));
+      }
+    } finally {
+      setPickingFolder(false);
+    }
+  };
+
+  const handleSaveEditWorkspace = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editWsModal || !editWsRootPath.trim() || savingEditWs) return;
+    setSavingEditWs(true);
+    try {
+      const mergedExtras = editWsExtraInput.trim()
+        ? appendUniqueFolder(editWsExtraPaths, editWsExtraInput, editWsRootPath)
+        : editWsExtraPaths;
+      const { workspace } = await daemonApi.updateWorkspace(editWsModal.id, {
+        name: editWsName.trim() || editWsModal.name,
+        rootPath: editWsRootPath.trim(),
+        extraRootPaths: mergedExtras,
+      });
+      setWorkspaces((prev) => prev.map((w) => (w.id === workspace.id ? workspace : w)));
+      setEditWsModal(null);
+      if (workspace.id === activeWorkspaceId) {
+        await refreshWorkspaceData(workspace.id);
+        await refreshContextPack();
+      }
+    } finally {
+      setSavingEditWs(false);
+    }
   };
 
   const handleCreateQuickTask = async (wsId?: string) => {
@@ -2001,8 +2184,8 @@ export function App() {
                       onContextMenu={(e) => {
                         e.preventDefault();
                         e.stopPropagation();
-                        const menuW = 208;
-                        const menuH = 260;
+                        const menuW = 212;
+                        const menuH = 305;
                         const x = Math.min(e.clientX, window.innerWidth - menuW - 12);
                         const y = Math.min(e.clientY, window.innerHeight - menuH - 12);
                         setWorkspaceContextMenu({
@@ -2054,7 +2237,13 @@ export function App() {
                               setExpandedWsIds((prev) => ({ ...prev, [ws.id]: !isExpanded }));
                               setActiveWorkspaceId(ws.id);
                             }}
-                            title={`${ws.rootPath}\n右键或点击右侧铅笔图标可重命名项目`}
+                            title={[
+                              `主目录：${ws.rootPath}`,
+                              ...(ws.extraRootPaths && ws.extraRootPaths.length > 0
+                                ? [`关联目录 (${ws.extraRootPaths.length})：${ws.extraRootPaths.join('；')}`]
+                                : []),
+                              '右键可编辑项目、添加多目录或调整排序',
+                            ].join('\n')}
                             className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                           >
                             {isExpanded ? (
@@ -2068,7 +2257,55 @@ export function App() {
                               <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
                             )}
                             <span className="truncate font-semibold">{ws.name}</span>
+                            {ws.extraRootPaths && ws.extraRootPaths.length > 0 && (
+                              <span
+                                className="shrink-0 rounded bg-[var(--bg-active)] px-1 py-0.2 font-mono text-[9.5px] font-medium text-[var(--text-muted)] group-hover:hidden"
+                                title={`已关联 ${ws.extraRootPaths.length + 1} 个文件夹`}
+                              >
+                                +{ws.extraRootPaths.length}
+                              </span>
+                            )}
                           </button>
+
+                          {!isExpanded && (() => {
+                            const runningCount = wsTasks.filter(
+                              (item) => (activeRunsByTask[item.id]?.length ?? 0) > 0,
+                            ).length;
+                            if (runningCount > 0) {
+                              return (
+                                <span
+                                  title={`${runningCount} 个对话正在思考/运行中`}
+                                  className="inline-flex shrink-0 items-center text-[var(--accent)] group-hover:hidden"
+                                >
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                </span>
+                              );
+                            }
+                            const hasWaiting = wsTasks.some((item) => unreadByTask[item.id] === 'waiting');
+                            const hasError = wsTasks.some((item) => unreadByTask[item.id] === 'error');
+                            const hasDone = wsTasks.some((item) => unreadByTask[item.id] === 'completed');
+                            if (hasWaiting || hasError || hasDone) {
+                              return (
+                                <span
+                                  title={
+                                    hasWaiting
+                                      ? '有对话等待你的确认'
+                                      : hasError
+                                        ? '有对话运行出错'
+                                        : '有后台对话已完成思考'
+                                  }
+                                  className={`h-2 w-2 shrink-0 rounded-full group-hover:hidden ${
+                                    hasWaiting
+                                      ? 'animate-pulse bg-amber-400'
+                                      : hasError
+                                        ? 'bg-rose-400'
+                                        : 'bg-emerald-400'
+                                  }`}
+                                />
+                              );
+                            }
+                            return null;
+                          })()}
 
                           {isResearchEnabled && (
                             <button
@@ -2151,6 +2388,17 @@ export function App() {
                       const renderTaskRow = (t: TaskState) => {
                         const active = isCurrentWs && t.id === activeTaskId;
                         const isRenaming = renamingTaskId === t.id;
+                        const isTaskRunning = (activeRunsByTask[t.id]?.length ?? 0) > 0;
+                        const unreadState = unreadByTask[t.id];
+                        const statusPrefix = isTaskRunning
+                          ? '正在思考/运行中 · '
+                          : unreadState === 'waiting'
+                            ? '等待你的确认 · '
+                            : unreadState === 'completed'
+                              ? '思考已完成（点击查看） · '
+                              : unreadState === 'error'
+                                ? '运行出错 · '
+                                : '';
                         return (
                           <div
                             key={t.id}
@@ -2163,7 +2411,7 @@ export function App() {
                               const y = Math.min(e.clientY, window.innerHeight - menuH - 12);
                               setTaskContextMenu({ x: Math.max(8, x), y: Math.max(8, y), wsId: ws.id, task: t });
                             }}
-                            title={`${t.pinned ? '已置顶 · ' : ''}最后更新：${formatFullDateTime(t.updatedAt) || '未知'}\n右键可置顶、调整顺序、归档、移动或删除`}
+                            title={`${statusPrefix}${t.pinned ? '已置顶 · ' : ''}最后更新：${formatFullDateTime(t.updatedAt) || '未知'}\n右键可置顶、调整顺序、归档、移动或删除`}
                             className={`group/task flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-[13px] transition ${
                               active
                                 ? 'prism-nav-active font-medium text-[var(--text-primary)]'
@@ -2207,9 +2455,38 @@ export function App() {
                                   )}
                                   <span className="truncate">{t.title}</span>
                                 </button>
-                                <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]/75 group-hover/task:hidden">
-                                  {formatSidebarTime(t.updatedAt)}
-                                </span>
+                                {isTaskRunning ? (
+                                  <span
+                                    title="正在思考/运行中..."
+                                    className="inline-flex shrink-0 items-center gap-1 text-[var(--accent)] group-hover/task:hidden"
+                                  >
+                                    <Loader2 className="h-3 w-3 animate-spin" />
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex shrink-0 items-center gap-1.5 group-hover/task:hidden">
+                                    {unreadState && (
+                                      <span
+                                        title={
+                                          unreadState === 'waiting'
+                                            ? '等待你的确认'
+                                            : unreadState === 'completed'
+                                              ? '思考已完成'
+                                              : '运行出错'
+                                        }
+                                        className={`h-2 w-2 rounded-full ${
+                                          unreadState === 'waiting'
+                                            ? 'animate-pulse bg-amber-400'
+                                            : unreadState === 'completed'
+                                              ? 'bg-emerald-400'
+                                              : 'bg-rose-400'
+                                        }`}
+                                      />
+                                    )}
+                                    <span className="font-mono text-[10px] text-[var(--text-muted)]/75">
+                                      {formatSidebarTime(t.updatedAt)}
+                                    </span>
+                                  </span>
+                                )}
                                 <div className="hidden shrink-0 items-center gap-0.5 group-hover/task:flex">
                                   <button
                                     type="button"
@@ -2950,10 +3227,45 @@ export function App() {
                 className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2 outline-none focus:border-[var(--accent)]"
               />
             </label>
+            <div className="space-y-2 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="text-[var(--text-secondary)]">额外关联目录（选填，多工作区）</span>
+                <button
+                  type="button"
+                  disabled={pickingFolder}
+                  onClick={() => void handlePickExtraFolder('new')}
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-hover)] px-2 py-1 text-[11px] text-[var(--text-primary)] hover:border-[var(--accent)] disabled:opacity-50"
+                >
+                  <FolderPlus className="h-3 w-3 text-[var(--accent)]" />
+                  <span>添加文件夹</span>
+                </button>
+              </div>
+              {newWsExtraPaths.length > 0 && (
+                <div className="max-h-28 space-y-1 overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 p-1.5">
+                  {newWsExtraPaths.map((p) => (
+                    <div key={p} className="flex items-center justify-between gap-2 rounded px-2 py-1 text-[11px]">
+                      <span className="truncate font-mono text-[var(--text-secondary)]" title={p}>
+                        {p}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setNewWsExtraPaths((prev) => prev.filter((item) => item !== p))}
+                        className="shrink-0 rounded p-0.5 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setNewWsModal(false)}
+                onClick={() => {
+                  setNewWsModal(false);
+                  setNewWsExtraPaths([]);
+                }}
                 className="rounded-lg border border-[var(--border-subtle)] px-3.5 py-1.5 text-xs text-[var(--text-secondary)]"
               >
                 取消
@@ -2968,6 +3280,197 @@ export function App() {
           </form>
         </div>
       )}
+
+      {/* Edit Workspace Modal (Name + Primary Root + Multi-Workspace Extra Folders) */}
+      {editWsModal && (() => {
+        const previewAliases: Array<{ path: string; virtualRoot: string }> = [];
+        const used = new Set<string>();
+        for (const p of editWsExtraPaths) {
+          const base =
+            p
+              .split(/[\\/]/)
+              .filter(Boolean)
+              .pop()
+              ?.replace(/[\\/:"*?<>|]/g, '_')
+              .replace(/^\.+$/, '')
+              .trim() || 'folder';
+          let alias = base;
+          let idx = 2;
+          while (used.has(alias.toLowerCase())) {
+            alias = `${base}-${idx}`;
+            idx += 1;
+          }
+          used.add(alias.toLowerCase());
+          previewAliases.push({ path: p, virtualRoot: `/extra/${alias}` });
+        }
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs">
+            <form
+              onSubmit={handleSaveEditWorkspace}
+              className="prism-popover animate-prism-pop w-full max-w-lg space-y-4 rounded-2xl p-6"
+            >
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <FolderCog className="h-4 w-4 text-[var(--accent)]" />
+                  <h2 className="text-base font-semibold">编辑项目与关联工作区</h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setEditWsModal(null)}
+                  className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <label className="block text-xs">
+                <span className="mb-1.5 block text-[var(--text-secondary)]">项目显示名称</span>
+                <input
+                  required
+                  value={editWsName}
+                  onChange={(e) => setEditWsName(e.target.value)}
+                  className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2 text-xs outline-none focus:border-[var(--accent)]"
+                />
+              </label>
+
+              <div className="block text-xs">
+                <span className="mb-1.5 flex items-center justify-between text-[var(--text-secondary)]">
+                  <span>主工作目录</span>
+                  <span className="rounded bg-[var(--bg-active)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--accent)]">
+                    /workspace
+                  </span>
+                </span>
+                <div className="flex gap-2">
+                  <input
+                    required
+                    value={editWsRootPath}
+                    onChange={(e) => setEditWsRootPath(e.target.value)}
+                    className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2 font-mono text-xs outline-none focus:border-[var(--accent)]"
+                  />
+                  <button
+                    type="button"
+                    disabled={pickingFolder}
+                    onClick={() => void handlePickEditRootFolder()}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-hover)] px-3 py-2 text-xs font-medium text-[var(--text-primary)] transition hover:border-[var(--accent)] disabled:opacity-50"
+                  >
+                    <FolderSearch className="h-3.5 w-3.5 text-[var(--accent)]" />
+                    <span>浏览...</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-2 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="text-[var(--text-secondary)]">
+                    额外关联文件夹（Multi-Workspace · {editWsExtraPaths.length}）
+                  </span>
+                  <button
+                    type="button"
+                    disabled={pickingFolder}
+                    onClick={() => void handlePickExtraFolder('edit')}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-hover)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] transition hover:border-[var(--accent)] hover:bg-[var(--bg-active)] disabled:opacity-50"
+                  >
+                    <FolderPlus className="h-3.5 w-3.5 text-[var(--accent)]" />
+                    <span>{pickingFolder ? '打开中...' : '添加文件夹...'}</span>
+                  </button>
+                </div>
+
+                <div className="flex gap-2">
+                  <input
+                    value={editWsExtraInput}
+                    onChange={(e) => setEditWsExtraInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && editWsExtraInput.trim()) {
+                        e.preventDefault();
+                        setEditWsExtraPaths((prev) =>
+                          appendUniqueFolder(prev, editWsExtraInput, editWsRootPath),
+                        );
+                        setEditWsExtraInput('');
+                      }
+                    }}
+                    placeholder="或粘贴本地文件夹路径后回车 / 点添加"
+                    className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-1.5 font-mono text-[11px] outline-none focus:border-[var(--accent)]"
+                  />
+                  <button
+                    type="button"
+                    disabled={!editWsExtraInput.trim()}
+                    onClick={() => {
+                      setEditWsExtraPaths((prev) =>
+                        appendUniqueFolder(prev, editWsExtraInput, editWsRootPath),
+                      );
+                      setEditWsExtraInput('');
+                    }}
+                    className="shrink-0 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-hover)] px-3 py-1.5 text-[11px] text-[var(--text-primary)] hover:border-[var(--accent)] disabled:opacity-40"
+                  >
+                    添加
+                  </button>
+                </div>
+
+                {previewAliases.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 px-3 py-3 text-center text-[11px] text-[var(--text-muted)]">
+                    暂未关联额外目录，点击上方「添加文件夹...」可一次关联多个本地目录
+                  </div>
+                ) : (
+                  <div className="max-h-44 space-y-1.5 overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 p-2">
+                    {previewAliases.map(({ path: extraPath, virtualRoot }) => (
+                      <div
+                        key={extraPath}
+                        className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)]/70 bg-[var(--bg-card)]/70 px-2.5 py-1.5"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className="shrink-0 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--accent)]">
+                              {virtualRoot}
+                            </span>
+                            <span
+                              className="truncate font-mono text-[11px] text-[var(--text-secondary)]"
+                              title={extraPath}
+                            >
+                              {extraPath}
+                            </span>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          title="移除此关联目录（不删除磁盘文件）"
+                          onClick={() =>
+                            setEditWsExtraPaths((prev) => prev.filter((item) => item !== extraPath))
+                          }
+                          className="shrink-0 rounded p-1 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                  关联后，Claude 会通过安全虚拟路径 <code className="font-mono text-[var(--text-secondary)]">/extra/&lt;目录名&gt;</code> 访问（不泄露本机真实路径），Gemini 与 Codex 会自动通过 <code className="font-mono text-[var(--text-secondary)]">--add-dir</code> 授权读取与编辑。
+                </p>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setEditWsModal(null)}
+                  className="rounded-lg border border-[var(--border-subtle)] px-3.5 py-1.5 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingEditWs || !editWsRootPath.trim()}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent-solid)] px-4 py-1.5 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50"
+                >
+                  {savingEditWs && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  <span>保存修改</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        );
+      })()}
 
       {/* Settings Center (Left-Tabbed: Appearance / Models / MCP / Skills) */}
       <SettingsModal
@@ -3379,12 +3882,23 @@ export function App() {
                   type="button"
                   onClick={() => {
                     setWorkspaceContextMenu(null);
+                    handleOpenEditWorkspace(ws);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition hover:bg-[var(--bg-hover)]"
+                >
+                  <FolderCog className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  <span>编辑项目与多目录...</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWorkspaceContextMenu(null);
                     handleStartRenameWorkspace(ws);
                   }}
                   className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition hover:bg-[var(--bg-hover)]"
                 >
                   <Pencil className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                  <span>重命名项目</span>
+                  <span>快速重命名</span>
                 </button>
                 <button
                   type="button"

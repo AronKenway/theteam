@@ -2,7 +2,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { buildAgyArgs, buildGeminiArgs } from '../src/adapters/local-gemini.js';
+import { buildCodexArgs } from '../src/adapters/local-codex.js';
+import { LocalMcpBridgeHandler } from '../src/bridge/local-mcp-server.js';
 import { VirtualPathMapper, WorkspaceSandboxError } from '../src/bridge/virtual-fs.js';
+import { ContextEngine } from '../src/context/context-engine.js';
+import { HarnessStore } from '../src/storage/workspace-store.js';
 
 const tempDirs: string[] = [];
 
@@ -56,6 +61,127 @@ describe('VirtualPathMapper', () => {
       expect(env.PYTHONIOENCODING).toBe('utf-8');
     } finally {
       delete process.env.MY_TOP_SECRET_API_KEY;
+    }
+  });
+
+  it('supports multi-workspace extra roots with alias deduplication, strict sandbox, redaction, and MCP/CLI wiring', async () => {
+    const parent = makeTempDir();
+    const primary = path.join(parent, 'main-proj');
+    const extra1 = path.join(parent, 'shared', 'datasets');
+    const extra2 = path.join(parent, 'other', 'datasets'); // intentional duplicate basename
+    fs.mkdirSync(primary, { recursive: true });
+    fs.mkdirSync(extra1, { recursive: true });
+    fs.mkdirSync(extra2, { recursive: true });
+    fs.writeFileSync(path.join(primary, 'index.ts'), 'export const MAIN_TOKEN = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(extra1, 'notes.txt'), 'MULTI_ROOT_MARKER_ONE\n', 'utf8');
+    fs.writeFileSync(path.join(extra2, 'readme.txt'), 'MULTI_ROOT_MARKER_TWO\n', 'utf8');
+
+    const mapper = new VirtualPathMapper(primary, [extra1, extra2, primary]);
+    expect(mapper.extraMounts.map((m) => m.virtualRoot)).toEqual(['/extra/datasets', '/extra/datasets-2']);
+
+    // Resolution & round-trip virtual mapping
+    const host1 = mapper.toHostPath('/extra/datasets/notes.txt');
+    expect(host1).toBe(path.join(fs.realpathSync(extra1), 'notes.txt'));
+    expect(mapper.toVirtualPath(host1)).toBe('/extra/datasets/notes.txt');
+    const host2 = mapper.toHostPath('/extra/datasets-2/readme.txt');
+    expect(host2).toBe(path.join(fs.realpathSync(extra2), 'readme.txt'));
+
+    // Sandbox rejects traversal out of extra mount and unknown mounts
+    expect(() => mapper.toHostPath('/extra/datasets/../../main-proj/index.ts')).toThrow(WorkspaceSandboxError);
+    expect(() => mapper.toHostPath('/extra/unknown/file.txt')).toThrow(WorkspaceSandboxError);
+    expect(() => mapper.toHostPath('/extra')).toThrow(WorkspaceSandboxError);
+
+    // Output redaction hides extra real host paths
+    const redacted = mapper.sanitizeOutput(`Found in ${path.join(extra1, 'notes.txt')} and ${path.join(extra2, 'readme.txt')}`);
+    expect(redacted).toContain('/extra/datasets');
+    expect(redacted).toContain('/extra/datasets-2');
+    expect(redacted).not.toContain(extra1);
+    expect(redacted).not.toContain(extra2);
+
+    // LocalMcpBridgeHandler lists, reads, and searches across primary + extra mounts
+    const mcp = new LocalMcpBridgeHandler({
+      runId: 'test-run',
+      provider: 'claude-vps',
+      workspaceRoot: primary,
+      extraWorkspaceRoots: [extra1, extra2],
+      permission: 'read-only',
+      emit: () => {},
+      requestApproval: async () => 'allow-once',
+    });
+    const tree = await mcp.executeTool('workspace_tree', {});
+    expect(tree).toContain('/workspace/index.ts');
+    expect(tree).toContain('/extra/datasets/');
+    expect(tree).toContain('/extra/datasets-2/');
+
+    const readExtra = await mcp.executeTool('workspace_read', { path: '/extra/datasets/notes.txt' });
+    expect(readExtra).toContain('MULTI_ROOT_MARKER_ONE');
+
+    const searchAll = await mcp.executeTool('workspace_search', { query: 'MULTI_ROOT_MARKER' });
+    expect(searchAll).toContain('/extra/datasets/notes.txt');
+    expect(searchAll).toContain('/extra/datasets-2/readme.txt');
+
+    // Store persistence + ContextEngine <workspace_folders> rendering
+    const dataDir = makeTempDir();
+    const store = new HarnessStore(dataDir);
+    try {
+      const ws = store.createWorkspace({
+        name: 'MultiProj',
+        rootPath: primary,
+        extraRootPaths: [extra1, extra2, primary],
+      });
+      expect(ws.extraRootPaths).toEqual([path.resolve(extra1), path.resolve(extra2)]);
+      const task = store.createTask(ws.id, 'Test');
+      const ctxEngine = new ContextEngine(store);
+      const pack = await ctxEngine.buildPack(ws.id, task.id);
+
+      const claudePrompt = ctxEngine.renderDispatchPrompt({
+        runId: 'r1',
+        workspaceId: ws.id,
+        taskId: task.id,
+        provider: 'claude-vps',
+        permission: 'guided',
+        sessionStrategy: 'fresh',
+        userMessage: 'hi',
+        contextPack: pack,
+        requireStructuredHandoff: false,
+      });
+      expect(claudePrompt).toContain('<workspace_folders>');
+      expect(claudePrompt).toContain('/extra/datasets');
+      expect(claudePrompt).not.toContain(extra1);
+
+      const geminiPrompt = ctxEngine.renderDispatchPrompt({
+        runId: 'r2',
+        workspaceId: ws.id,
+        taskId: task.id,
+        provider: 'gemini-local',
+        permission: 'guided',
+        sessionStrategy: 'fresh',
+        userMessage: 'hi',
+        contextPack: pack,
+        requireStructuredHandoff: false,
+      });
+      expect(geminiPrompt).toContain('<workspace_folders>');
+      expect(geminiPrompt).toContain(path.resolve(extra1));
+
+      // Verify CLI arg builders emit --add-dir / --include-directories
+      const baseReq = {
+        runId: 'r3',
+        workspaceId: ws.id,
+        taskId: task.id,
+        provider: 'gemini-local' as const,
+        permission: 'guided' as const,
+        sessionStrategy: 'fresh' as const,
+        userMessage: 'hi',
+        contextPack: pack,
+        requireStructuredHandoff: false,
+      };
+      expect(buildAgyArgs(baseReq, undefined, [extra1])).toContain('--add-dir');
+      expect(buildGeminiArgs(baseReq, undefined, [extra1]).args).toContain('--include-directories');
+      expect(buildCodexArgs({ ...baseReq, provider: 'codex-local' }, primary, undefined, [], [extra1])).toContain(
+        '--add-dir',
+      );
+    } finally {
+      store.close();
     }
   });
 });

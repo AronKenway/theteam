@@ -40,7 +40,11 @@ function windowRemaining(win?: { usedPercent?: number; resetsAt?: number } | nul
   return Math.max(0, Math.min(100, Math.round(100 - win.usedPercent)));
 }
 
-export function buildCodexSandboxPolicy(permission: RunRequest['permission'], workspaceRoot: string) {
+export function buildCodexSandboxPolicy(
+  permission: RunRequest['permission'],
+  workspaceRoot: string,
+  extraRoots: string[] = [],
+) {
   if (permission === 'read-only') {
     return { type: 'readOnly' as const, networkAccess: false };
   }
@@ -52,7 +56,7 @@ export function buildCodexSandboxPolicy(permission: RunRequest['permission'], wo
   }
   return {
     type: 'workspaceWrite' as const,
-    writableRoots: [workspaceRoot],
+    writableRoots: [workspaceRoot, ...extraRoots.filter((d) => d?.trim())],
     networkAccess: true,
   };
 }
@@ -763,7 +767,11 @@ export class CodexAppServerClient {
           ? 'danger-full-access'
           : 'workspace-write';
     const approvalPolicy = buildCodexApprovalPolicy(request.permission);
-    const sandboxPolicy = buildCodexSandboxPolicy(request.permission, ctx.workspace.rootPath);
+    const sandboxPolicy = buildCodexSandboxPolicy(
+      request.permission,
+      ctx.workspace.rootPath,
+      ctx.workspace.extraRootPaths ?? [],
+    );
 
     // 1. Obtain or reuse warm threadId
     let threadId: string | undefined;

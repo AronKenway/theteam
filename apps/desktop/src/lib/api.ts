@@ -1,4 +1,5 @@
 import type {
+  ActiveRunSummary,
   ApprovalDecision,
   ApprovalRequest,
   ArtifactItem,
@@ -438,6 +439,7 @@ export const daemonApi = {
       `/api/tasks/${encodeURIComponent(taskId)}/runs/${encodeURIComponent(runId)}`,
       { method: 'DELETE' },
     ),
+  listActiveRuns: () => apiFetch<{ runs: ActiveRunSummary[] }>('/api/runs/active'),
   setTaskNode: (taskId: string, nodeId: string | null) =>
     apiFetch<{ task: TaskState }>(`/api/tasks/${encodeURIComponent(taskId)}`, {
       method: 'PATCH',

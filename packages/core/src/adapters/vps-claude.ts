@@ -720,6 +720,7 @@ export class VpsClaudeAdapter implements WorkerAdapter {
       runId: request.runId,
       provider: this.id,
       workspaceRoot: ctx.workspace.rootPath,
+      extraWorkspaceRoots: ctx.workspace.extraRootPaths,
       attachmentsDir: ctx.attachmentsDir,
       attachments: request.attachments,
       permission: request.permission,
@@ -738,7 +739,7 @@ export class VpsClaudeAdapter implements WorkerAdapter {
       'You are operating inside The Team (奇迹小组) on a bridged project workspace mounted at /workspace via the local workspace MCP server (`myharness`).',
       'Always use mcp__myharness__workspace_* tools (workspace_tree, workspace_read, workspace_search, workspace_write, workspace_edit, workspace_git_status, workspace_git_diff, workspace_shell) to inspect and edit files under /workspace/.',
       'workspace_read natively supports viewing PNG/JPG/WEBP/GIF image files AND video files (MP4/MOV/AVI/MKV/WEBM via auto-extracted metadata + timestamped keyframe images, even in read-only mode without shell) under /workspace/ — inspect them directly instead of claiming you cannot view images or videos.',
-      'All file paths must start with /workspace/. Never assume project files exist on the remote Linux host outside /workspace.',
+      'All primary project paths start with /workspace/. If this project also links additional local folders, they are mounted at /extra/<alias>/ and accessible through all workspace_* tools (workspace_tree, workspace_read, workspace_search, workspace_write, workspace_edit, workspace_shell). Never assume project files exist on the remote Linux host outside these mounted paths.',
       'When running MATLAB or external tools via workspace_shell, always use non-interactive exit flags (e.g. `matlab -batch "..."`) and clean up any temporary background processes before finishing so no orphan MATLAB or tool instances remain open.',
       'If workspace tools are unavailable or fail, refer to this workspace as "The Team 本地工作区" (never call it "MyHarness").',
       ctx.consultPeer

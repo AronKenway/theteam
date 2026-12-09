@@ -254,6 +254,9 @@ export class HarnessStore {
     if (!wsCols.some((c) => c.name === 'sort_order')) {
       this.db.exec('ALTER TABLE workspaces ADD COLUMN sort_order INTEGER');
     }
+    if (!wsCols.some((c) => c.name === 'extra_root_paths_json')) {
+      this.db.exec('ALTER TABLE workspaces ADD COLUMN extra_root_paths_json TEXT');
+    }
     const taskCols = this.db.prepare('PRAGMA table_info(tasks)').all() as Array<{ name: string }>;
     if (!taskCols.some((c) => c.name === 'node_id')) {
       this.db.exec('ALTER TABLE tasks ADD COLUMN node_id TEXT');
@@ -736,12 +739,14 @@ export class HarnessStore {
   createWorkspace(input: {
     name: string;
     rootPath: string;
+    extraRootPaths?: string[];
     storageMode?: StorageMode;
     vpsProfileId?: string;
   }): WorkspaceConfig {
     const id = randomUUID();
     const now = new Date().toISOString();
     const rootPath = path.resolve(input.rootPath);
+    const extraRootPaths = normalizeExtraRootPaths(rootPath, input.extraRootPaths);
     const storageMode: StorageMode = input.storageMode ?? 'external';
 
     const minOrderRow = this.db
@@ -754,10 +759,20 @@ export class HarnessStore {
 
     this.db
       .prepare(
-        `INSERT INTO workspaces (id, name, root_path, storage_mode, vps_profile_id, sort_order, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO workspaces (id, name, root_path, extra_root_paths_json, storage_mode, vps_profile_id, sort_order, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(id, input.name, rootPath, storageMode, input.vpsProfileId ?? null, nextOrder, now, now);
+      .run(
+        id,
+        input.name,
+        rootPath,
+        extraRootPaths.length > 0 ? JSON.stringify(extraRootPaths) : null,
+        storageMode,
+        input.vpsProfileId ?? null,
+        nextOrder,
+        now,
+        now,
+      );
 
     const ws = this.getWorkspace(id)!;
     this.ensureWorkspaceMetaDir(ws);
@@ -766,22 +781,47 @@ export class HarnessStore {
 
   updateWorkspace(
     id: string,
-    patch: { name?: string; storageMode?: StorageMode; vpsProfileId?: string | null },
+    patch: {
+      name?: string;
+      rootPath?: string;
+      extraRootPaths?: string[];
+      storageMode?: StorageMode;
+      vpsProfileId?: string | null;
+    },
   ): WorkspaceConfig | null {
     const existing = this.getWorkspace(id);
     if (!existing) return null;
     const now = new Date().toISOString();
     const trimmedName = patch.name?.trim();
     const nextName = trimmedName ? trimmedName.slice(0, 80) : existing.name;
+    const trimmedRoot = patch.rootPath?.trim();
+    const nextRootPath = trimmedRoot ? path.resolve(trimmedRoot) : existing.rootPath;
+    const rawExtras = patch.extraRootPaths !== undefined ? patch.extraRootPaths : existing.extraRootPaths;
+    const nextExtras = normalizeExtraRootPaths(nextRootPath, rawExtras);
     const nextMode = patch.storageMode ?? existing.storageMode;
     const nextVps = patch.vpsProfileId === undefined ? existing.vpsProfileId : patch.vpsProfileId ?? undefined;
 
     this.db
-      .prepare('UPDATE workspaces SET name = ?, storage_mode = ?, vps_profile_id = ?, updated_at = ? WHERE id = ?')
-      .run(nextName, nextMode, nextVps ?? null, now, id);
+      .prepare(
+        `UPDATE workspaces
+         SET name = ?, root_path = ?, extra_root_paths_json = ?, storage_mode = ?, vps_profile_id = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        nextName,
+        nextRootPath,
+        nextExtras.length > 0 ? JSON.stringify(nextExtras) : null,
+        nextMode,
+        nextVps ?? null,
+        now,
+        id,
+      );
 
     const updated = this.getWorkspace(id)!;
-    if (nextMode !== existing.storageMode) {
+    if (
+      nextMode !== existing.storageMode ||
+      (nextMode === 'project-local' && nextRootPath !== existing.rootPath)
+    ) {
       this.migrateWorkspaceDocs(existing, updated);
     }
     return updated;
@@ -1976,11 +2016,41 @@ function rowToVpsProfile(row: Record<string, unknown>): VpsProfile {
   };
 }
 
+function normalizeExtraRootPaths(primaryRoot: string, extras?: string[]): string[] {
+  if (!Array.isArray(extras) || extras.length === 0) return [];
+  const keyOf = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const seen = new Set<string>([keyOf(path.resolve(primaryRoot))]);
+  const out: string[] = [];
+  for (const raw of extras) {
+    const trimmed = String(raw ?? '').trim();
+    if (!trimmed) continue;
+    const resolved = path.resolve(trimmed);
+    const key = keyOf(resolved);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(resolved);
+  }
+  return out;
+}
+
 function rowToWorkspace(row: Record<string, unknown>): WorkspaceConfig {
+  let extraRootPaths: string[] | undefined;
+  if (row.extra_root_paths_json) {
+    try {
+      const parsed = JSON.parse(String(row.extra_root_paths_json));
+      if (Array.isArray(parsed)) {
+        const cleaned = normalizeExtraRootPaths(String(row.root_path), parsed.map(String));
+        if (cleaned.length > 0) extraRootPaths = cleaned;
+      }
+    } catch {
+      extraRootPaths = undefined;
+    }
+  }
   return {
     id: String(row.id),
     name: String(row.name),
     rootPath: String(row.root_path),
+    ...(extraRootPaths ? { extraRootPaths } : {}),
     storageMode: row.storage_mode === 'project-local' ? 'project-local' : 'external',
     vpsProfileId: row.vps_profile_id ? String(row.vps_profile_id) : undefined,
     researchEnabled: Boolean(row.research_enabled),

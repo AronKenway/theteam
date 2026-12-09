@@ -149,7 +149,7 @@ export class ContextEngine {
     if (!ws) throw new Error(`Workspace not found: ${workspaceId}`);
     const docs = this.store.readTaskDocs(taskId);
     const imported = this.store.readTaskImportedDocs(taskId);
-    const mapper = new VirtualPathMapper(ws.rootPath);
+    const mapper = new VirtualPathMapper(ws.rootPath, ws.extraRootPaths);
     const research = this.buildResearchLayers(workspaceId, taskId);
 
     // STRICT CACHE-FIRST ORDERING (least-frequently changed -> most-frequently changed):
@@ -479,6 +479,40 @@ export class ContextEngine {
 
       parts.push(CHAT_UI_CAPABILITIES_PROMPT);
 
+      const ws = this.store.getWorkspace(request.workspaceId);
+      if (ws?.extraRootPaths && ws.extraRootPaths.length > 0) {
+        const mapper = new VirtualPathMapper(ws.rootPath, ws.extraRootPaths);
+        if (mapper.extraMounts.length > 0) {
+          if (request.provider === 'claude-vps') {
+            const mountLines = mapper.extraMounts.map((m) => `- ${m.virtualRoot} (extra folder "${m.alias}")`);
+            parts.push(
+              [
+                '<workspace_folders>',
+                'This project has multiple linked workspace folders accessible via workspace_* MCP tools:',
+                '- /workspace (primary project folder)',
+                ...mountLines,
+                'You can read, search, edit, and run workspace_shell (with cwd) in both /workspace and /extra/<alias>/. Inline workspace images also support /extra/<alias>/... paths.',
+                '</workspace_folders>',
+              ].join('\n'),
+            );
+          } else {
+            const mountLines = mapper.extraMounts.map(
+              (m) => `- ${m.hostRoot} (also referenced as ${m.virtualRoot})`,
+            );
+            parts.push(
+              [
+                '<workspace_folders>',
+                'This project has multiple linked local workspace folders:',
+                `- ${ws.rootPath} (primary workspace, /workspace)`,
+                ...mountLines,
+                'All linked folders above are authorized for this project; you can read and work across them directly.',
+                '</workspace_folders>',
+              ].join('\n'),
+            );
+          }
+        }
+      }
+
       if (request.contextPack.renderedPromptPrefix.trim()) {
         parts.push(
           `<myharness_context>\n${request.contextPack.renderedPromptPrefix.trim()}\n</myharness_context>`,
@@ -627,8 +661,12 @@ export class ContextEngine {
     return readGitDiffSafe(workspaceRoot);
   }
 
-  async listWorkspaceFiles(workspaceRoot: string, maxFiles = 250): Promise<string[]> {
-    const mapper = new VirtualPathMapper(workspaceRoot);
+  async listWorkspaceFiles(
+    workspaceRoot: string,
+    maxFiles = 250,
+    extraRootPaths?: string[],
+  ): Promise<string[]> {
+    const mapper = new VirtualPathMapper(workspaceRoot, extraRootPaths);
     const results: string[] = [];
 
     const walk = async (dir: string, depth: number) => {
@@ -655,10 +693,14 @@ export class ContextEngine {
       }
     };
 
-    try {
-      await walk(workspaceRoot, 0);
-    } catch {
-      // ignore invalid dir
+    const roots = [workspaceRoot, ...mapper.extraMounts.map((m) => m.realHostRoot)];
+    for (const root of roots) {
+      if (results.length >= maxFiles) break;
+      try {
+        await walk(root, 0);
+      } catch {
+        // ignore invalid dir
+      }
     }
     return results;
   }

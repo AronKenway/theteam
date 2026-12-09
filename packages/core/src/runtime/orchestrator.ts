@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import type {
+  ActiveRunSummary,
   ApprovalDecision,
   BlindProposalInput,
   ComputeJobKind,
@@ -212,6 +213,7 @@ export class HarnessOrchestrator extends EventEmitter {
     string,
     {
       laneKey: string;
+      workspaceId: string;
       taskId: string;
       provider: ProviderId;
       contextOverrides?: StartRunInput['contextOverrides'];
@@ -249,6 +251,22 @@ export class HarnessOrchestrator extends EventEmitter {
       new LocalGeminiAdapter(),
     ];
     this.adapters = new Map(list.map((a) => [a.id, a]));
+  }
+
+  listActiveRuns(): ActiveRunSummary[] {
+    const out: ActiveRunSummary[] = [];
+    for (const [runId, meta] of this.runLaneMeta.entries()) {
+      if (this.discardedQueuedRuns.has(runId)) continue;
+      const isQueued = this.concurrency.getQueuedRunIds(meta.laneKey).includes(runId);
+      out.push({
+        runId,
+        taskId: meta.taskId,
+        workspaceId: meta.workspaceId,
+        provider: meta.provider,
+        status: isQueued ? 'queued' : 'running',
+      });
+    }
+    return out;
   }
 
   async checkProvidersHealth(workspaceId?: string): Promise<ProviderHealth[]> {
@@ -1349,6 +1367,7 @@ export class HarnessOrchestrator extends EventEmitter {
     this.activeControllers.set(runId, abortController);
     this.runLaneMeta.set(runId, {
       laneKey: lockLane,
+      workspaceId: input.workspaceId,
       taskId: input.taskId,
       provider: input.provider,
       contextOverrides: input.contextOverrides,

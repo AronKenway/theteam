@@ -31,6 +31,7 @@ export interface McpBridgeContext {
   runId: string;
   provider: ProviderId;
   workspaceRoot: string;
+  extraWorkspaceRoots?: string[];
   attachmentsDir?: string;
   attachments?: AttachmentItem[];
   permission: PermissionTier;
@@ -72,12 +73,16 @@ export interface McpToolDef {
 const ALL_TOOLS: McpToolDef[] = [
   {
     name: 'workspace_tree',
-    description: 'List directory tree under /workspace (excluding .git and node_modules).',
+    description:
+      'List directory tree under /workspace or any linked extra folder under /extra/<alias> (excluding .git and node_modules).',
     readOnly: true,
     inputSchema: {
       type: 'object',
       properties: {
-        path: { type: 'string', description: 'Virtual path under /workspace, default /workspace' },
+        path: {
+          type: 'string',
+          description: 'Virtual path under /workspace or /extra/<alias>, default /workspace',
+        },
         maxDepth: { type: 'integer', minimum: 1, maximum: 6, default: 3 },
       },
     },
@@ -85,14 +90,15 @@ const ALL_TOOLS: McpToolDef[] = [
   {
     name: 'workspace_read',
     description:
-      'Read a file under /workspace: returns UTF-8 text (with optional line range) for text/code files, visual image content for PNG/JPG/WEBP/GIF files, or auto-extracted metadata + timestamped visual keyframes for video files (MP4/MOV/AVI/MKV/WEBM) even in read-only mode.',
+      'Read a file under /workspace or /extra/<alias>: returns UTF-8 text (with optional line range) for text/code files, visual image content for PNG/JPG/WEBP/GIF files, or auto-extracted metadata + timestamped visual keyframes for video files (MP4/MOV/AVI/MKV/WEBM) even in read-only mode.',
     readOnly: true,
     inputSchema: {
       type: 'object',
       properties: {
         path: {
           type: 'string',
-          description: 'Virtual file path, e.g. /workspace/src/index.ts, /workspace/output/plot.png, or /workspace/demo.mp4',
+          description:
+            'Virtual file path, e.g. /workspace/src/index.ts, /extra/<alias>/README.md, /workspace/output/plot.png, or /workspace/demo.mp4',
         },
         startLine: { type: 'integer', minimum: 1 },
         endLine: { type: 'integer', minimum: 1 },
@@ -432,7 +438,7 @@ export class LocalMcpBridgeHandler {
   private readonly rpcCompleted = new Map<string, JsonRpcResponse | null>();
 
   constructor(private readonly ctx: McpBridgeContext) {
-    this.mapper = new VirtualPathMapper(ctx.workspaceRoot);
+    this.mapper = new VirtualPathMapper(ctx.workspaceRoot, ctx.extraWorkspaceRoots);
   }
 
   /**
@@ -749,12 +755,14 @@ export class LocalMcpBridgeHandler {
   }
 
   private async toolTree(args: Record<string, unknown>): Promise<string> {
-    const startDir = this.mapper.toHostPath(String(args.path ?? '/workspace'));
+    const rawPath = String(args.path ?? '').trim();
+    const isDefaultRoot = !rawPath || rawPath === '/' || rawPath === '/workspace' || rawPath === '/workspace/';
+    const startDir = this.mapper.toHostPath(rawPath || '/workspace');
     const maxDepth = Math.min(6, Math.max(1, Number(args.maxDepth ?? 3)));
     const lines: string[] = [];
 
-    const walk = async (dir: string, depth: number) => {
-      if (depth > maxDepth || lines.length >= 400) return;
+    const walk = async (dir: string, depth: number, limitDepth = maxDepth) => {
+      if (depth > limitDepth || lines.length >= 400) return;
       const entries = await fs.readdir(dir, { withFileTypes: true });
       entries.sort((a, b) => a.name.localeCompare(b.name));
       for (const entry of entries) {
@@ -765,13 +773,28 @@ export class LocalMcpBridgeHandler {
         const virt = this.mapper.toVirtualPath(full);
         lines.push(`${'  '.repeat(depth - 1)}${entry.isDirectory() ? `${virt}/` : virt}`);
         if (entry.isDirectory()) {
-          await walk(full, depth + 1);
+          await walk(full, depth + 1, limitDepth);
         }
         if (lines.length >= 400) break;
       }
     };
 
     await walk(startDir, 1);
+
+    if (isDefaultRoot && this.mapper.extraMounts.length > 0 && lines.length < 380) {
+      lines.push('');
+      lines.push('[Linked extra workspace folders — inspect with workspace_tree/workspace_read using /extra/<alias>/...]');
+      for (const mount of this.mapper.extraMounts) {
+        if (lines.length >= 400) break;
+        lines.push(`${mount.virtualRoot}/`);
+        try {
+          await walk(mount.realHostRoot, 2, 2);
+        } catch {
+          lines.push(`  (unreadable: ${mount.virtualRoot})`);
+        }
+      }
+    }
+
     return lines.length > 0 ? lines.join('\n') : '(empty directory)';
   }
 
@@ -823,14 +846,22 @@ export class LocalMcpBridgeHandler {
   private async toolSearch(args: Record<string, unknown>): Promise<string> {
     const query = String(args.query ?? '').trim();
     if (!query) throw new Error('query is required');
-    const startDir = this.mapper.toHostPath(String(args.path ?? '/workspace'));
+    const explicitPath = typeof args.path === 'string' && args.path.trim() ? args.path.trim() : '';
+    const startDirs = explicitPath
+      ? [this.mapper.toHostPath(explicitPath)]
+      : [this.mapper.toHostPath('/workspace'), ...this.mapper.extraMounts.map((m) => m.realHostRoot)];
     const maxResults = Math.min(200, Math.max(1, Number(args.maxResults ?? 50)));
     const matches: string[] = [];
     const lowerQuery = query.toLowerCase();
 
     const walk = async (dir: string) => {
       if (matches.length >= maxResults) return;
-      const entries = await fs.readdir(dir, { withFileTypes: true });
+      let entries;
+      try {
+        entries = await fs.readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
       for (const entry of entries) {
         if (matches.length >= maxResults) break;
         if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === 'dist' || entry.name === 'target') {
@@ -859,7 +890,10 @@ export class LocalMcpBridgeHandler {
       }
     };
 
-    await walk(startDir);
+    for (const dir of startDirs) {
+      if (matches.length >= maxResults) break;
+      await walk(dir);
+    }
     return matches.length > 0 ? matches.join('\n') : 'No matches found.';
   }
 

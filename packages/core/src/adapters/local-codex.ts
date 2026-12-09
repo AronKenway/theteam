@@ -32,6 +32,7 @@ export function buildCodexArgs(
   workspaceRoot: string,
   previousSessionId?: string,
   disabledMcpNames: string[] = [],
+  extraDirs: string[] = [],
 ): string[] {
   const isResume = request.sessionStrategy === 'resume' && Boolean(previousSessionId);
 
@@ -72,6 +73,11 @@ export function buildCodexArgs(
         ? 'danger-full-access'
         : 'workspace-write';
   const args = ['exec', '--json', '--skip-git-repo-check', '-C', workspaceRoot, '-s', sandboxMode];
+  for (const dir of extraDirs) {
+    if (dir?.trim()) {
+      args.push('--add-dir', dir.trim());
+    }
+  }
   if (request.model?.trim()) {
     args.push('-m', request.model.trim());
   }
@@ -308,7 +314,13 @@ export class LocalCodexAdapter implements WorkerAdapter {
       }
     }
 
-    const args = buildCodexArgs(request, ctx.workspace.rootPath, ctx.previousSessionId, disabledMcpNames);
+    const args = buildCodexArgs(
+      request,
+      ctx.workspace.rootPath,
+      ctx.previousSessionId,
+      disabledMcpNames,
+      ctx.workspace.extraRootPaths ?? [],
+    );
     const state = createCodexStreamState();
     const stderrLines: string[] = [];
 

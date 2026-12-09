@@ -608,7 +608,7 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
       if (method === 'GET' && wsFilesMatch) {
         const ws = orchestrator.store.getWorkspace(decodeURIComponent(wsFilesMatch[1]));
         if (!ws) return sendJson(res, 404, { error: 'Workspace not found' });
-        const files = await orchestrator.context.listWorkspaceFiles(ws.rootPath);
+        const files = await orchestrator.context.listWorkspaceFiles(ws.rootPath, 250, ws.extraRootPaths);
         return sendJson(res, 200, { files });
       }
 
@@ -630,9 +630,10 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         const ws = orchestrator.store.getWorkspace(wsId);
         if (!ws) return sendJson(res, 404, { error: 'Workspace not found' });
         const body = await readJsonBody<{ localPath: string }>(req);
+        const mapper = new VirtualPathMapper(ws.rootPath, ws.extraRootPaths);
         const resolved = path.isAbsolute(body.localPath)
           ? body.localPath
-          : path.resolve(ws.rootPath, body.localPath.replace(/^\/workspace\/?/, ''));
+          : mapper.toHostPath(body.localPath);
         const item = detectArtifactFromPath(resolved, 'manual', wsId);
         if (!item) return sendJson(res, 400, { error: 'Unsupported or missing artifact file' });
         const saved = orchestrator.store.saveArtifact(item);
@@ -1089,6 +1090,10 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         return;
       }
 
+      if (method === 'GET' && pathname === '/api/runs/active') {
+        return sendJson(res, 200, { runs: orchestrator.listActiveRuns() });
+      }
+
       const runEventsMatch = pathname.match(/^\/api\/runs\/([^/]+)\/events$/);
       if (method === 'GET' && runEventsMatch) {
         const events = orchestrator.store.listRunEvents(decodeURIComponent(runEventsMatch[1]));
@@ -1147,10 +1152,18 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         if (/^file:\/\//i.test(normalizedParam)) {
           normalizedParam = decodeURIComponent(normalizedParam.replace(/^file:\/\/\/?/i, ''));
         }
-        const mapper = new VirtualPathMapper(ws.rootPath);
+        const mapper = new VirtualPathMapper(ws.rootPath, ws.extraRootPaths);
         let hostPath: string;
         try {
-          hostPath = mapper.toHostPath(normalizedParam);
+          if (path.isAbsolute(normalizedParam) && !normalizedParam.startsWith('/workspace') && !normalizedParam.startsWith('/extra/')) {
+            const virt = mapper.toVirtualPath(normalizedParam);
+            if (virt === '<outside-workspace>') {
+              return sendJson(res, 403, { error: 'Path escapes workspace sandbox' });
+            }
+            hostPath = mapper.toHostPath(virt);
+          } else {
+            hostPath = mapper.toHostPath(normalizedParam);
+          }
         } catch {
           return sendJson(res, 403, { error: 'Path escapes workspace sandbox' });
         }

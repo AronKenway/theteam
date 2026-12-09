@@ -40,6 +40,8 @@ export interface WorkspaceConfig {
   id: string;
   name: string;
   rootPath: string;
+  /** Optional additional folders associated with this project (multi-workspace). */
+  extraRootPaths?: string[];
   storageMode: StorageMode;
   vpsProfileId?: string;
   /** Research DAG mode (opt-in). Linear projects keep this false and behave exactly as before. */
@@ -48,6 +50,14 @@ export interface WorkspaceConfig {
   sortOrder?: number;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface ActiveRunSummary {
+  runId: string;
+  taskId: string;
+  workspaceId: string;
+  provider: ProviderId;
+  status: 'queued' | 'running';
 }
 
 // ---- Research DAG (科研进度树) ----

@@ -46,7 +46,11 @@ const AGY_FIXED_MODELS = new Set([
   'gemini-pro-orchestrator-argon',
 ]);
 
-export function buildAgyArgs(request: RunRequest, previousSessionId?: string): string[] {
+export function buildAgyArgs(
+  request: RunRequest,
+  previousSessionId?: string,
+  extraDirs: string[] = [],
+): string[] {
   const mode =
     request.permission === 'read-only'
       ? 'plan'
@@ -88,6 +92,12 @@ export function buildAgyArgs(request: RunRequest, previousSessionId?: string): s
     args.push('--effort', clampedEffort);
   }
 
+  for (const dir of extraDirs) {
+    if (dir?.trim()) {
+      args.push('--add-dir', dir.trim());
+    }
+  }
+
   if (request.sessionStrategy === 'resume' && previousSessionId) {
     args.push('--conversation', previousSessionId);
   }
@@ -95,7 +105,11 @@ export function buildAgyArgs(request: RunRequest, previousSessionId?: string): s
   return args;
 }
 
-export function buildGeminiArgs(request: RunRequest, previousSessionId?: string): { args: string[]; plannedSessionId?: string } {
+export function buildGeminiArgs(
+  request: RunRequest,
+  previousSessionId?: string,
+  extraDirs: string[] = [],
+): { args: string[]; plannedSessionId?: string } {
   const approvalMode =
     request.permission === 'read-only'
       ? 'plan'
@@ -104,6 +118,12 @@ export function buildGeminiArgs(request: RunRequest, previousSessionId?: string)
         : 'yolo';
 
   const args = ['-p', '', '-o', 'stream-json', '--approval-mode', approvalMode, '--skip-trust'];
+
+  for (const dir of extraDirs) {
+    if (dir?.trim()) {
+      args.push('--include-directories', dir.trim());
+    }
+  }
 
   if (request.model?.trim()) {
     args.push('-m', request.model.trim());
@@ -455,15 +475,16 @@ export class LocalGeminiAdapter implements WorkerAdapter {
     let stdinText: string;
     let state: GeminiStreamState;
 
+    const extraDirs = ctx.workspace.extraRootPaths ?? [];
     if (useAgy) {
       command = resolveCliBinary('agy');
-      args = buildAgyArgs(request, ctx.previousSessionId);
+      args = buildAgyArgs(request, ctx.previousSessionId, extraDirs);
       stdinText = `${JSON.stringify({ event: 'user', message: { content: ctx.renderedPrompt } })}\n`;
       state = createGeminiStreamState(
         request.sessionStrategy === 'resume' ? ctx.previousSessionId : undefined,
       );
     } else {
-      const built = buildGeminiArgs(request, ctx.previousSessionId);
+      const built = buildGeminiArgs(request, ctx.previousSessionId, extraDirs);
       command = 'gemini';
       args = built.args;
       stdinText = ctx.renderedPrompt;

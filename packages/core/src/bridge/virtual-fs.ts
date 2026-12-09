@@ -28,15 +28,61 @@ export class WorkspaceSandboxError extends Error {
   }
 }
 
+export interface ExtraWorkspaceMount {
+  alias: string;
+  virtualRoot: string;
+  hostRoot: string;
+  realHostRoot: string;
+}
+
+export function buildExtraWorkspaceMounts(hostRoot: string, extraHostRoots?: string[]): ExtraWorkspaceMount[] {
+  if (!Array.isArray(extraHostRoots) || extraHostRoots.length === 0) return [];
+  const keyOf = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const primaryResolved = path.resolve(hostRoot);
+  const primaryReal = fs.existsSync(primaryResolved) ? fs.realpathSync(primaryResolved) : primaryResolved;
+  const seenPaths = new Set<string>([keyOf(primaryResolved), keyOf(primaryReal)]);
+  const usedAliases = new Set<string>();
+  const mounts: ExtraWorkspaceMount[] = [];
+
+  for (const raw of extraHostRoots) {
+    const trimmed = String(raw ?? '').trim();
+    if (!trimmed || !path.isAbsolute(trimmed)) continue;
+    const resolved = path.resolve(trimmed);
+    const real = fs.existsSync(resolved) ? fs.realpathSync(resolved) : resolved;
+    if (seenPaths.has(keyOf(resolved)) || seenPaths.has(keyOf(real))) continue;
+    seenPaths.add(keyOf(resolved));
+    seenPaths.add(keyOf(real));
+
+    const rawBase = path.basename(resolved).replace(/[\\/:"*?<>|]/g, '_').replace(/^\.+$/, '').trim();
+    const baseAlias = rawBase || 'folder';
+    let alias = baseAlias;
+    let suffix = 2;
+    while (usedAliases.has(alias.toLowerCase())) {
+      alias = `${baseAlias}-${suffix}`;
+      suffix += 1;
+    }
+    usedAliases.add(alias.toLowerCase());
+    mounts.push({
+      alias,
+      virtualRoot: `/extra/${alias}`,
+      hostRoot: resolved,
+      realHostRoot: real,
+    });
+  }
+  return mounts;
+}
+
 export class VirtualPathMapper {
   readonly virtualRoot = '/workspace';
+  readonly extraPrefix = '/extra';
   readonly hostRoot: string;
+  readonly extraMounts: ExtraWorkspaceMount[];
   private readonly realHostRoot: string;
   private readonly hostUser: string;
   private readonly hostHome: string;
   private readonly hostName: string;
 
-  constructor(hostRoot: string) {
+  constructor(hostRoot: string, extraHostRoots?: string[]) {
     if (!hostRoot || !path.isAbsolute(hostRoot)) {
       throw new WorkspaceSandboxError(`Workspace root must be an absolute path: ${hostRoot}`);
     }
@@ -44,14 +90,16 @@ export class VirtualPathMapper {
     this.realHostRoot = fs.existsSync(this.hostRoot)
       ? fs.realpathSync(this.hostRoot)
       : this.hostRoot;
+    this.extraMounts = buildExtraWorkspaceMounts(this.hostRoot, extraHostRoots);
     this.hostUser = safeOs(() => os.userInfo().username);
     this.hostHome = safeOs(() => os.homedir());
     this.hostName = safeOs(() => os.hostname());
   }
 
   /**
-   * Maps a virtual path (e.g. "/workspace/src/app.ts" or "src/app.ts") to a validated host path.
-   * Rejects directory traversal, absolute paths outside /workspace, and symlink escapes.
+   * Maps a virtual path (e.g. "/workspace/src/app.ts", "src/app.ts", or "/extra/<alias>/...")
+   * to a validated host path.
+   * Rejects directory traversal, absolute host paths, unknown mounts, and symlink escapes.
    */
   toHostPath(virtualPath: string): string {
     const raw = (virtualPath ?? '').trim();
@@ -65,6 +113,36 @@ export class VirtualPathMapper {
     }
 
     const normalizedPosix = raw.replace(/\\/g, '/');
+
+    // Check mounted extra workspace roots: /extra/<alias> or /extra/<alias>/...
+    if (normalizedPosix === this.extraPrefix || normalizedPosix.startsWith(`${this.extraPrefix}/`)) {
+      const rest = normalizedPosix.slice(this.extraPrefix.length + 1);
+      const slashIdx = rest.indexOf('/');
+      const alias = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
+      const rel = slashIdx === -1 ? '' : rest.slice(slashIdx + 1);
+      if (!alias) {
+        throw new WorkspaceSandboxError(
+          `Specify an extra folder mount under ${this.extraPrefix}/<alias> (available: ${this.extraMounts.map((m) => m.virtualRoot).join(', ') || 'none'})`,
+        );
+      }
+      const mount = this.extraMounts.find(
+        (m) => (process.platform === 'win32' ? m.alias.toLowerCase() === alias.toLowerCase() : m.alias === alias),
+      );
+      if (!mount) {
+        throw new WorkspaceSandboxError(
+          `Unknown extra workspace mount '${this.extraPrefix}/${alias}' (available: ${this.extraMounts.map((m) => m.virtualRoot).join(', ') || 'none'})`,
+        );
+      }
+      const resolved = rel ? path.resolve(mount.realHostRoot, rel) : mount.realHostRoot;
+      this.assertInsideRoot(resolved, mount.realHostRoot, raw);
+      const existingAncestor = findDeepestExistingPath(resolved);
+      if (existingAncestor) {
+        const realAncestor = fs.realpathSync(existingAncestor);
+        this.assertInsideRoot(realAncestor, mount.realHostRoot, raw);
+      }
+      return resolved;
+    }
+
     let rel: string;
     if (normalizedPosix === this.virtualRoot) {
       rel = '';
@@ -77,13 +155,13 @@ export class VirtualPathMapper {
     }
 
     const resolved = path.resolve(this.realHostRoot, rel);
-    this.assertInsideRoot(resolved, raw);
+    this.assertInsideRoot(resolved, this.realHostRoot, raw);
 
     // Check symlink escape on the target or its deepest existing ancestor
     const existingAncestor = findDeepestExistingPath(resolved);
     if (existingAncestor) {
       const realAncestor = fs.realpathSync(existingAncestor);
-      this.assertInsideRoot(realAncestor, raw);
+      this.assertInsideRoot(realAncestor, this.realHostRoot, raw);
     }
 
     return resolved;
@@ -91,32 +169,46 @@ export class VirtualPathMapper {
 
   toVirtualPath(hostPath: string): string {
     const resolved = path.resolve(hostPath);
-    const rel = path.relative(this.realHostRoot, resolved);
-    if (rel.startsWith('..') || path.isAbsolute(rel)) {
-      return '<outside-workspace>';
+    const primaryRel = path.relative(this.realHostRoot, resolved);
+    if (!primaryRel.startsWith('..') && !path.isAbsolute(primaryRel)) {
+      const posixRel = primaryRel.replace(/\\/g, '/');
+      return posixRel ? `${this.virtualRoot}/${posixRel}` : this.virtualRoot;
     }
-    const posixRel = rel.replace(/\\/g, '/');
-    return posixRel ? `${this.virtualRoot}/${posixRel}` : this.virtualRoot;
+
+    // Match longest extra mount root first in case one extra folder is nested under another
+    const sortedExtras = [...this.extraMounts].sort((a, b) => b.realHostRoot.length - a.realHostRoot.length);
+    for (const mount of sortedExtras) {
+      const rel = path.relative(mount.realHostRoot, resolved);
+      if (!rel.startsWith('..') && !path.isAbsolute(rel)) {
+        const posixRel = rel.replace(/\\/g, '/');
+        return posixRel ? `${mount.virtualRoot}/${posixRel}` : mount.virtualRoot;
+      }
+    }
+
+    return '<outside-workspace>';
   }
 
   /**
-   * Redacts local host paths, user home directory, username, and hostname from output text.
+   * Redacts local host paths (primary + all extra roots), user home directory, username, and hostname from output text.
    */
   sanitizeOutput(text: string): string {
     if (!text) return text;
     let out = text;
 
-    const rootVariants = Array.from(
-      new Set([
-        this.hostRoot,
-        this.realHostRoot,
-        this.hostRoot.replace(/\\/g, '/'),
-        this.realHostRoot.replace(/\\/g, '/'),
-      ]),
-    ).filter(Boolean);
-
-    for (const variant of rootVariants) {
-      out = replaceCaseInsensitive(out, variant, this.virtualRoot);
+    const replacementPairs: Array<{ needle: string; replacement: string }> = [];
+    const addRootVariants = (host: string, real: string, virt: string) => {
+      for (const variant of Array.from(new Set([host, real, host.replace(/\\/g, '/'), real.replace(/\\/g, '/')])).filter(Boolean)) {
+        replacementPairs.push({ needle: variant, replacement: virt });
+      }
+    };
+    addRootVariants(this.hostRoot, this.realHostRoot, this.virtualRoot);
+    for (const mount of this.extraMounts) {
+      addRootVariants(mount.hostRoot, mount.realHostRoot, mount.virtualRoot);
+    }
+    // Longest needle first so nested roots never partially redact a more specific mount
+    replacementPairs.sort((a, b) => b.needle.length - a.needle.length);
+    for (const { needle, replacement } of replacementPairs) {
+      out = replaceCaseInsensitive(out, needle, replacement);
     }
 
     if (this.hostHome && this.hostHome.length > 3) {
@@ -157,8 +249,8 @@ export class VirtualPathMapper {
     return env;
   }
 
-  private assertInsideRoot(candidate: string, originalInput: string): void {
-    const rel = path.relative(this.realHostRoot, candidate);
+  private assertInsideRoot(candidate: string, allowedRealRoot: string, originalInput: string): void {
+    const rel = path.relative(allowedRealRoot, candidate);
     const escapes = rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
     if (escapes) {
       throw new WorkspaceSandboxError(`Path escapes workspace sandbox: ${originalInput}`);
