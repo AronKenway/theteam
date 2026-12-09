@@ -832,21 +832,30 @@ const RunBubbleRow = memo(function RunBubbleRow({
         </div>
       )}
 
-      <div className="group/ai flex items-start gap-3">
+      <div className="group/ai flex items-start gap-2 sm:gap-3">
         <button
           type="button"
           onClick={() => onChangeProvider(run.record.provider)}
           title={`点击切换到 @${member.shortName} 对话`}
-          className="mt-0.5 transition-transform hover:scale-105"
+          className="mt-0.5 hidden transition-transform hover:scale-105 sm:block"
         >
           <AgentAvatar who={run.record.provider} size={36} />
         </button>
 
-        <div className="min-w-0 max-w-[92%] flex-1">
-          <div className="mb-1 flex flex-wrap items-center gap-2 text-[11px]">
-            <span className="font-semibold" style={{ color: member.color }}>
-              {member.name}
-            </span>
+        <div className="min-w-0 max-w-full flex-1 sm:max-w-[92%]">
+          <div className="mb-1 flex flex-wrap items-center gap-1.5 text-[11px] sm:gap-2">
+            <button
+              type="button"
+              onClick={() => onChangeProvider(run.record.provider)}
+              className="inline-flex items-center gap-1.5"
+            >
+              <span className="sm:hidden">
+                <AgentAvatar who={run.record.provider} size={20} />
+              </span>
+              <span className="font-semibold" style={{ color: member.color }}>
+                {member.name}
+              </span>
+            </button>
             {(run.record.model || run.record.effort) && (
               <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-muted)]">
                 {[run.record.model, run.record.effort?.toUpperCase()].filter(Boolean).join(' · ')}
@@ -1979,7 +1988,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       {/* WeChat-Style Multi-Model Group Chat Stream (Dynamically Paginated for Low Memory) */}
       <div
         ref={scrollContainerRef}
-        className="relative z-10 flex-1 overflow-y-auto overflow-x-hidden px-5 py-6 lg:px-8 xl:px-10"
+        className="relative z-10 flex-1 overflow-y-auto overflow-x-hidden px-2.5 py-4 sm:px-5 sm:py-6 lg:px-8 xl:px-10"
       >
         <div className="mx-auto w-full max-w-[78rem] space-y-5">
           {runs.length === 0 ? (

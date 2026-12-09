@@ -334,7 +334,9 @@ export function App() {
   );
   const [resizingPane, setResizingPane] = useState<'left' | 'right' | null>(null);
   const headerRef = useRef<HTMLElement | null>(null);
-  const [headerWidth, setHeaderWidth] = useState<number>(1200);
+  const [headerWidth, setHeaderWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1200,
+  );
 
   const [daemonConnected, setDaemonConnected] = useState(false);
   const [workspaces, setWorkspaces] = useState<WorkspaceConfig[]>([]);
@@ -665,6 +667,7 @@ export function App() {
   }, [leftSidebarWidth, rightDrawerWidth]);
 
   useEffect(() => {
+    if (remoteAuth.status !== 'ready') return;
     const el = headerRef.current;
     if (!el) return;
     const update = () => {
@@ -679,7 +682,7 @@ export function App() {
     const ro = new ResizeObserver(update);
     ro.observe(el);
     return () => ro.disconnect();
-  }, []);
+  }, [remoteAuth.status]);
 
   useEffect(() => {
     const onResize = () => {
@@ -2834,6 +2837,7 @@ export function App() {
             onClick={() => {
               setSettingsInitialTab('profile');
               setSettingsOpen(true);
+              if (isMobileViewport) setMobileSidebarOpen(false);
             }}
             title="编辑个人信息、头像与三家模型称呼"
             className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-xs text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -2929,15 +2933,20 @@ export function App() {
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Top Group Chat Header: Room Title + Member Quota Avatar Rings + Drawer Controls */}
         {(() => {
-          const showToolbarLabels = headerWidth >= 1060;
-          const showGroupCount = headerWidth >= 1120;
-          const quotaDensity: 'full' | 'tight' | 'icons' =
-            headerWidth >= 1060 ? 'full' : headerWidth >= 680 ? 'tight' : 'icons';
-          const toolbarBtnPad = showToolbarLabels ? 'gap-1.5 px-2.5 py-1' : 'gap-1 px-2 py-1.5';
+          const showToolbarLabels = !isMobileViewport && headerWidth >= 1060;
+          const showGroupCount = !isMobileViewport && headerWidth >= 1120;
+          const quotaDensity: 'full' | 'tight' | 'icons' = isMobileViewport
+            ? 'icons'
+            : headerWidth >= 1060
+              ? 'full'
+              : headerWidth >= 680
+                ? 'tight'
+                : 'icons';
+          const toolbarBtnPad = showToolbarLabels ? 'gap-1.5 px-2.5 py-1' : 'gap-1 px-1.5 py-1.5 sm:px-2';
           return (
             <header
               ref={headerRef}
-              className="relative z-30 flex h-13 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/85 px-3 backdrop-blur-md xl:gap-3 xl:px-4"
+              className="relative z-30 flex h-13 shrink-0 items-center justify-between gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/90 px-2.5 backdrop-blur-md sm:gap-2 sm:px-3 xl:gap-3 xl:px-4"
             >
               <div className="flex min-w-0 flex-1 items-center gap-2 text-xs">
                 {isMobileViewport && (
@@ -2977,8 +2986,8 @@ export function App() {
                 onInstallOrUpdateCli={handleInstallOrUpdateCli}
               />
 
-              <div className="flex shrink-0 items-center gap-1">
-                {vpsProfiles.length > 0 && (() => {
+              <div className="flex shrink-0 items-center gap-0.5 sm:gap-1">
+                {!isMobileViewport && vpsProfiles.length > 0 && (() => {
                   const targetVps =
                     vpsBrowserProfile ??
                     vpsProfiles.find((p) => p.id === activeWorkspace?.vpsProfileId) ??
@@ -3043,7 +3052,7 @@ export function App() {
                     </button>
                   );
                 })()}
-                {activeWorkspace && (() => {
+                {!isMobileViewport && activeWorkspace && (() => {
                   const researchEnabled = activeResearchGraph?.enabled ?? Boolean(activeWorkspace.researchEnabled);
                   return (
                     <button
