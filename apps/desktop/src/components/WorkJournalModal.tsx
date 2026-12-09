@@ -436,7 +436,7 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
       onDigestChanged?.();
       showNotice(
         'info',
-        `${kind === 'weekly' ? '7 日周报' : '今日工作总结'}已生成（${selectedModelOpt.shortLabel}）`,
+        `${kind === 'weekly' ? '本周工作手记' : '今日工作日记'}已写好（${selectedModelOpt.shortLabel}）`,
       );
     } catch (err) {
       showNotice('error', err instanceof Error ? err.message : String(err));
@@ -454,7 +454,7 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
       });
       setDigests((prev) => prev.map((d) => (d.dateKey === res.digest.dateKey ? res.digest : d)));
       setEditingDigest(false);
-      showNotice('info', '工作总结已保存');
+      showNotice('info', '工作日记已保存');
     } catch (err) {
       showNotice('error', err instanceof Error ? err.message : String(err));
     }
@@ -472,7 +472,7 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
       });
       setConfirmDeleteDigestKey(null);
       onDigestChanged?.();
-      showNotice('info', '已删除该工作总结');
+      showNotice('info', '已删除该篇日记');
     } catch (err) {
       showNotice('error', err instanceof Error ? err.message : String(err));
     }
@@ -846,7 +846,7 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
                 }`}
               >
                 <CalendarDays className="h-3.5 w-3.5" />
-                <span>今日工作总结</span>
+                <span>今日工作日记</span>
               </button>
               <button
                 type="button"
@@ -995,13 +995,13 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
                     {generatingDigestKind === 'daily' ? (
                       <>
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        <span>正在调用 {selectedModelOpt.shortLabel} 总结...</span>
+                        <span>正在用 {selectedModelOpt.shortLabel} 写日记...</span>
                       </>
                     ) : (
                       <>
                         <Sparkles className="h-3.5 w-3.5" />
                         <span>
-                          {digests.some((d) => d.dateKey === digestDate) ? '重新生成当日总结' : '生成当日工作总结'}
+                          {digests.some((d) => d.dateKey === digestDate) ? '重写今天的日记' : '写今天的日记'}
                         </span>
                       </>
                     )}
@@ -1015,12 +1015,12 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
                     {generatingDigestKind === 'weekly' ? (
                       <>
                         <Loader2 className="h-3 w-3 animate-spin" />
-                        <span>正在汇总近 7 日周报...</span>
+                        <span>正在整理近 7 日手记...</span>
                       </>
                     ) : (
                       <>
                         <BookOpen className="h-3 w-3 text-[var(--accent)]" />
-                        <span>一键汇总近 7 日周报</span>
+                        <span>写一篇近 7 日手记</span>
                       </>
                     )}
                   </button>
@@ -1030,13 +1030,13 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
               {/* Saved History List */}
               <div className="flex-1 overflow-y-auto p-2.5">
                 <div className="mb-1.5 px-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                  历史工作日志（{digests.length}）
+                  历史工作日记（{digests.length}）
                 </div>
                 {digests.length === 0 ? (
                   <div className="rounded-xl border border-dashed border-[var(--border-subtle)] p-4 text-center text-[11px] text-[var(--text-muted)]">
-                    还没有保存的总结。
+                    还没有记过日记。
                     <br />
-                    随时点上方按钮手动生成，每晚 21:00 后三剑客也会轻声提醒你复盘。
+                    随时点上方按钮写一篇，每晚 21:00 后三剑客也会轻声提醒你记一笔。
                   </div>
                 ) : (
                   <div className="space-y-1">
@@ -1069,7 +1069,7 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
                                   : 'bg-sky-500/18 text-sky-300'
                               }`}
                             >
-                              {d.kind === 'weekly' ? '7日周报' : '日报'}
+                              {d.kind === 'weekly' ? '周手记' : '日记'}
                             </span>
                           </div>
                           <div className="flex items-center justify-between text-[10px] text-[var(--text-muted)]">
@@ -1173,7 +1173,7 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
                               type="button"
                               onClick={() => setConfirmDeleteDigestKey(selectedDigest.dateKey)}
                               className="rounded-lg border border-[var(--border-subtle)] p-1.5 text-[var(--text-muted)] hover:border-rose-500/40 hover:bg-rose-500/10 hover:text-rose-300"
-                              title="删除此总结"
+                              title="删除此篇日记"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                             </button>
@@ -1189,7 +1189,7 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
                         <input
                           value={digestDraftTitle}
                           onChange={(e) => setDigestDraftTitle(e.target.value)}
-                          placeholder="总结标题"
+                          placeholder="日记标题"
                           className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2 text-sm font-medium outline-none focus:border-[var(--accent)]"
                         />
                         <textarea
@@ -1199,7 +1199,7 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
                         />
                       </div>
                     ) : (
-                      <div className="mx-auto max-w-3xl rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-popover)]/60 p-6">
+                      <div className="mx-auto max-w-2xl rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-popover)]/60 px-7 py-6 text-[14px] leading-7">
                         <RichMarkdown content={selectedDigest.markdown} />
                       </div>
                     )}
@@ -1212,12 +1212,11 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
                   </div>
                   <div className="max-w-md space-y-1.5">
                     <h3 className="text-sm font-semibold text-[var(--text-primary)]">
-                      {digestDate} 还没有工作总结
+                      {digestDate} 还没有工作日记
                     </h3>
                     <p className="text-xs leading-relaxed text-[var(--text-muted)]">
                       默认使用本地 <span className="font-medium text-[var(--text-primary)]">Gemini 4 Hydrogen (Low)</span>{' '}
-                      汇总当天跨项目的完成对话、Handoff、算力作业、新产物与长期记忆背景，不消耗 Claude Opus 额度。
-                      每晚 21:00 后若今天有推进记录，三剑客也会轻声提醒你一键整理。
+                      用轻松自然的第一人称日记帮你简短回顾今天真正推进的事，不写长篇 AI 汇报（详细公式和数据表留给「科研实验记录本」）。每晚 21:00 后三剑客也会轻声提醒你记一笔。
                     </p>
                   </div>
                   <button
@@ -1231,7 +1230,7 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
                     ) : (
                       <Sparkles className="h-3.5 w-3.5" />
                     )}
-                    <span>立即总结 {digestDate} 的工作</span>
+                    <span>写 {digestDate} 的工作日记</span>
                   </button>
                 </div>
               )}
