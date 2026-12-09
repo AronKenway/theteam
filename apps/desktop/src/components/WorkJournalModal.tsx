@@ -922,9 +922,9 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
 
         {/* ==================== TAB 1: DAILY WORK DIGEST ==================== */}
         {tab === 'daily' ? (
-          <div className="flex min-h-0 flex-1 overflow-hidden">
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
             {/* Left Sidebar: Date Picker + Activity Snapshot + History */}
-            <aside className="flex w-72 shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/50">
+            <aside className="flex max-h-[38vh] w-full shrink-0 flex-col border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/50 md:max-h-none md:w-72 md:border-b-0 md:border-r">
               <div className="space-y-3 border-b border-[var(--border-subtle)] p-3.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[11px] font-medium text-[var(--text-secondary)]">复盘日期</span>
@@ -1542,9 +1542,9 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
             )}
 
             {/* Main Split Body */}
-            <div className="flex min-h-0 flex-1 overflow-hidden">
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
               {/* Left Outline: Search + Status Filter + Custom Sections & Reorderable Entries */}
-              <aside className="flex w-80 shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/40">
+              <aside className="flex max-h-[34vh] w-full shrink-0 flex-col border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/40 md:max-h-none md:w-80 md:border-b-0 md:border-r">
                 <div className="space-y-2 border-b border-[var(--border-subtle)] p-2.5">
                   <div className="relative">
                     <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />

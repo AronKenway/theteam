@@ -17,6 +17,7 @@ import {
   Search,
   Server,
   ShieldCheck,
+  Smartphone,
   Sparkles,
   Trash2,
   Type,
@@ -45,10 +46,11 @@ import {
   getSupportedEfforts,
 } from '../lib/modelCatalog';
 import { AgentAvatar, GROUP_MEMBERS, USER_AVATAR_PRESETS, type MemberConfig } from './MemberAvatars';
+import { RemoteAccessPanel } from './RemoteAccessPanel';
 import { VpsSetupPanel } from './VpsSetupPanel';
 
 export type PrismThemeId = 'obsidian' | 'warm-dark' | 'daylight' | 'alabaster';
-export type SettingsTabId = 'appearance' | 'profile' | 'models' | 'mcp' | 'skills';
+export type SettingsTabId = 'appearance' | 'profile' | 'models' | 'mcp' | 'skills' | 'remote';
 
 export const PRISM_THEMES: Array<{
   id: PrismThemeId;
@@ -95,6 +97,9 @@ interface SettingsModalProps {
   onOpenVpsBrowser?: (profile: VpsProfile) => Promise<void>;
   onStartClaudeLogin?: (profile: VpsProfile) => Promise<void>;
   onRefresh: () => Promise<void>;
+  remoteMode?: 'local' | 'remote';
+  remoteDeviceLabel?: string;
+  onLogoutRemote?: () => Promise<void>;
 }
 
 const FONT_SIZE_PRESETS: Array<{ label: string; px: number }> = [
@@ -137,6 +142,7 @@ const TABS: Array<{ id: SettingsTabId; label: string; desc: string; icon: React.
   { id: 'models', label: '模型与连接', desc: '三家参数 & VPS', icon: <Cpu className="h-4 w-4" /> },
   { id: 'mcp', label: 'MCP 服务', desc: '桥接与工具扩展', icon: <Plug className="h-4 w-4" /> },
   { id: 'skills', label: 'Skills 技能', desc: '/ 指令与工作流', icon: <Wand2 className="h-4 w-4" /> },
+  { id: 'remote', label: '手机 / 多端', desc: '局域网扫码远程访问', icon: <Smartphone className="h-4 w-4" /> },
 ];
 
 const ORDERED_PROVIDERS: ProviderId[] = ['claude-vps', 'gemini-local', 'codex-local'];
@@ -174,6 +180,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onOpenVpsBrowser,
   onStartClaudeLogin,
   onRefresh,
+  remoteMode = 'local',
+  remoteDeviceLabel,
+  onLogoutRemote,
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTabId>('appearance');
 
@@ -532,16 +541,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
-      <div className="prism-popover animate-prism-pop flex h-[82vh] w-full max-w-4xl overflow-hidden rounded-2xl text-[var(--text-primary)]">
-        {/* Left Tab Navigation Sidebar */}
-        <aside className="flex w-[196px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/80 p-3">
-          <div className="mb-3 flex items-center gap-2 px-2 py-1">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-2 backdrop-blur-xs sm:p-4">
+      <div className="prism-popover animate-prism-pop flex h-[90dvh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl text-[var(--text-primary)] md:h-[82vh] md:flex-row">
+        {/* Left Tab Navigation Sidebar (horizontal strip on mobile) */}
+        <aside className="flex shrink-0 flex-col border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/80 p-2 md:w-[196px] md:border-b-0 md:border-r md:p-3">
+          <div className="mb-1.5 hidden items-center gap-2 px-2 py-1 md:mb-3 md:flex">
             <Sparkles className="h-4 w-4 text-[var(--accent)]" />
             <span className="text-sm font-semibold">设置</span>
           </div>
 
-          <nav className="flex-1 space-y-1">
+          <nav className="flex flex-row gap-1 overflow-x-auto md:flex-1 md:flex-col md:space-y-1 md:overflow-x-visible">
             {TABS.map((tab) => {
               const active = tab.id === activeTab;
               return (
@@ -549,7 +558,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   key={tab.id}
                   type="button"
                   onClick={() => setActiveTab(tab.id)}
-                  className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left transition ${
+                  className={`flex shrink-0 items-center gap-2 rounded-xl px-2.5 py-2 text-left transition md:w-full md:gap-2.5 md:px-3 md:py-2.5 ${
                     active
                       ? 'prism-nav-active text-[var(--text-primary)]'
                       : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
@@ -559,8 +568,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     {tab.icon}
                   </span>
                   <div className="min-w-0">
-                    <div className="text-xs font-semibold leading-tight">{tab.label}</div>
-                    <div className="mt-0.5 truncate text-[10px] text-[var(--text-muted)]">{tab.desc}</div>
+                    <div className="whitespace-nowrap text-xs font-semibold leading-tight">{tab.label}</div>
+                    <div className="mt-0.5 hidden truncate text-[10px] text-[var(--text-muted)] md:block">{tab.desc}</div>
                   </div>
                 </button>
               );
@@ -586,6 +595,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 {activeTab === 'models' && '管理三家 AI 默认模型、思考强度、VPS SSH 零入侵连接与项目存储'}
                 {activeTab === 'mcp' && '管理 奇迹小组 内置脱敏桥接与外部 stdio / HTTP MCP 工具服务器'}
                 {activeTab === 'skills' && '统一发现与管理 奇迹小组 / Antigravity / Codex Skills，输入框打 / 即用'}
+                {activeTab === 'remote' && '安全开启局域网 / 手机远程控制台，扫码配对即可多端同步对话与审批'}
               </p>
             </div>
             <button
@@ -2012,6 +2022,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   )}
                 </div>
               </>
+            )}
+
+            {activeTab === 'remote' && (
+              <RemoteAccessPanel
+                remoteMode={remoteMode}
+                remoteDeviceLabel={remoteDeviceLabel}
+                onLogoutRemote={onLogoutRemote}
+              />
             )}
           </div>
         </div>

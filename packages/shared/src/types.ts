@@ -814,3 +814,58 @@ export interface LabNotebookExportResult {
   content: string;
   entryCount: number;
 }
+
+// ---- Remote / Mobile Multi-Device Gateway (手机 / 局域网多端访问) ----
+
+export interface RemoteAccessConfig {
+  enabled: boolean;
+  /** Dedicated authenticated HTTP+WS gateway port (default 47822, isolated from loopback 47821). */
+  port: number;
+  /** Optional custom public / tunnel URL (for future domain / Cloudflare Tunnel / VPS relay). */
+  customPublicUrl?: string;
+}
+
+export interface RemoteNetworkAddress {
+  name: string;
+  address: string;
+  url: string;
+  recommended: boolean;
+}
+
+export interface RemoteDeviceSession {
+  id: string;
+  label: string;
+  ip: string;
+  createdAt: string;
+  lastSeenAt: string;
+}
+
+export interface RemotePairingCodeInfo {
+  code: string;
+  expiresAt: string;
+}
+
+export interface RemoteAccessStatus {
+  enabled: boolean;
+  running: boolean;
+  port: number;
+  bindHost: string;
+  webDistAvailable: boolean;
+  customPublicUrl?: string;
+  addresses: RemoteNetworkAddress[];
+  primaryUrl: string | null;
+  /** QR-scannable one-click pair URL (loopback-only; null when queried from remote). */
+  pairingUrl: string | null;
+  /** Short-lived 6-digit pairing code (loopback-only; null when queried from remote). */
+  pairingCode: RemotePairingCodeInfo | null;
+  sessions: RemoteDeviceSession[];
+  activeSessionCount: number;
+  lastError?: string;
+  windowsFirewallCommand: string;
+}
+
+export interface RemoteAuthState {
+  authenticated: boolean;
+  mode: 'local' | 'remote';
+  deviceLabel?: string;
+}

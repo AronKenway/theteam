@@ -13,4 +13,5 @@ export * from './runtime/artifact-detector.js';
 export * from './runtime/orchestrator.js';
 export * from './storage/workspace-store.js';
 export * from './storage/lab-notebook-store.js';
+export * from './server/remote-gateway.js';
 export * from './server/index.js';

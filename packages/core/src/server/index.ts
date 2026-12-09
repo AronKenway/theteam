@@ -22,6 +22,7 @@ import type {
   SaveComputeNodeInput,
   SaveLabEntryInput,
   SaveVpsProfileInput,
+  RemoteAccessConfig,
   SideAskInput,
   StartRunInput,
   UpdateTaskDocsInput,
@@ -68,11 +69,14 @@ import {
   reorderLabNotebook,
   upsertLabEntry,
 } from '../storage/lab-notebook-store.js';
+import { RemoteGatewayManager } from './remote-gateway.js';
 
 export interface DaemonServerOptions {
   host?: string;
   port?: number;
   orchestrator?: HarnessOrchestrator;
+  webDistDir?: string | null;
+  disableRemoteAutoStart?: boolean;
 }
 
 export interface RunningDaemonServer {
@@ -80,6 +84,7 @@ export interface RunningDaemonServer {
   host: string;
   url: string;
   orchestrator: HarnessOrchestrator;
+  remoteGateway: RemoteGatewayManager;
   close: () => Promise<void>;
 }
 
@@ -115,8 +120,54 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
   // Resume any unfinished long-running remote compute job watches left in SQLite across restarts
   orchestrator.computeWatchdog.resumeFromStore();
 
-  const server = http.createServer(async (req, res) => {
-    setCorsHeaders(res);
+  const wss = new WebSocketServer({ noServer: true });
+  const wssBrowser = new WebSocketServer({ noServer: true });
+
+  wss.on('connection', (socket) => {
+    wsClients.add(socket);
+    socket.on('close', () => wsClients.delete(socket));
+  });
+
+  const handleWsUpgrade = (
+    req: http.IncomingMessage,
+    socket: import('node:stream').Duplex,
+    head: Buffer,
+    onConnected?: (ws: WebSocket) => void,
+  ) => {
+    try {
+      const reqUrl = new URL(req.url || '/', `http://${host}`);
+      if (reqUrl.pathname === '/ws') {
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          wss.emit('connection', ws, req);
+          onConnected?.(ws);
+        });
+        return;
+      }
+      const browserMatch = reqUrl.pathname.match(/^\/ws\/vps-browser\/([^/]+)$/);
+      if (browserMatch) {
+        const sessionId = decodeURIComponent(browserMatch[1]);
+        wssBrowser.handleUpgrade(req, socket, head, (ws) => {
+          vpsBrowserManager.attachWebSocket(sessionId, ws);
+          onConnected?.(ws);
+        });
+        return;
+      }
+    } catch {
+      // fall through and destroy invalid upgrade
+    }
+    socket.destroy();
+  };
+
+  let remoteGateway!: RemoteGatewayManager;
+
+  const handleApiRequest = async (
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    opts: { isRemote: boolean },
+  ) => {
+    if (!opts.isRemote) {
+      setCorsHeaders(req, res);
+    }
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
       res.end();
@@ -131,6 +182,40 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
       // Health
       if (method === 'GET' && pathname === '/api/health') {
         return sendJson(res, 200, { ok: true, pid: process.pid, dataDir: orchestrator.store.dataDir });
+      }
+
+      // Remote auth status (loopback always trusted local mode)
+      if (method === 'GET' && pathname === '/api/remote-auth/me') {
+        return sendJson(res, 200, { authenticated: true, mode: 'local' });
+      }
+
+      // Remote / Multi-Device Gateway Admin (loopback desktop ONLY)
+      if (pathname.startsWith('/api/remote-access')) {
+        if (opts.isRemote) {
+          return sendJson(res, 403, { error: '远程设备不可修改宿主机远程访问配置，请在电脑桌面端操作。' });
+        }
+        if (method === 'GET' && pathname === '/api/remote-access/status') {
+          const preferredHost = url.searchParams.get('host')?.trim() || undefined;
+          return sendJson(res, 200, { status: remoteGateway.getStatus(true, preferredHost) });
+        }
+        if (method === 'PUT' && pathname === '/api/remote-access/config') {
+          const body = await readJsonBody<Partial<RemoteAccessConfig>>(req);
+          const status = await remoteGateway.updateConfig(body);
+          return sendJson(res, 200, { status });
+        }
+        if (method === 'POST' && pathname === '/api/remote-access/pairing-code') {
+          const pairingCode = remoteGateway.generatePairingCode();
+          return sendJson(res, 200, { pairingCode, status: remoteGateway.getStatus(true) });
+        }
+        if (method === 'POST' && pathname === '/api/remote-access/rotate') {
+          const status = remoteGateway.rotateSecretAndRevokeAll();
+          return sendJson(res, 200, { status });
+        }
+        const revokeSessionMatch = pathname.match(/^\/api\/remote-access\/sessions\/([^/]+)$/);
+        if (method === 'DELETE' && revokeSessionMatch) {
+          const status = remoteGateway.revokeSingleSession(decodeURIComponent(revokeSessionMatch[1]));
+          return sendJson(res, 200, { status });
+        }
       }
 
       // App version & one-click GitHub Releases updater
@@ -1602,43 +1687,33 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
     } catch (err) {
       sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
     }
-  });
+  };
 
-  const wss = new WebSocketServer({ noServer: true });
-  const wssBrowser = new WebSocketServer({ noServer: true });
+  remoteGateway = new RemoteGatewayManager(
+    orchestrator.store,
+    {
+      handleApiRequest: (req, res) => handleApiRequest(req, res, { isRemote: true }),
+      handleWsUpgrade,
+    },
+    { webDistDir: options.webDistDir },
+  );
 
-  wss.on('connection', (socket) => {
-    wsClients.add(socket);
-    socket.on('close', () => wsClients.delete(socket));
+  const server = http.createServer((req, res) => {
+    void handleApiRequest(req, res, { isRemote: false });
   });
 
   server.on('upgrade', (req, socket, head) => {
-    try {
-      const reqUrl = new URL(req.url || '/', `http://${host}`);
-      if (reqUrl.pathname === '/ws') {
-        wss.handleUpgrade(req, socket, head, (ws) => {
-          wss.emit('connection', ws, req);
-        });
-        return;
-      }
-      const browserMatch = reqUrl.pathname.match(/^\/ws\/vps-browser\/([^/]+)$/);
-      if (browserMatch) {
-        const sessionId = decodeURIComponent(browserMatch[1]);
-        wssBrowser.handleUpgrade(req, socket, head, (ws) => {
-          vpsBrowserManager.attachWebSocket(sessionId, ws);
-        });
-        return;
-      }
-    } catch {
-      // fall through and destroy invalid upgrade
-    }
-    socket.destroy();
+    handleWsUpgrade(req, socket, head);
   });
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, host, () => resolve());
   });
+
+  if (!options.disableRemoteAutoStart) {
+    await remoteGateway.autoStartIfEnabled();
+  }
 
   const addr = server.address();
   const actualPort = typeof addr === 'object' && addr ? addr.port : port;
@@ -1648,10 +1723,12 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
     port: actualPort,
     url: `http://${host}:${actualPort}`,
     orchestrator,
+    remoteGateway,
     close: async () => {
       orchestrator.off('event', onEvent);
       orchestrator.off('research', onResearch);
       orchestrator.off('compute-watch', onComputeWatch);
+      await remoteGateway.stop();
       vpsClaudeLoginManager.closeAll();
       vpsBrowserManager.closeAll();
       orchestrator.computeWatchdog.close();
@@ -1666,8 +1743,15 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
   };
 }
 
-function setCorsHeaders(res: http.ServerResponse): void {
-  res.setHeader('Access-Control-Allow-Origin', '*');
+function setCorsHeaders(req: http.IncomingMessage, res: http.ServerResponse): void {
+  const origin = req.headers.origin;
+  if (origin) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Vary', 'Origin');
+  } else {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+  }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
 }

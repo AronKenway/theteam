@@ -2103,18 +2103,20 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       </div>
 
       {/* Floating Group-Chat Prism Composer */}
-      <div className="relative z-20 px-5 pb-4 pt-2 lg:px-8 xl:px-10">
+      <div className="relative z-20 px-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-2 sm:px-5 sm:pb-4 lg:px-8 xl:px-10">
         <div className="relative mx-auto w-full max-w-[78rem]">
-          {/* Dual Sitting Pixel Mascots */}
-          <PixelMascots
-            visible={showMascots}
-            isBusy={isStreaming}
-            onStartRoundtable={() => onOpenRoundtable(input)}
-            freshHint={mascotFreshHint}
-            onAcceptFreshHint={() => onArmOneShotFresh?.()}
-            onDismissFreshHint={handleDismissFreshHint}
-            eveningNudge={eveningNudge}
-          />
+          {/* Dual Sitting Pixel Mascots (hidden on narrow mobile screens to avoid composer overlap) */}
+          <div className="hidden sm:block">
+            <PixelMascots
+              visible={showMascots}
+              isBusy={isStreaming}
+              onStartRoundtable={() => onOpenRoundtable(input)}
+              freshHint={mascotFreshHint}
+              onAcceptFreshHint={() => onArmOneShotFresh?.()}
+              onDismissFreshHint={handleDismissFreshHint}
+              eveningNudge={eveningNudge}
+            />
+          </div>
 
           {/* Popovers */}
           <ModelPickerPopover

@@ -6,7 +6,7 @@
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://127.0.0.1:1420",
-    "beforeBuildCommand": "node scripts/prepare-release-resources.mjs && pnpm build",
+    "beforeBuildCommand": "pnpm build && node scripts/prepare-release-resources.mjs",
     "frontendDist": "../dist"
   },
   "app": {
@@ -36,7 +36,7 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "bundled/core/*": "core/",
+      "bundled/core/**/*": "core/",
       "bundled/runtime/node.exe": "runtime/node.exe"
     },
     "windows": {

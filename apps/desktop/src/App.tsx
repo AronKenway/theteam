@@ -20,7 +20,9 @@ import {
   Globe,
   Layers,
   Loader2,
+  Menu,
   MessageSquare,
+  MoreHorizontal,
   PanelRight,
   Pencil,
   Pin,
@@ -66,7 +68,14 @@ import type {
   ResearchNodeStatus,
   ResearchUpdatedEvent,
 } from '@theteam/shared';
-import { daemonApi, pickLocalFolder, setWebviewZoom, subscribeEvents } from './lib/api';
+import {
+  daemonApi,
+  isTauriDesktopEnv,
+  pickLocalFolder,
+  setWebviewZoom,
+  subscribeEvents,
+  subscribeRemoteUnauthorized,
+} from './lib/api';
 import { clampEffortForModel, normalizeModelId } from './lib/modelCatalog';
 import { ArtifactPreviewPane } from './components/ArtifactPreviewPane';
 import { AmbientAuraCanvas } from './components/AmbientAuraCanvas';
@@ -74,6 +83,7 @@ import { ClaudeWebImportModal } from './components/ClaudeWebImportModal';
 import { ComputeNodesModal } from './components/ComputeNodesModal';
 import { ContextInspector } from './components/ContextInspector';
 import { AgentAvatar, HeaderQuotaAvatarBar, type MemberConfig } from './components/MemberAvatars';
+import { RemoteAuthGate } from './components/RemoteAuthGate';
 import { RoundtableModal } from './components/RoundtableModal';
 import {
   PRISM_THEMES,
@@ -460,6 +470,71 @@ export function App() {
       return '';
     }
   });
+
+  // Remote browser pairing auth state + mobile responsive layout state
+  const [remoteAuth, setRemoteAuth] = useState<{
+    status: 'checking' | 'locked' | 'ready';
+    mode: 'local' | 'remote';
+    deviceLabel?: string;
+  }>(() =>
+    isTauriDesktopEnv()
+      ? { status: 'ready', mode: 'local' }
+      : { status: 'checking', mode: 'local' },
+  );
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(max-width: 767px)').matches : false,
+  );
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const mq = window.matchMedia('(max-width: 767px)');
+    const onChange = (e: MediaQueryListEvent) => {
+      setIsMobileViewport(e.matches);
+      if (!e.matches) setMobileSidebarOpen(false);
+    };
+    setIsMobileViewport(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  useEffect(() => {
+    if (isTauriDesktopEnv()) return;
+    let cancelled = false;
+    daemonApi
+      .checkRemoteAuth()
+      .then((res) => {
+        if (cancelled) return;
+        if (res.mode === 'remote' && !res.authenticated) {
+          setRemoteAuth({ status: 'locked', mode: 'remote' });
+        } else {
+          setRemoteAuth({ status: 'ready', mode: res.mode, deviceLabel: res.deviceLabel });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          // Dev loopback fallback if daemon is still booting
+          setRemoteAuth({ status: 'ready', mode: 'local' });
+        }
+      });
+    const unsub = subscribeRemoteUnauthorized(() => {
+      setRemoteAuth({ status: 'locked', mode: 'remote' });
+    });
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, []);
+
+  const handleLogoutRemote = useCallback(async () => {
+    try {
+      await daemonApi.logoutRemoteDevice();
+    } catch {
+      // ignore
+    }
+    setSettingsOpen(false);
+    setRemoteAuth({ status: 'locked', mode: 'remote' });
+  }, []);
   const [computePolicy, setComputePolicy] = useState<ComputePolicy>(() => {
     try {
       const saved = localStorage.getItem('myharness.computePolicy');
@@ -855,10 +930,12 @@ export function App() {
   }, [activeWorkspaceId]);
 
   useEffect(() => {
+    if (remoteAuth.status !== 'ready') return;
     void refreshGlobal();
-  }, [refreshGlobal]);
+  }, [refreshGlobal, remoteAuth.status]);
 
   const refreshTodayActivity = useCallback(async () => {
+    if (remoteAuth.status !== 'ready') return;
     const now = new Date();
     setCurrentHour(now.getHours());
     const todayKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
@@ -868,7 +945,7 @@ export function App() {
     } catch {
       // ignore if daemon booting
     }
-  }, []);
+  }, [remoteAuth.status]);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -1069,6 +1146,7 @@ export function App() {
 
   // Live WebSocket subscription
   useEffect(() => {
+    if (remoteAuth.status !== 'ready') return;
     return subscribeEvents(
       (ev: NormalizedEvent) => {
         if (ev.type === 'quota.updated') {
@@ -1338,7 +1416,7 @@ export function App() {
         }
       },
     );
-  }, [activeTaskId, refreshContextPack, refreshGlobal, refreshResearchGraph, refreshWorkspaceData]);
+  }, [activeTaskId, refreshContextPack, refreshGlobal, refreshResearchGraph, refreshWorkspaceData, remoteAuth.status]);
 
   const handlePickFolder = async () => {
     setPickingFolder(true);
@@ -2105,34 +2183,71 @@ export function App() {
     [handleOpenVpsBrowser, refreshGlobal],
   );
 
-  return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-      {/* Left Optical Sidebar (horizontally resizable) */}
-      <aside
-        style={{ width: leftSidebarWidth }}
-        className="relative flex shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]"
-      >
-        <div
-          role="separator"
-          aria-orientation="vertical"
-          title="左右拖动调整侧边栏宽度（双击恢复默认）"
-          onMouseDown={(e) => {
-            e.preventDefault();
-            setResizingPane('left');
-          }}
-          onDoubleClick={() => setLeftSidebarWidth(268)}
-          className={`group/resize absolute -right-1 top-0 z-30 h-full w-2.5 cursor-col-resize select-none ${
-            resizingPane === 'left' ? 'bg-[var(--accent)]/25' : 'hover:bg-[var(--accent)]/15'
-          }`}
-        >
-          <div
-            className={`mx-auto h-full w-[2px] transition-colors ${
-              resizingPane === 'left'
-                ? 'bg-[var(--accent)] shadow-[0_0_8px_var(--accent)]'
-                : 'bg-transparent group-hover/resize:bg-[var(--accent)]/75'
-            }`}
-          />
+  if (remoteAuth.status === 'checking') {
+    return (
+      <div className="flex h-[100dvh] w-screen items-center justify-center bg-[var(--bg-canvas)] text-[var(--text-secondary)]">
+        <div className="flex items-center gap-2 text-xs">
+          <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
+          <span>正在连接奇迹小组安全网关...</span>
         </div>
+      </div>
+    );
+  }
+
+  if (remoteAuth.status === 'locked') {
+    return (
+      <RemoteAuthGate
+        onAuthenticated={(deviceLabel) => {
+          setRemoteAuth({ status: 'ready', mode: 'remote', deviceLabel });
+        }}
+      />
+    );
+  }
+
+  return (
+    <div className="flex h-[100dvh] w-screen overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+      {/* Mobile Sidebar Backdrop */}
+      {isMobileViewport && mobileSidebarOpen && (
+        <div
+          onClick={() => setMobileSidebarOpen(false)}
+          className="fixed inset-0 z-40 bg-black/60 backdrop-blur-xs"
+        />
+      )}
+
+      {/* Left Optical Sidebar (horizontally resizable on desktop, slide-over drawer on mobile) */}
+      <aside
+        style={isMobileViewport ? undefined : { width: leftSidebarWidth }}
+        className={
+          isMobileViewport
+            ? `fixed inset-y-0 left-0 z-50 flex w-[84vw] max-w-[304px] flex-col border-r border-[var(--border-strong)] bg-[var(--bg-sidebar)] shadow-2xl transition-transform duration-200 ${
+                mobileSidebarOpen ? 'translate-x-0' : '-translate-x-full pointer-events-none'
+              }`
+            : 'relative flex shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]'
+        }
+      >
+        {!isMobileViewport && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            title="左右拖动调整侧边栏宽度（双击恢复默认）"
+            onMouseDown={(e) => {
+              e.preventDefault();
+              setResizingPane('left');
+            }}
+            onDoubleClick={() => setLeftSidebarWidth(268)}
+            className={`group/resize absolute -right-1 top-0 z-30 h-full w-2.5 cursor-col-resize select-none ${
+              resizingPane === 'left' ? 'bg-[var(--accent)]/25' : 'hover:bg-[var(--accent)]/15'
+            }`}
+          >
+            <div
+              className={`mx-auto h-full w-[2px] transition-colors ${
+                resizingPane === 'left'
+                  ? 'bg-[var(--accent)] shadow-[0_0_8px_var(--accent)]'
+                  : 'bg-transparent group-hover/resize:bg-[var(--accent)]/75'
+              }`}
+            />
+          </div>
+        )}
         {/* Prism Logo & Daemon Status */}
         <div className="flex items-center justify-between px-4 py-3.5">
           <div className="flex items-center gap-2.5">
@@ -2487,6 +2602,7 @@ export function App() {
                                     setPendingResearchNodeId(null);
                                     setActiveWorkspaceId(ws.id);
                                     setActiveTaskId(t.id);
+                                    if (isMobileViewport) setMobileSidebarOpen(false);
                                   }}
                                   className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                                 >
@@ -2532,6 +2648,27 @@ export function App() {
                                       {formatSidebarTime(t.updatedAt)}
                                     </span>
                                   </span>
+                                )}
+                                {isMobileViewport && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      const rect = e.currentTarget.getBoundingClientRect();
+                                      const x = Math.min(rect.left, window.innerWidth - 228);
+                                      const y = Math.min(rect.bottom + 4, window.innerHeight - 350);
+                                      setTaskContextMenu({
+                                        x: Math.max(8, x),
+                                        y: Math.max(8, y),
+                                        wsId: ws.id,
+                                        task: t,
+                                      });
+                                    }}
+                                    title="对话操作菜单"
+                                    className="shrink-0 rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)]"
+                                  >
+                                    <MoreHorizontal className="h-3.5 w-3.5" />
+                                  </button>
                                 )}
                                 <div className="hidden shrink-0 items-center gap-0.5 group-hover/task:flex">
                                   <button
@@ -2718,6 +2855,7 @@ export function App() {
               setJournalInitialTab('daily');
               setJournalInitialWsId(activeWorkspaceId);
               setJournalModalOpen(true);
+              if (isMobileViewport) setMobileSidebarOpen(false);
             }}
             title="每日工作总结 & 随项目存储的科研实验记录本（支持自定义分组排版与一键导出）"
             className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-xs text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -2743,6 +2881,7 @@ export function App() {
             onClick={() => {
               void refreshTrashedTasks();
               setTrashModalOpen(true);
+              if (isMobileViewport) setMobileSidebarOpen(false);
             }}
             title="查看已删除的对话，支持一键还原或二次确认彻底删除"
             className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-xs text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -2763,6 +2902,7 @@ export function App() {
             onClick={() => {
               setSettingsInitialTab('appearance');
               setSettingsOpen(true);
+              if (isMobileViewport) setMobileSidebarOpen(false);
             }}
             className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-xs text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
@@ -2800,6 +2940,16 @@ export function App() {
               className="relative z-30 flex h-13 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/85 px-3 backdrop-blur-md xl:gap-3 xl:px-4"
             >
               <div className="flex min-w-0 flex-1 items-center gap-2 text-xs">
+                {isMobileViewport && (
+                  <button
+                    type="button"
+                    onClick={() => setMobileSidebarOpen((v) => !v)}
+                    title="打开项目与对话列表"
+                    className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                  >
+                    <Menu className="h-4 w-4" />
+                  </button>
+                )}
                 <span
                   title={activeTask?.title || pendingResearchNode?.title || '奇迹小组 · The Team'}
                   className="truncate text-sm font-semibold text-[var(--text-primary)]"
@@ -3230,33 +3380,49 @@ export function App() {
             )}
           </main>
 
-          {/* Right Collapsible Optical Drawer (horizontally resizable) */}
+          {/* Right Collapsible Optical Drawer (horizontally resizable on desktop, full overlay on mobile) */}
           {rightOpen && activeWorkspace && activeTask && (
             <section
-              style={{ width: rightDrawerWidth }}
-              className="relative shrink-0 border-l border-[var(--border-subtle)] animate-prism-pop"
+              style={isMobileViewport ? undefined : { width: rightDrawerWidth }}
+              className={
+                isMobileViewport
+                  ? 'fixed inset-y-0 right-0 z-50 w-[94vw] max-w-[440px] border-l border-[var(--border-strong)] bg-[var(--bg-sidebar)] shadow-2xl animate-prism-pop'
+                  : 'relative shrink-0 border-l border-[var(--border-subtle)] animate-prism-pop'
+              }
             >
-              <div
-                role="separator"
-                aria-orientation="vertical"
-                title="左右拖动调整右侧栏宽度（双击恢复默认）"
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  setResizingPane('right');
-                }}
-                onDoubleClick={() => setRightDrawerWidth(440)}
-                className={`group/resize-r absolute -left-1 top-0 z-30 h-full w-2.5 cursor-col-resize select-none ${
-                  resizingPane === 'right' ? 'bg-[var(--accent)]/25' : 'hover:bg-[var(--accent)]/15'
-                }`}
-              >
+              {isMobileViewport && (
+                <button
+                  type="button"
+                  onClick={() => setRightOpen(false)}
+                  title="关闭抽屉"
+                  className="absolute right-2.5 top-2.5 z-40 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-popover)] p-1.5 text-[var(--text-secondary)] shadow"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              )}
+              {!isMobileViewport && (
                 <div
-                  className={`mx-auto h-full w-[2px] transition-colors ${
-                    resizingPane === 'right'
-                      ? 'bg-[var(--accent)] shadow-[0_0_8px_var(--accent)]'
-                      : 'bg-transparent group-hover/resize-r:bg-[var(--accent)]/75'
+                  role="separator"
+                  aria-orientation="vertical"
+                  title="左右拖动调整右侧栏宽度（双击恢复默认）"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    setResizingPane('right');
+                  }}
+                  onDoubleClick={() => setRightDrawerWidth(440)}
+                  className={`group/resize-r absolute -left-1 top-0 z-30 h-full w-2.5 cursor-col-resize select-none ${
+                    resizingPane === 'right' ? 'bg-[var(--accent)]/25' : 'hover:bg-[var(--accent)]/15'
                   }`}
-                />
-              </div>
+                >
+                  <div
+                    className={`mx-auto h-full w-[2px] transition-colors ${
+                      resizingPane === 'right'
+                        ? 'bg-[var(--accent)] shadow-[0_0_8px_var(--accent)]'
+                        : 'bg-transparent group-hover/resize-r:bg-[var(--accent)]/75'
+                    }`}
+                  />
+                </div>
+              )}
               {rightTab === 'context' ? (
                 <ContextInspector
                   workspace={activeWorkspace}
@@ -3612,6 +3778,9 @@ export function App() {
         onOpenVpsBrowser={handleOpenVpsBrowser}
         onStartClaudeLogin={handleStartVpsClaudeLogin}
         onRefresh={refreshGlobal}
+        remoteMode={remoteAuth.mode}
+        remoteDeviceLabel={remoteAuth.deviceLabel}
+        onLogoutRemote={handleLogoutRemote}
       />
 
       {/* Embedded Resizable Floating VPS Browser (human-only, SSH-tunneled) */}

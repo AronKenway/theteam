@@ -84,6 +84,14 @@ for (const pyFile of ['remote-relay.py', 'remote-session-host.py', 'remote-brows
   );
 }
 
+// 2.5 Copy built frontend SPA (apps/desktop/dist) into bundled/core/web so the remote LAN/mobile gateway can serve it
+const webDistSrc = path.join(desktopDir, 'dist');
+const webDistDst = path.join(outCoreDir, 'web');
+if (fs.existsSync(path.join(webDistSrc, 'index.html'))) {
+  fs.rmSync(webDistDst, { recursive: true, force: true });
+  fs.cpSync(webDistSrc, webDistDst, { recursive: true });
+}
+
 // 3. Copy portable Node.js runtime into bundled/runtime/node.exe (skip if identical size)
 const nodeSrc = process.execPath;
 const nodeDst = path.join(outRuntimeDir, process.platform === 'win32' ? 'node.exe' : 'node');

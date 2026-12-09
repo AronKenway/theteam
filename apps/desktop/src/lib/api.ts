@@ -26,6 +26,11 @@ import type {
   LabNotebookEntry,
   LabNotebookExportResult,
   ProviderId,
+  RemoteAccessConfig,
+  RemoteAccessStatus,
+  RemoteAuthState,
+  RemoteDeviceSession,
+  RemotePairingCodeInfo,
   ResearchGraph,
   ResearchNode,
   ResearchStage,
@@ -67,24 +72,57 @@ import type {
 const DEFAULT_DAEMON_URL = 'http://127.0.0.1:47821';
 
 let cachedDaemonUrl: string | null = null;
+const unauthorizedListeners = new Set<() => void>();
+
+export function subscribeRemoteUnauthorized(listener: () => void): () => void {
+  unauthorizedListeners.add(listener);
+  return () => unauthorizedListeners.delete(listener);
+}
+
+function notifyRemoteUnauthorized(): void {
+  for (const fn of unauthorizedListeners) {
+    try {
+      fn();
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
+export function isTauriDesktopEnv(): boolean {
+  if (typeof window === 'undefined') return false;
+  return Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
+}
+
+function resolveBrowserOriginDaemonUrl(): string | null {
+  if (typeof window === 'undefined') return null;
+  if (isTauriDesktopEnv()) return null;
+  const { protocol, origin, port } = window.location;
+  // When opened directly in a mobile/remote browser served by the daemon (or reverse proxy / tunnel),
+  // talk to the same origin so cookies & WebSocket work transparently.
+  // Keep loopback 47821 during Vite dev server (:1420).
+  if ((protocol === 'http:' || protocol === 'https:') && port !== '1420') {
+    return origin.replace(/\/+$/, '');
+  }
+  return null;
+}
 
 export function getCachedDaemonUrl(): string {
-  return cachedDaemonUrl ?? DEFAULT_DAEMON_URL;
+  return cachedDaemonUrl ?? resolveBrowserOriginDaemonUrl() ?? DEFAULT_DAEMON_URL;
 }
 
 export async function getDaemonUrl(): Promise<string> {
   if (cachedDaemonUrl) return cachedDaemonUrl;
   try {
-    const win = window as unknown as { __TAURI_INTERNALS__?: unknown };
-    if (win.__TAURI_INTERNALS__) {
+    if (isTauriDesktopEnv()) {
       const { invoke } = await import('@tauri-apps/api/core');
       cachedDaemonUrl = await invoke<string>('get_daemon_url');
       return cachedDaemonUrl;
     }
   } catch {
-    // Fallback to default loopback daemon URL in browser preview
+    // Fallback below
   }
-  cachedDaemonUrl = DEFAULT_DAEMON_URL;
+  cachedDaemonUrl = resolveBrowserOriginDaemonUrl() ?? DEFAULT_DAEMON_URL;
   return cachedDaemonUrl;
 }
 
@@ -175,10 +213,14 @@ export async function pickLocalFolder(): Promise<string | null> {
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const base = await getDaemonUrl();
   const resp = await fetch(`${base}${path}`, {
+    credentials: 'include',
     headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
     ...init,
   });
   const data = await resp.json().catch(() => ({}));
+  if (resp.status === 401 && (data as { error?: string }).error === 'REMOTE_AUTH_REQUIRED') {
+    notifyRemoteUnauthorized();
+  }
   if (!resp.ok) {
     throw new Error((data as { error?: string }).error || `HTTP ${resp.status}`);
   }
@@ -629,6 +671,7 @@ export const daemonApi = {
     const base = await getDaemonUrl();
     const resp = await fetch(`${base}/api/side-ask`, {
       method: 'POST',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(input),
       signal: handlers.signal,
@@ -902,6 +945,40 @@ export const daemonApi = {
       `/api/workspaces/${encodeURIComponent(workspaceId)}/lab-notebook/export`,
       { method: 'POST', body: JSON.stringify(payload) },
     ),
+
+  // Remote / Mobile Multi-Device Gateway & Pairing Auth
+  checkRemoteAuth: () => apiFetch<RemoteAuthState>('/api/remote-auth/me'),
+  pairRemoteDevice: (payload: { pairToken?: string; code?: string; deviceLabel?: string }) =>
+    apiFetch<{ ok: boolean; session: RemoteDeviceSession }>('/api/remote-auth/pair', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  logoutRemoteDevice: () =>
+    apiFetch<{ ok: boolean }>('/api/remote-auth/logout', { method: 'POST', body: JSON.stringify({}) }),
+  getRemoteAccessStatus: (preferredHost?: string) =>
+    apiFetch<{ status: RemoteAccessStatus }>(
+      `/api/remote-access/status${preferredHost ? `?host=${encodeURIComponent(preferredHost)}` : ''}`,
+    ),
+  updateRemoteAccessConfig: (patch: Partial<RemoteAccessConfig>) =>
+    apiFetch<{ status: RemoteAccessStatus }>('/api/remote-access/config', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+  generateRemotePairingCode: () =>
+    apiFetch<{ pairingCode: RemotePairingCodeInfo; status: RemoteAccessStatus }>(
+      '/api/remote-access/pairing-code',
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+  rotateRemoteAccessSecret: () =>
+    apiFetch<{ status: RemoteAccessStatus }>('/api/remote-access/rotate', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  revokeRemoteDeviceSession: (sessionId: string) =>
+    apiFetch<{ status: RemoteAccessStatus }>(
+      `/api/remote-access/sessions/${encodeURIComponent(sessionId)}`,
+      { method: 'DELETE' },
+    ),
 };
 
 export function subscribeEvents(
@@ -950,9 +1027,13 @@ export function subscribeEvents(
           // ignore malformed messages
         }
       };
-      socket.onclose = () => {
+      socket.onclose = (ev) => {
         if (ws === socket) ws = null;
         onStatus?.(false);
+        if (ev.code === 4401) {
+          notifyRemoteUnauthorized();
+          return;
+        }
         if (!closed) {
           retryTimer = setTimeout(() => void connect(), 2000);
         }

@@ -1586,6 +1586,171 @@ export class HarnessStore {
     return next;
   }
 
+  // ---- Remote / Mobile Multi-Device Gateway State ----
+
+  private writeRemoteAccessState(state: {
+    enabled: boolean;
+    port: number;
+    customPublicUrl?: string;
+    secretKey: string;
+    sessions: import('@theteam/shared').RemoteDeviceSession[];
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO app_settings (key, value_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           value_json = excluded.value_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run('remote_access_state', JSON.stringify(state), new Date().toISOString());
+  }
+
+  getRemoteAccessState(): {
+    enabled: boolean;
+    port: number;
+    customPublicUrl?: string;
+    secretKey: string;
+    sessions: import('@theteam/shared').RemoteDeviceSession[];
+  } {
+    const row = this.db
+      .prepare('SELECT value_json FROM app_settings WHERE key = ?')
+      .get('remote_access_state') as { value_json: string } | undefined;
+    const cutoffMs = Date.now() - 30 * 24 * 3600 * 1000;
+    if (row) {
+      try {
+        const parsed = JSON.parse(row.value_json) as Partial<{
+          enabled: boolean;
+          port: number;
+          customPublicUrl?: string;
+          secretKey: string;
+          sessions: import('@theteam/shared').RemoteDeviceSession[];
+        }>;
+        const secretKey =
+          typeof parsed.secretKey === 'string' && parsed.secretKey.length >= 32
+            ? parsed.secretKey
+            : randomBytes(32).toString('hex');
+        const portNum = Number(parsed.port);
+        const port =
+          Number.isInteger(portNum) && portNum >= 1024 && portNum <= 65535 && portNum !== 47821
+            ? portNum
+            : 47822;
+        const sessions = Array.isArray(parsed.sessions)
+          ? parsed.sessions
+              .filter(
+                (s) =>
+                  s &&
+                  typeof s.id === 'string' &&
+                  Date.parse(s.lastSeenAt || s.createdAt || '') >= cutoffMs,
+              )
+              .slice(0, 20)
+          : [];
+        return {
+          enabled: Boolean(parsed.enabled),
+          port,
+          customPublicUrl:
+            typeof parsed.customPublicUrl === 'string' && parsed.customPublicUrl.trim()
+              ? parsed.customPublicUrl.trim().replace(/\/+$/, '')
+              : undefined,
+          secretKey,
+          sessions,
+        };
+      } catch {
+        // fall through to fresh defaults
+      }
+    }
+    const fresh = {
+      enabled: false,
+      port: 47822,
+      customPublicUrl: undefined,
+      secretKey: randomBytes(32).toString('hex'),
+      sessions: [] as import('@theteam/shared').RemoteDeviceSession[],
+    };
+    this.writeRemoteAccessState(fresh);
+    return fresh;
+  }
+
+  saveRemoteAccessConfig(
+    patch: Partial<import('@theteam/shared').RemoteAccessConfig>,
+  ): ReturnType<HarnessStore['getRemoteAccessState']> {
+    const cur = this.getRemoteAccessState();
+    let nextPort = cur.port;
+    if (patch.port !== undefined) {
+      const n = Number(patch.port);
+      if (!Number.isInteger(n) || n < 1024 || n > 65535) {
+        throw new Error('远程访问端口必须在 1024 ~ 65535 之间');
+      }
+      if (n === 47821) {
+        throw new Error('端口 47821 为本机桌面端专用，请使用其他端口（例如默认 47822）');
+      }
+      nextPort = n;
+    }
+    let nextPublicUrl = cur.customPublicUrl;
+    if (patch.customPublicUrl !== undefined) {
+      const cleaned = patch.customPublicUrl.trim().replace(/\/+$/, '');
+      if (!cleaned) {
+        nextPublicUrl = undefined;
+      } else if (!/^https?:\/\/[^\s]+$/i.test(cleaned)) {
+        throw new Error('自定义公网地址需以 http:// 或 https:// 开头');
+      } else {
+        nextPublicUrl = cleaned;
+      }
+    }
+    const next = {
+      ...cur,
+      enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : cur.enabled,
+      port: nextPort,
+      customPublicUrl: nextPublicUrl,
+    };
+    this.writeRemoteAccessState(next);
+    return next;
+  }
+
+  rotateRemoteAccessSecret(): ReturnType<HarnessStore['getRemoteAccessState']> {
+    const cur = this.getRemoteAccessState();
+    const next = {
+      ...cur,
+      secretKey: randomBytes(32).toString('hex'),
+      sessions: [],
+    };
+    this.writeRemoteAccessState(next);
+    return next;
+  }
+
+  addRemoteSession(
+    session: import('@theteam/shared').RemoteDeviceSession,
+  ): ReturnType<HarnessStore['getRemoteAccessState']> {
+    const cur = this.getRemoteAccessState();
+    const nextSessions = [
+      session,
+      ...cur.sessions.filter((s) => s.id !== session.id),
+    ].slice(0, 20);
+    const next = { ...cur, sessions: nextSessions };
+    this.writeRemoteAccessState(next);
+    return next;
+  }
+
+  touchRemoteSession(sessionId: string): void {
+    const cur = this.getRemoteAccessState();
+    const idx = cur.sessions.findIndex((s) => s.id === sessionId);
+    if (idx === -1) return;
+    const target = cur.sessions[idx];
+    // Avoid excessive disk writes: touch at most once every 5 minutes
+    if (Date.now() - Date.parse(target.lastSeenAt || target.createdAt) < 5 * 60 * 1000) return;
+    const nextSessions = cur.sessions.map((s) =>
+      s.id === sessionId ? { ...s, lastSeenAt: new Date().toISOString() } : s,
+    );
+    this.writeRemoteAccessState({ ...cur, sessions: nextSessions });
+  }
+
+  deleteRemoteSession(sessionId: string): boolean {
+    const cur = this.getRemoteAccessState();
+    const nextSessions = cur.sessions.filter((s) => s.id !== sessionId);
+    if (nextSessions.length === cur.sessions.length) return false;
+    this.writeRemoteAccessState({ ...cur, sessions: nextSessions });
+    return true;
+  }
+
   // ---- Runs & Events ----
 
   createRunRecord(rec: RunRecord): void {
