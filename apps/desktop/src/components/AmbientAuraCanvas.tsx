@@ -43,9 +43,13 @@ const THEME_ORBS: Record<
  */
 export const AmbientAuraCanvas: React.FC<AmbientAuraCanvasProps> = ({ theme, isBusy, enabled }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const shouldRender =
+    enabled &&
+    (typeof window === 'undefined' ||
+      (window.innerWidth >= 768 && !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches));
 
   useEffect(() => {
-    if (!enabled) return;
+    if (!shouldRender) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
@@ -97,15 +101,15 @@ export const AmbientAuraCanvas: React.FC<AmbientAuraCanvasProps> = ({ theme, isB
 
     raf = requestAnimationFrame(draw);
     return () => cancelAnimationFrame(raf);
-  }, [theme, isBusy, enabled]);
+  }, [theme, isBusy, shouldRender]);
 
-  if (!enabled) return null;
+  if (!shouldRender) return null;
 
   return (
     <canvas
       ref={canvasRef}
       aria-hidden="true"
-      className="pointer-events-none absolute inset-x-0 bottom-0 z-0 h-[44%] w-full opacity-95 blur-2xl"
+      className="pointer-events-none hidden sm:block absolute inset-x-0 bottom-0 z-0 h-[44%] w-full opacity-95 blur-2xl"
     />
   );
 };

@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Duplex } from 'node:stream';
+import zlib from 'node:zlib';
 import type { WebSocket } from 'ws';
 import type {
   RemoteAccessConfig,
@@ -49,6 +50,17 @@ const STATIC_MIME: Record<string, string> = {
   '.ttf': 'font/ttf',
   '.map': 'application/json; charset=utf-8',
 };
+
+const COMPRESSIBLE_STATIC_EXTS = new Set([
+  '.html',
+  '.js',
+  '.mjs',
+  '.css',
+  '.json',
+  '.webmanifest',
+  '.svg',
+  '.map',
+]);
 
 export function resolveWebDistDir(): string | null {
   const candidates: string[] = [];
@@ -171,6 +183,10 @@ function safeHexEqual(a: string, b: string): boolean {
 }
 
 export function extractClientIp(req: http.IncomingMessage): string {
+  const cfIp = req.headers['cf-connecting-ip'];
+  if (typeof cfIp === 'string' && cfIp.trim()) {
+    return cfIp.trim();
+  }
   const xff = req.headers['x-forwarded-for'];
   if (typeof xff === 'string' && xff.trim()) {
     return xff.split(',')[0].trim();
@@ -187,6 +203,7 @@ export class RemoteGatewayManager {
   private readonly failedAttemptsByIp = new Map<string, number[]>();
   private readonly remoteSocketsBySession = new Map<string, Set<WebSocket>>();
   private readonly webDistDirOverride?: string | null;
+  private readonly staticGzipCache = new Map<string, { mtimeMs: number; size: number; gz: Buffer }>();
 
   // Supervised reverse SSH tunnel (e.g. campus fixed-IP NAS 10.101.8.6:47822 or VPS)
   private relayProc: ChildProcess | null = null;
@@ -871,7 +888,7 @@ export class RemoteGatewayManager {
         sendJson(res, 405, { error: 'Method not allowed' });
         return;
       }
-      this.serveStaticWebAsset(pathname, res);
+      this.serveStaticWebAsset(pathname, req, res);
       return;
     }
 
@@ -892,7 +909,11 @@ export class RemoteGatewayManager {
     }
   }
 
-  private serveStaticWebAsset(pathname: string, res: http.ServerResponse): void {
+  private serveStaticWebAsset(
+    pathname: string,
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): void {
     const webDir = this.getWebDistDir();
     if (!webDir) {
       res.writeHead(503, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -936,14 +957,51 @@ export class RemoteGatewayManager {
       isIndexFallback = true;
     }
 
+    const stat = fs.statSync(candidate);
     const ext = path.extname(candidate).toLowerCase();
     const mime = STATIC_MIME[ext] ?? 'application/octet-stream';
     const isImmutable = !isIndexFallback && rel.startsWith('assets/');
+    const cacheControl = isImmutable ? 'public, max-age=31536000, immutable' : 'no-cache';
+    const isHead = req.method === 'HEAD';
+    const acceptsGzip = /\bgzip\b/i.test(String(req.headers['accept-encoding'] ?? ''));
+
+    if (acceptsGzip && COMPRESSIBLE_STATIC_EXTS.has(ext) && stat.size >= 1024) {
+      let cached = this.staticGzipCache.get(candidate);
+      if (!cached || cached.mtimeMs !== stat.mtimeMs || cached.size !== stat.size) {
+        const raw = fs.readFileSync(candidate);
+        const gz = zlib.gzipSync(raw, { level: 6 });
+        if (this.staticGzipCache.size >= 64) {
+          const oldest = this.staticGzipCache.keys().next().value;
+          if (oldest) this.staticGzipCache.delete(oldest);
+        }
+        cached = { mtimeMs: stat.mtimeMs, size: stat.size, gz };
+        this.staticGzipCache.set(candidate, cached);
+      }
+      res.writeHead(200, {
+        'Content-Type': mime,
+        'Content-Encoding': 'gzip',
+        'Content-Length': cached.gz.length,
+        'Cache-Control': cacheControl,
+        Vary: 'Accept-Encoding',
+      });
+      if (isHead) {
+        res.end();
+      } else {
+        res.end(cached.gz);
+      }
+      return;
+    }
+
     res.writeHead(200, {
       'Content-Type': mime,
-      'Cache-Control': isImmutable ? 'public, max-age=31536000, immutable' : 'no-cache',
+      'Content-Length': stat.size,
+      'Cache-Control': cacheControl,
     });
-    fs.createReadStream(candidate).pipe(res);
+    if (isHead) {
+      res.end();
+    } else {
+      fs.createReadStream(candidate).pipe(res);
+    }
   }
 }
 

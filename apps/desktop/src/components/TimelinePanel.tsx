@@ -613,7 +613,7 @@ const RunBubbleRow = memo(function RunBubbleRow({
   };
 
   return (
-    <div className="space-y-4">
+    <div className="prism-turn-row space-y-4">
       {systemBanner ? (
         <div className="flex flex-col items-center gap-1.5 py-1">
           <div className="inline-flex flex-wrap items-center justify-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-card)]/90 px-3 py-1 text-[11px] text-[var(--text-secondary)]">

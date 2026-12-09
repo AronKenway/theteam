@@ -44,7 +44,7 @@ describe('Remote / Mobile Multi-Device Authenticated Gateway', () => {
     const webDir = makeTempDir('theteam-remote-web-');
     fs.writeFileSync(path.join(webDir, 'index.html'), '<!doctype html><title>TheTeamSPA</title>');
     fs.mkdirSync(path.join(webDir, 'assets'), { recursive: true });
-    fs.writeFileSync(path.join(webDir, 'assets', 'app.js'), 'console.log("ok");');
+    fs.writeFileSync(path.join(webDir, 'assets', 'app.js'), 'console.log("ok");\n'.repeat(120));
 
     const store = new HarnessStore(dataDir);
     const orch = new HarnessOrchestrator(store);
@@ -84,9 +84,13 @@ describe('Remote / Mobile Multi-Device Authenticated Gateway', () => {
     expect(htmlRes.status).toBe(200);
     expect(await htmlRes.text()).toContain('TheTeamSPA');
 
-    const assetRes = await fetch(`${remoteBase}/assets/app.js`);
+    const assetRes = await fetch(`${remoteBase}/assets/app.js`, {
+      headers: { 'Accept-Encoding': 'gzip' },
+    });
     expect(assetRes.status).toBe(200);
     expect(assetRes.headers.get('cache-control')).toContain('immutable');
+    expect(assetRes.headers.get('content-encoding')).toBe('gzip');
+    expect(await assetRes.text()).toContain('console.log("ok")');
 
     const unauthMe = await fetch(`${remoteBase}/api/remote-auth/me`).then((r) => r.json());
     expect(unauthMe).toEqual({ authenticated: false, mode: 'remote' });

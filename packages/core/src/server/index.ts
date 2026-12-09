@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import zlib from 'node:zlib';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type {
   AttachmentItem,
@@ -232,6 +233,8 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
     res: http.ServerResponse,
     opts: { isRemote: boolean },
   ) => {
+    const sendJson = (targetRes: http.ServerResponse, status: number, data: unknown) =>
+      sendJsonMaybeGzip(req, targetRes, status, data, opts.isRemote);
     if (!opts.isRemote) {
       setCorsHeaders(req, res);
     }
@@ -1839,9 +1842,31 @@ function setCorsHeaders(req: http.IncomingMessage, res: http.ServerResponse): vo
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
 }
 
-function sendJson(res: http.ServerResponse, status: number, data: unknown): void {
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
-  res.end(JSON.stringify(data));
+function sendJsonMaybeGzip(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  status: number,
+  data: unknown,
+  compress: boolean,
+): void {
+  const buf = Buffer.from(JSON.stringify(data), 'utf8');
+  const acceptEncoding = String(req.headers['accept-encoding'] ?? '');
+  if (compress && buf.length >= 1024 && /\bgzip\b/i.test(acceptEncoding)) {
+    const gz = zlib.gzipSync(buf, { level: 6 });
+    res.writeHead(status, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Encoding': 'gzip',
+      'Content-Length': gz.length,
+      Vary: 'Accept-Encoding',
+    });
+    res.end(gz);
+    return;
+  }
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': buf.length,
+  });
+  res.end(buf);
 }
 
 async function readJsonBody<T>(req: http.IncomingMessage): Promise<T> {
