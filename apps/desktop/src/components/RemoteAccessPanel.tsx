@@ -319,7 +319,7 @@ export const RemoteAccessPanel: React.FC<RemoteAccessPanelProps> = ({
 
         {status && !status.webDistAvailable && (
           <div className="mt-3 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
-            提示：未检测到静态前端包（开发模式下请先运行一次 <code className="font-mono">pnpm --filter @theteam/desktop build</code>）。
+            提示：当前安装包缺少手机端静态网页目录（<code className="font-mono">core/web/index.html</code>），请更新到最新安装包版本即可恢复（开发者模式下请运行 <code className="font-mono">pnpm --filter @theteam/desktop build</code>）。
           </div>
         )}
       </div>

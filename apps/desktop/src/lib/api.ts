@@ -213,7 +213,7 @@ export async function pickLocalFolder(): Promise<string | null> {
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const base = await getDaemonUrl();
   const resp = await fetch(`${base}${path}`, {
-    credentials: 'include',
+    ...(isTauriDesktopEnv() ? {} : { credentials: 'include' as const }),
     headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
     ...init,
   });
