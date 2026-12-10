@@ -22,7 +22,7 @@ export interface ResearchNodeEditorProps {
   onGraphChanged?: () => Promise<void> | void;
 }
 
-type Field = 'title' | 'stageId' | 'cardMd' | 'metrics' | 'rejectReason' | 'rejectEvidence' | 'reconsiderWhen';
+type Field = 'title' | 'summary' | 'stageId' | 'cardMd' | 'metrics' | 'rejectReason' | 'rejectEvidence' | 'reconsiderWhen';
 
 function parseMetrics(text: string): Record<string, string | number | boolean> {
   const metrics: Record<string, string | number | boolean> = {};
@@ -60,6 +60,7 @@ export const ResearchNodeEditor: React.FC<ResearchNodeEditorProps> = ({
 }) => {
   const sourceNode = mode.type === 'edit' ? graph.nodes.find((node) => node.id === mode.nodeId) : undefined;
   const [title, setTitle] = useState(sourceNode?.title ?? '');
+  const [summary, setSummary] = useState(sourceNode?.summary ?? '');
   const [stageId, setStageId] = useState<string | null>(sourceNode?.stageId ?? (mode.type === 'create' ? mode.stageId ?? null : null));
   const [cardMd, setCardMd] = useState(sourceNode?.cardMd ?? '');
   const [metrics, setMetrics] = useState(metricsText(sourceNode?.metrics ?? {}));
@@ -81,6 +82,7 @@ export const ResearchNodeEditor: React.FC<ResearchNodeEditorProps> = ({
     }
     sourceIdentity.current = sourceNode;
     if (!dirty.has('title')) setTitle(sourceNode.title);
+    if (!dirty.has('summary')) setSummary(sourceNode.summary ?? '');
     if (!dirty.has('stageId')) setStageId(sourceNode.stageId ?? null);
     if (!dirty.has('cardMd')) setCardMd(sourceNode.cardMd);
     if (!dirty.has('metrics')) setMetrics(metricsText(sourceNode.metrics));
@@ -115,6 +117,7 @@ export const ResearchNodeEditor: React.FC<ResearchNodeEditorProps> = ({
       if (mode.type === 'create') {
         const created = await daemonApi.createResearchNode(workspaceId, {
           title: title.trim(),
+          summary: summary.trim(),
           stageId,
           parentIds: mode.parentIds,
           cardMd,
@@ -128,6 +131,7 @@ export const ResearchNodeEditor: React.FC<ResearchNodeEditorProps> = ({
       }
       const patch: UpdateResearchNodeInput = {
         title: title.trim(),
+        summary: summary.trim(),
         stageId,
         cardMd,
         metrics: parsedMetrics,
@@ -138,6 +142,7 @@ export const ResearchNodeEditor: React.FC<ResearchNodeEditorProps> = ({
       const saved = (await daemonApi.updateResearchNode(mode.nodeId, patch)).node;
       savedSnapshot.current = saved;
       setTitle(saved.title);
+      setSummary(saved.summary ?? '');
       setStageId(saved.stageId ?? null);
       setCardMd(saved.cardMd);
       setMetrics(metricsText(saved.metrics));
@@ -227,8 +232,11 @@ export const ResearchNodeEditor: React.FC<ResearchNodeEditorProps> = ({
         </div>
         {error && <div className="mb-3 rounded-lg border border-red-400/40 bg-red-500/10 px-3 py-2 text-sm text-red-300">{error}</div>}
         <div className="grid gap-3 sm:grid-cols-2">
-          <label className="sm:col-span-2 text-sm">标题
-            <input autoFocus value={title} onChange={(event) => { setTitle(event.target.value); markDirty('title'); }} onKeyDown={handleKeyDown} className="mt-1 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-input)] px-3 py-2" />
+          <label className="sm:col-span-2 text-sm">人话短标题 <span className="text-xs text-[var(--text-muted)]">（建议 4～10 字，扫一眼知道在干嘛）</span>
+            <input autoFocus value={title} onChange={(event) => { setTitle(event.target.value); markDirty('title'); }} onKeyDown={handleKeyDown} placeholder="如：居中窗口选型、双色测温方案、三工况验收" className="mt-1 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-input)] px-3 py-2" />
+          </label>
+          <label className="sm:col-span-2 text-sm">一句话进展 / 结论 <span className="text-xs text-[var(--text-muted)]">（≤ 28 字，直接显示在流程图卡片上）</span>
+            <input value={summary} onChange={(event) => { setSummary(event.target.value); markDirty('summary'); }} placeholder="如：先定视域再解盲区，SSIM 提升至 0.66" className="mt-1 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-input)] px-3 py-2" />
           </label>
           <label className="text-sm">阶段
             <select value={stageId ?? ''} onChange={(event) => { setStageId(event.target.value || null); markDirty('stageId'); }} className="mt-1 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-input)] px-3 py-2">

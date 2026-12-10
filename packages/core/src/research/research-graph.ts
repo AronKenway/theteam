@@ -9,7 +9,10 @@ import type { ResearchEdge, ResearchNode, ResearchNodeStatus, ResearchStage } fr
  * destroys provider prompt-cache hits for everything after it.
  */
 
-export const DEFAULT_RESEARCH_STAGES = ['数据获取', '正问题模型', '反问题重建', '数据输出与验证'];
+/** Universal starter stages (freely editable or replaced dynamically by AI Auto-Organize). */
+export const DEFAULT_RESEARCH_STAGES = ['问题与调研', '方案设计', '核心实现', '验证与结论'];
+
+export const RESEARCH_STAGE_PALETTE = ['#38BDF8', '#A78BFA', '#34D399', '#FBBF24', '#F472B6', '#60A5FA'];
 
 export const PITFALL_FULL_LIMIT = 5;
 export const PITFALL_TOKEN_BUDGET = 800;

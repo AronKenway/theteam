@@ -4,7 +4,14 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ContextEngine } from '../src/context/context-engine.js';
 import { ancestorsTopo, indexGraph, pathPitfalls, wouldCreateCycle } from '../src/research/research-graph.js';
-import { parseResearchDraft, RESEARCH_DRAFT_END, RESEARCH_DRAFT_START } from '../src/runtime/orchestrator.js';
+import {
+  parseResearchDraft,
+  parseResearchOrganizeProposal,
+  RESEARCH_DRAFT_END,
+  RESEARCH_DRAFT_START,
+  RESEARCH_ORGANIZE_END,
+  RESEARCH_ORGANIZE_START,
+} from '../src/runtime/orchestrator.js';
 import { HarnessStore } from '../src/storage/workspace-store.js';
 
 const tempDirs: string[] = [];
@@ -214,5 +221,87 @@ describe('research DAG', () => {
     expect(parsed.reconsiderWhen).toBe('噪声<1%');
     expect(parsed.metrics).toEqual({ rmse: 0.03 });
     expect(parseResearchDraft('nothing')).toBeNull();
+  });
+
+  it('parses and transactionally applies AI organize proposals without losing existing cardMd or creating cycles', () => {
+    const { store, ws } = setup();
+    store.setResearchEnabled(ws.id, true);
+    const initialStages = store.listResearchStages(ws.id);
+    const oldNode = store.createResearchNode(ws.id, {
+      title: '旧数据资产 forward_data.mat (AMN1 追数值、AMN2 反演对照)',
+      stageId: initialStages[0].id,
+      status: 'verified',
+      cardMd: '保留原始参数：网格 20x20，含壁面反射。',
+    });
+
+    const graphBefore = store.getResearchGraph(ws.id);
+    const rawAi = [
+      '说明文字',
+      RESEARCH_ORGANIZE_START,
+      JSON.stringify({
+        rationale: '按光学诊断实际脉络重分阶段并精简人话标题',
+        stages: [
+          { id: initialStages[0].id, title: '实验基线', orderIndex: 0, action: 'rename' },
+          { title: '窗口设计', orderIndex: 1, action: 'create' },
+        ],
+        nodes: [
+          {
+            id: oldNode.id,
+            refKey: oldNode.id,
+            action: 'update',
+            title: '旧版仿真基线',
+            summary: '20x20 网格含壁面反射基准数据',
+            stageTitle: '实验基线',
+            status: 'verified',
+          },
+          {
+            refKey: 'n-win',
+            action: 'create',
+            title: '居中窗口选型',
+            summary: '对比 60x90 与 60x120 隐藏火焰可辨识度',
+            stageTitle: '窗口设计',
+            status: 'active',
+            parentRefs: [oldNode.id],
+            cardMd: '正在对比 33 组窗口工况。',
+            metrics: { cases: 33 },
+          },
+        ],
+        edges: [
+          // Attempted cycle back from child to parent must be silently skipped
+          { fromRef: 'n-win', toRef: oldNode.id },
+        ],
+      }),
+      RESEARCH_ORGANIZE_END,
+    ].join('\n');
+
+    const proposal = parseResearchOrganizeProposal(rawAi, graphBefore, {
+      workspaceId: ws.id,
+      mode: 'auto',
+      provider: 'gemini-local',
+      model: 'gemini-4-hydrogen',
+    })!;
+    expect(proposal).not.toBeNull();
+    expect(proposal.stages).toHaveLength(2);
+    expect(proposal.stages[0].action).toBe('rename');
+    expect(proposal.nodes[0].previousTitle).toContain('forward_data.mat');
+
+    const after = store.applyResearchProposal(ws.id, proposal);
+    const updatedOld = after.nodes.find((n) => n.id === oldNode.id)!;
+    expect(updatedOld.title).toBe('旧版仿真基线');
+    expect(updatedOld.summary).toBe('20x20 网格含壁面反射基准数据');
+    // Original detailed cardMd + original long title preserved safely!
+    expect(updatedOld.cardMd).toContain('保留原始参数：网格 20x20');
+    expect(updatedOld.cardMd).toContain('forward_data.mat');
+
+    const createdNew = after.nodes.find((n) => n.title === '居中窗口选型')!;
+    expect(createdNew.summary).toBe('对比 60x90 与 60x120 隐藏火焰可辨识度');
+    expect(createdNew.metrics).toEqual({ cases: 33 });
+    expect(after.edges).toEqual([{ workspaceId: ws.id, fromId: oldNode.id, toId: createdNew.id }]);
+
+    // Stage reordering works cleanly
+    const reordered = store.reorderResearchStages(ws.id, [after.stages[1].id, after.stages[0].id]);
+    expect(reordered[0].id).toBe(after.stages[1].id);
+    expect(reordered[0].orderIndex).toBe(0);
+    expect(reordered[1].orderIndex).toBe(1);
   });
 });

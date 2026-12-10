@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ResearchGraph, ResearchNode, ResearchStage } from '@theteam/shared';
-import { computeContextScope, layoutResearchGraph } from './research-layout';
+import { computeContextScope, deriveNodeSummary, layoutResearchFlowchart, layoutResearchGraph } from './research-layout';
 
 const stages: ResearchStage[] = [
   { id: 's1', workspaceId: 'w', title: '阶段一', orderIndex: 0 },
@@ -94,6 +94,51 @@ describe('research layout', () => {
       ancestorIds: [],
       pitfallIds: [],
     });
+  });
+
+  it('produces pixel-exact flowchart layout with barycenter alignment, mainline detection, and collapsed pitfalls', () => {
+    const g = graph(
+      [
+        node('r1', '2026-01-01T00:00:00.000Z', 's1', 'verified'),
+        node('r2', '2026-01-01T00:00:01.000Z', 's1', 'verified'),
+        node('dead1', '2026-01-01T00:00:02.000Z', 's1', 'rejected'),
+        node('c2', '2026-01-01T00:00:03.000Z', 's2', 'active'),
+      ],
+      [
+        ['r1', 'dead1'],
+        ['r2', 'c2'],
+      ],
+    );
+    const collapsed = layoutResearchFlowchart(g, { collapseRejected: true });
+    // Empty unassigned column is omitted when all visible nodes have stages
+    expect(collapsed.columns).toHaveLength(2);
+    expect(collapsed.hiddenRejectedCount).toBe(1);
+    const r1Placed = collapsed.nodes.find((n) => n.id === 'r1')!;
+    const r2Placed = collapsed.nodes.find((n) => n.id === 'r2')!;
+    const c2Placed = collapsed.nodes.find((n) => n.id === 'c2')!;
+    expect(r1Placed.collapsedPitfalls.map((p) => p.id)).toEqual(['dead1']);
+    // Child c2 aligns horizontally with its parent r2 in the previous column
+    expect(c2Placed.y).toBe(r2Placed.y);
+    // Active frontier & its ancestors are marked as mainline
+    expect(collapsed.mainlineNodeIds.has('c2')).toBe(true);
+    expect(collapsed.mainlineNodeIds.has('r2')).toBe(true);
+    expect(collapsed.mainlineNodeIds.has('r1')).toBe(false);
+    // Edge anchors attach directly to exact card edges
+    expect(collapsed.edges).toHaveLength(1);
+    expect(collapsed.edges[0].fromX).toBe(r2Placed.x + r2Placed.width);
+    expect(collapsed.edges[0].toX).toBe(c2Placed.x - 3);
+
+    // Expanding parent pitfalls reveals dead1 again
+    const expanded = layoutResearchFlowchart(g, {
+      collapseRejected: true,
+      expandedPitfallParents: new Set(['r1']),
+    });
+    expect(expanded.hiddenRejectedCount).toBe(0);
+    expect(expanded.nodes.some((n) => n.id === 'dead1')).toBe(true);
+
+    // deriveNodeSummary skips generic headings and extracts substantive text
+    const nWithCard = { ...node('x', '2026-01-01T00:00:00.000Z', 's1'), cardMd: '## 结论\n- **SSIM** 提升至 0.66' };
+    expect(deriveNodeSummary(nWithCard)).toBe('SSIM 提升至 0.66');
   });
 });
 

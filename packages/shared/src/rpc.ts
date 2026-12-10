@@ -128,6 +128,7 @@ export interface ImportVpsSessionInput {
 
 export interface CreateResearchNodeInput {
   title: string;
+  summary?: string;
   stageId?: string | null;
   parentIds?: string[];
   status?: import('./types.js').ResearchNodeStatus;
@@ -136,6 +137,7 @@ export interface CreateResearchNodeInput {
 
 export interface UpdateResearchNodeInput {
   title?: string;
+  summary?: string;
   stageId?: string | null;
   status?: import('./types.js').ResearchNodeStatus;
   cardMd?: string;

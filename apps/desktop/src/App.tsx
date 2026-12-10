@@ -66,6 +66,7 @@ import type {
   ResearchGraph,
   ResearchNode,
   ResearchNodeStatus,
+  ResearchOrganizeMode,
   ResearchUpdatedEvent,
 } from '@theteam/shared';
 import {
@@ -104,6 +105,7 @@ import {
   ResearchSidebarTree,
 } from './components/ResearchTree';
 import { ResearchNodeEditor, type ResearchNodeEditorMode } from './components/ResearchNodeEditor';
+import { ResearchOrganizeModal } from './components/ResearchOrganizeModal';
 
 type RightTab = 'context' | 'artifacts';
 
@@ -348,6 +350,12 @@ export function App() {
   const [researchCanvasOpen, setResearchCanvasOpen] = useState(false);
   const [researchNodeMenu, setResearchNodeMenu] = useState<{ x: number; y: number; node: ResearchNode } | null>(null);
   const [researchNodeEditor, setResearchNodeEditor] = useState<{ workspaceId: string; mode: ResearchNodeEditorMode } | null>(null);
+  const [researchOrganizeModal, setResearchOrganizeModal] = useState<{
+    workspaceId: string;
+    mode?: ResearchOrganizeMode;
+    taskId?: string | null;
+    autoRun?: boolean;
+  } | null>(null);
   const [workspaceContextMenu, setWorkspaceContextMenu] = useState<{
     x: number;
     y: number;
@@ -2759,6 +2767,13 @@ export function App() {
                                 setResearchNodeMenu({ x: event.clientX, y: event.clientY, node })
                               }
                               onDisableResearch={() => void handleToggleResearchMode(ws, false)}
+                              onOpenOrganize={(mode) =>
+                                setResearchOrganizeModal({
+                                  workspaceId: ws.id,
+                                  mode,
+                                  taskId: isCurrentWs ? activeTask?.id ?? null : null,
+                                })
+                              }
                             />
                           ) : activeList.length === 0 && archivedList.length === 0 ? (
                             <button
@@ -3376,6 +3391,49 @@ export function App() {
                 onNodeMenu={(node, event) =>
                   setResearchNodeMenu({ x: event.clientX, y: event.clientY, node })
                 }
+                onCreateNode={
+                  activeWorkspace
+                    ? (stageId) =>
+                        setResearchNodeEditor({
+                          workspaceId: activeWorkspace.id,
+                          mode: { type: 'create', parentIds: [], stageId: stageId ?? null },
+                        })
+                    : undefined
+                }
+                onEditNode={(node) =>
+                  setResearchNodeEditor({
+                    workspaceId: node.workspaceId,
+                    mode: { type: 'edit', nodeId: node.id },
+                  })
+                }
+                onForkNode={(node) =>
+                  setResearchNodeEditor({
+                    workspaceId: node.workspaceId,
+                    mode: {
+                      type: 'create',
+                      parentIds: [node.id],
+                      stageId: node.stageId ?? null,
+                    },
+                  })
+                }
+                onSetNodeStatus={(node, status) => void handleSetResearchNodeStatus(node, status)}
+                onRejectNode={(node) => void handleRejectResearchNode(node)}
+                onPublishNode={(node) => void handlePublishResearchCard(node)}
+                onOpenOrganize={
+                  activeWorkspace
+                    ? (mode) =>
+                        setResearchOrganizeModal({
+                          workspaceId: activeWorkspace.id,
+                          mode,
+                          taskId: activeTask?.id ?? null,
+                        })
+                    : undefined
+                }
+                onGraphChanged={async () => {
+                  if (activeWorkspace) {
+                    await Promise.all([refreshResearchGraph(activeWorkspace.id), refreshContextPack()]);
+                  }
+                }}
                 onDisableResearch={
                   activeWorkspace
                     ? () => void handleToggleResearchMode(activeWorkspace, false)
@@ -3451,6 +3509,18 @@ export function App() {
                   onToggleGitDiff={() => setIncludeGitDiff((v) => !v)}
                   onRefreshPack={refreshContextPack}
                   onRedistillHandoff={handleRedistillHandoff}
+                  researchEnabled={Boolean(activeResearchGraph?.enabled)}
+                  onPromptSyncResearch={
+                    activeWorkspace && activeResearchGraph?.enabled
+                      ? () =>
+                          setResearchOrganizeModal({
+                            workspaceId: activeWorkspace.id,
+                            mode: 'incremental',
+                            taskId: activeTask.id,
+                            autoRun: true,
+                          })
+                      : undefined
+                  }
                 />
               ) : (
                 <ArtifactPreviewPane
@@ -4288,6 +4358,28 @@ export function App() {
             }}
             onGraphChanged={async () => {
               await Promise.all([refreshResearchGraph(editorWsId), refreshContextPack()]);
+            }}
+          />
+        );
+      })()}
+
+      {/* AI Research Organizer Preview & Apply Modal */}
+      {researchOrganizeModal && (() => {
+        const orgGraph = researchGraphs[researchOrganizeModal.workspaceId];
+        const orgWs = workspaces.find((w) => w.id === researchOrganizeModal.workspaceId);
+        if (!orgGraph || !orgWs) return null;
+        return (
+          <ResearchOrganizeModal
+            open
+            workspaceId={orgWs.id}
+            workspaceName={orgWs.name}
+            graph={orgGraph}
+            initialMode={researchOrganizeModal.mode}
+            activeTaskId={researchOrganizeModal.taskId}
+            autoRunOnOpen={Boolean(researchOrganizeModal.autoRun)}
+            onClose={() => setResearchOrganizeModal(null)}
+            onApplied={async () => {
+              await Promise.all([refreshResearchGraph(orgWs.id), refreshContextPack()]);
             }}
           />
         );

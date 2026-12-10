@@ -28,6 +28,8 @@ interface ContextInspectorProps {
   onToggleGitDiff: () => void;
   requireHandoff?: boolean;
   onToggleRequireHandoff?: () => void;
+  researchEnabled?: boolean;
+  onPromptSyncResearch?: () => void;
   onRefreshPack: () => Promise<void>;
   onRedistillHandoff: () => Promise<void>;
 }
@@ -47,6 +49,8 @@ export const ContextInspector: React.FC<ContextInspectorProps> = ({
   onToggleGitDiff,
   requireHandoff = true,
   onToggleRequireHandoff,
+  researchEnabled = false,
+  onPromptSyncResearch,
   onRefreshPack,
   onRedistillHandoff,
 }) => {
@@ -62,6 +66,7 @@ export const ContextInspector: React.FC<ContextInspectorProps> = ({
   const [redistilling, setRedistilling] = useState(false);
   const [syncingDoc, setSyncingDoc] = useState<'spec' | 'memory' | 'both' | null>(null);
   const [syncNotice, setSyncNotice] = useState<{ tone: 'success' | 'error'; text: string } | null>(null);
+  const [showResearchNudge, setShowResearchNudge] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -139,6 +144,7 @@ export const ContextInspector: React.FC<ContextInspectorProps> = ({
   const handleSyncDoc = async (target: 'spec' | 'memory' | 'both') => {
     setSyncingDoc(target);
     setSyncNotice(null);
+    setShowResearchNudge(false);
     try {
       const res = await daemonApi.syncTaskDoc(task.id, target);
       setDocs(res.docs);
@@ -155,6 +161,9 @@ export const ContextInspector: React.FC<ContextInspectorProps> = ({
         tone: 'success',
         text: noticeText,
       });
+      if (researchEnabled && onPromptSyncResearch) {
+        setShowResearchNudge(true);
+      }
     } catch (err) {
       setSyncNotice({
         tone: 'error',
@@ -258,13 +267,38 @@ export const ContextInspector: React.FC<ContextInspectorProps> = ({
 
             {syncNotice && (
               <div
-                className={`rounded-lg px-2.5 py-1.5 text-[11px] ${
+                className={`rounded-lg px-2.5 py-2 text-[11px] ${
                   syncNotice.tone === 'success'
                     ? 'border border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
                     : 'border border-rose-500/30 bg-rose-500/10 text-rose-300'
                 }`}
               >
-                {syncNotice.text}
+                <div>{syncNotice.text}</div>
+                {syncNotice.tone === 'success' && showResearchNudge && researchEnabled && onPromptSyncResearch && (
+                  <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5 border-t border-emerald-400/20 pt-2">
+                    <span className="text-[11px] text-emerald-100/90">顺便把最新进展增量同步到研究树吗？</span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowResearchNudge(false);
+                          onPromptSyncResearch();
+                        }}
+                        className="inline-flex items-center gap-1 rounded-md border border-[#C084FC]/50 bg-[#9B72CB]/25 px-2 py-0.5 text-[11px] font-medium text-[#F3E8FF] transition hover:bg-[#9B72CB]/40"
+                      >
+                        <Sparkles className="h-3 w-3" />
+                        预览增量更新
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowResearchNudge(false)}
+                        className="rounded-md px-1.5 py-0.5 text-[10px] text-emerald-200/75 hover:text-emerald-100"
+                      >
+                        暂不
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
@@ -465,13 +499,38 @@ export const ContextInspector: React.FC<ContextInspectorProps> = ({
             </div>
             {syncNotice && (tab === 'spec' || tab === 'memory') && (
               <div
-                className={`rounded-lg px-2.5 py-1.5 text-[11px] ${
+                className={`rounded-lg px-2.5 py-2 text-[11px] ${
                   syncNotice.tone === 'success'
                     ? 'border border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
                     : 'border border-rose-500/30 bg-rose-500/10 text-rose-300'
                 }`}
               >
-                {syncNotice.text}
+                <div>{syncNotice.text}</div>
+                {syncNotice.tone === 'success' && showResearchNudge && researchEnabled && onPromptSyncResearch && (
+                  <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5 border-t border-emerald-400/20 pt-2">
+                    <span className="text-[11px] text-emerald-100/90">顺便把最新进展增量同步到研究树吗？</span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowResearchNudge(false);
+                          onPromptSyncResearch();
+                        }}
+                        className="inline-flex items-center gap-1 rounded-md border border-[#C084FC]/50 bg-[#9B72CB]/25 px-2 py-0.5 text-[11px] font-medium text-[#F3E8FF] transition hover:bg-[#9B72CB]/40"
+                      >
+                        <Sparkles className="h-3 w-3" />
+                        预览增量更新
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowResearchNudge(false)}
+                        className="rounded-md px-1.5 py-0.5 text-[10px] text-emerald-200/75 hover:text-emerald-100"
+                      >
+                        暂不
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
             <textarea

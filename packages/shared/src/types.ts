@@ -77,6 +77,8 @@ export interface ResearchNode {
   workspaceId: string;
   stageId?: string;
   title: string;
+  /** Optional one-line plain-language takeaway (≤ 40 chars) displayed directly on the flowchart card. */
+  summary?: string;
   status: ResearchNodeStatus;
   /** Live working card (结论摘要), edited freely. */
   cardMd: string;
@@ -107,6 +109,48 @@ export interface ResearchGraph {
   edges: ResearchEdge[];
   /** nodeId -> bound task ids (oldest first) */
   nodeTasks: Record<string, string[]>;
+}
+
+export type ResearchOrganizeMode = 'auto' | 'simplify' | 'incremental';
+
+export interface ResearchStageProposal {
+  id?: string;
+  title: string;
+  orderIndex: number;
+  color?: string;
+  action: 'keep' | 'rename' | 'create' | 'remove';
+  previousTitle?: string;
+}
+
+export interface ResearchNodeProposal {
+  id?: string;
+  refKey: string;
+  title: string;
+  summary: string;
+  stageTitle: string;
+  status: ResearchNodeStatus;
+  cardMd?: string;
+  metrics?: Record<string, string | number | boolean>;
+  rejectReason?: string;
+  reconsiderWhen?: string;
+  parentRefs?: string[];
+  action: 'create' | 'update';
+  previousTitle?: string;
+  previousSummary?: string;
+  previousStageTitle?: string;
+  previousStatus?: ResearchNodeStatus;
+}
+
+export interface ResearchOrganizeProposal {
+  workspaceId: string;
+  mode: ResearchOrganizeMode;
+  rationale: string;
+  stages: ResearchStageProposal[];
+  nodes: ResearchNodeProposal[];
+  edges: Array<{ fromRef: string; toRef: string }>;
+  provider: ProviderId;
+  model?: string;
+  generatedAt: string;
 }
 
 export interface VpsProfile {

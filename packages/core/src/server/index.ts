@@ -16,6 +16,8 @@ import type {
   NormalizedEvent,
   ParallelReviewInput,
   ProviderId,
+  ResearchOrganizeMode,
+  ResearchOrganizeProposal,
   UpdateResearchNodeInput,
   ResolveApprovalInput,
   RoundtableInput,
@@ -905,6 +907,57 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
           if (body.enabled !== undefined) orchestrator.store.setResearchEnabled(wsId, Boolean(body.enabled));
           broadcast({ type: 'research.updated', workspaceId: wsId });
           return sendJson(res, 200, { graph: orchestrator.store.getResearchGraph(wsId) });
+        }
+      }
+
+      const researchStagesReorderMatch = pathname.match(/^\/api\/workspaces\/([^/]+)\/research\/stages\/reorder$/);
+      if (method === 'POST' && researchStagesReorderMatch) {
+        const wsId = decodeURIComponent(researchStagesReorderMatch[1]);
+        const body = await readJsonBody<{ orderedIds?: string[] }>(req);
+        const stages = orchestrator.store.reorderResearchStages(wsId, Array.isArray(body.orderedIds) ? body.orderedIds : []);
+        broadcast({ type: 'research.updated', workspaceId: wsId });
+        return sendJson(res, 200, { stages });
+      }
+
+      const researchOrganizeMatch = pathname.match(/^\/api\/workspaces\/([^/]+)\/research\/organize\/(propose|apply)$/);
+      if (method === 'POST' && researchOrganizeMatch) {
+        const wsId = decodeURIComponent(researchOrganizeMatch[1]);
+        const sub = researchOrganizeMatch[2];
+        if (!orchestrator.store.getWorkspace(wsId)) return sendJson(res, 404, { error: 'Workspace not found' });
+        if (sub === 'propose') {
+          const body = await readJsonBody<{
+            mode?: ResearchOrganizeMode;
+            taskId?: string;
+            provider?: ProviderId;
+            model?: string;
+            userHint?: string;
+          }>(req);
+          try {
+            const proposal = await orchestrator.proposeResearchOrganization({
+              workspaceId: wsId,
+              mode: body.mode === 'simplify' || body.mode === 'incremental' ? body.mode : 'auto',
+              taskId: body.taskId?.trim() || undefined,
+              provider: body.provider,
+              model: body.model,
+              userHint: body.userHint,
+            });
+            return sendJson(res, 200, { proposal });
+          } catch (err) {
+            return sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+          }
+        }
+        if (sub === 'apply') {
+          const body = await readJsonBody<{ proposal: ResearchOrganizeProposal; applyStages?: boolean }>(req);
+          if (!body?.proposal) return sendJson(res, 400, { error: 'Missing proposal' });
+          try {
+            const graph = orchestrator.store.applyResearchProposal(wsId, body.proposal, {
+              applyStages: body.applyStages,
+            });
+            broadcast({ type: 'research.updated', workspaceId: wsId });
+            return sendJson(res, 200, { graph });
+          } catch (err) {
+            return sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+          }
         }
       }
 

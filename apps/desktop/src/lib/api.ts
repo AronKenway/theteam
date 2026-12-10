@@ -34,6 +34,8 @@ import type {
   RemotePairingCodeInfo,
   ResearchGraph,
   ResearchNode,
+  ResearchOrganizeMode,
+  ResearchOrganizeProposal,
   ResearchStage,
   SaveLabEntryInput,
   UpdateResearchNodeInput,
@@ -503,18 +505,55 @@ export const daemonApi = {
       method: 'PATCH',
       body: JSON.stringify({ enabled }),
     }),
-  createResearchStage: (workspaceId: string, title: string) =>
+  createResearchStage: (workspaceId: string, title: string, color?: string) =>
     apiFetch<{ stage: ResearchStage }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/research/stages`, {
       method: 'POST',
-      body: JSON.stringify({ title }),
+      body: JSON.stringify({ title, ...(color ? { color } : {}) }),
     }),
-  updateResearchStage: (stageId: string, patch: { title?: string; orderIndex?: number }) =>
+  updateResearchStage: (stageId: string, patch: { title?: string; orderIndex?: number; color?: string | null }) =>
     apiFetch<{ stage: ResearchStage }>(`/api/research/stages/${encodeURIComponent(stageId)}`, {
       method: 'PATCH',
       body: JSON.stringify(patch),
     }),
   deleteResearchStage: (stageId: string) =>
     apiFetch<{ ok: boolean }>(`/api/research/stages/${encodeURIComponent(stageId)}`, { method: 'DELETE' }),
+  reorderResearchStages: (workspaceId: string, orderedIds: string[]) =>
+    apiFetch<{ stages: ResearchStage[] }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/research/stages/reorder`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ orderedIds }),
+      },
+    ),
+  proposeResearchOrganization: (
+    workspaceId: string,
+    input: {
+      mode: ResearchOrganizeMode;
+      taskId?: string;
+      provider?: ProviderId;
+      model?: string;
+      userHint?: string;
+    },
+  ) =>
+    apiFetch<{ proposal: ResearchOrganizeProposal }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/research/organize/propose`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    ),
+  applyResearchOrganization: (
+    workspaceId: string,
+    proposal: ResearchOrganizeProposal,
+    options?: { applyStages?: boolean },
+  ) =>
+    apiFetch<{ graph: ResearchGraph }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/research/organize/apply`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ proposal, applyStages: options?.applyStages }),
+      },
+    ),
   createResearchNode: (workspaceId: string, input: CreateResearchNodeInput) =>
     apiFetch<{ node: ResearchNode }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/research/nodes`, {
       method: 'POST',

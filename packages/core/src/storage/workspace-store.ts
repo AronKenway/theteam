@@ -26,6 +26,7 @@ import type {
   ResearchGraph,
   ResearchNode,
   ResearchNodeStatus,
+  ResearchOrganizeProposal,
   ResearchStage,
   RunRecord,
   SaveComputeNodeInput,
@@ -36,7 +37,7 @@ import type {
   VpsProfile,
   WorkspaceConfig,
 } from '@theteam/shared';
-import { DEFAULT_RESEARCH_STAGES, wouldCreateCycle } from '../research/research-graph.js';
+import { DEFAULT_RESEARCH_STAGES, RESEARCH_STAGE_PALETTE, wouldCreateCycle } from '../research/research-graph.js';
 import { removeManagedSshKey } from '../bridge/ssh-key-manager.js';
 import { normalizeArtifactPathKey } from '../runtime/artifact-detector.js';
 import { SecretBox } from './secret-box.js';
@@ -303,6 +304,7 @@ export class HarnessStore {
         workspace_id TEXT NOT NULL,
         stage_id TEXT,
         title TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
         status TEXT NOT NULL DEFAULT 'exploring'
           CHECK (status IN ('exploring','active','verified','rejected')),
         card_md TEXT NOT NULL DEFAULT '',
@@ -326,6 +328,10 @@ export class HarnessStore {
       CREATE INDEX IF NOT EXISTS idx_research_edges_ws ON research_edges(workspace_id);
       CREATE INDEX IF NOT EXISTS idx_tasks_node ON tasks(node_id);
     `);
+    const researchNodeCols = this.db.prepare('PRAGMA table_info(research_nodes)').all() as Array<{ name: string }>;
+    if (!researchNodeCols.some((c) => c.name === 'summary')) {
+      this.db.exec("ALTER TABLE research_nodes ADD COLUMN summary TEXT NOT NULL DEFAULT ''");
+    }
   }
 
   // ---- VPS Profiles ----
@@ -912,7 +918,9 @@ export class HarnessStore {
     if (!ws) return null;
     this.db.prepare('UPDATE workspaces SET research_enabled = ? WHERE id = ?').run(enabled ? 1 : 0, workspaceId);
     if (enabled && this.listResearchStages(workspaceId).length === 0) {
-      DEFAULT_RESEARCH_STAGES.forEach((title, i) => this.createResearchStage(workspaceId, title, i));
+      DEFAULT_RESEARCH_STAGES.forEach((title, i) =>
+        this.createResearchStage(workspaceId, title, i, RESEARCH_STAGE_PALETTE[i % RESEARCH_STAGE_PALETTE.length]),
+      );
     }
     return this.getWorkspace(workspaceId);
   }
@@ -960,6 +968,32 @@ export class HarnessStore {
     this.db.prepare('DELETE FROM research_stages WHERE id = ?').run(id);
   }
 
+  reorderResearchStages(workspaceId: string, orderedIds: string[]): ResearchStage[] {
+    const existing = this.listResearchStages(workspaceId);
+    const byId = new Map(existing.map((s) => [s.id, s]));
+    const finalOrder: string[] = [];
+    const seen = new Set<string>();
+    for (const id of orderedIds) {
+      if (byId.has(id) && !seen.has(id)) {
+        seen.add(id);
+        finalOrder.push(id);
+      }
+    }
+    for (const s of existing) {
+      if (!seen.has(s.id)) finalOrder.push(s.id);
+    }
+    this.db.exec('BEGIN');
+    try {
+      const stmt = this.db.prepare('UPDATE research_stages SET order_index = ? WHERE id = ? AND workspace_id = ?');
+      finalOrder.forEach((id, idx) => stmt.run(idx, id, workspaceId));
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return this.listResearchStages(workspaceId);
+  }
+
   listResearchNodes(workspaceId: string): ResearchNode[] {
     const rows = this.db
       .prepare('SELECT * FROM research_nodes WHERE workspace_id = ? ORDER BY created_at ASC, id ASC')
@@ -1000,6 +1034,7 @@ export class HarnessStore {
     if (!this.getWorkspace(workspaceId)) throw new Error(`Workspace not found: ${workspaceId}`);
     const title = input.title.trim().slice(0, 60);
     if (!title) throw new Error('节点标题不能为空');
+    const summary = (input.summary ?? '').trim().slice(0, 80);
     const parentIds = Array.from(new Set(input.parentIds ?? []));
     for (const pid of parentIds) {
       const p = this.getResearchNode(pid);
@@ -1011,10 +1046,10 @@ export class HarnessStore {
     try {
       this.db
         .prepare(
-          `INSERT INTO research_nodes (id, workspace_id, stage_id, title, status, card_md, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO research_nodes (id, workspace_id, stage_id, title, summary, status, card_md, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run(id, workspaceId, input.stageId ?? null, title, input.status ?? 'exploring', input.cardMd ?? '', now, now);
+        .run(id, workspaceId, input.stageId ?? null, title, summary, input.status ?? 'exploring', input.cardMd ?? '', now, now);
       const ins = this.db.prepare('INSERT INTO research_edges (workspace_id, from_id, to_id) VALUES (?, ?, ?)');
       for (const pid of parentIds) ins.run(workspaceId, pid, id);
       this.db.exec('COMMIT');
@@ -1030,6 +1065,7 @@ export class HarnessStore {
     if (!cur) return null;
     const next = {
       title: patch.title !== undefined ? patch.title.trim().slice(0, 60) || cur.title : cur.title,
+      summary: patch.summary !== undefined ? patch.summary.trim().slice(0, 80) : cur.summary ?? '',
       stageId: patch.stageId === undefined ? cur.stageId ?? null : patch.stageId,
       status: patch.status ?? cur.status,
       cardMd: patch.cardMd ?? cur.cardMd,
@@ -1046,12 +1082,13 @@ export class HarnessStore {
     }
     this.db
       .prepare(
-        `UPDATE research_nodes SET title = ?, stage_id = ?, status = ?, card_md = ?, metrics_json = ?,
+        `UPDATE research_nodes SET title = ?, summary = ?, stage_id = ?, status = ?, card_md = ?, metrics_json = ?,
            reject_reason = ?, reject_evidence = ?, reconsider_when = ?, tombstone_confirmed = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(
         next.title,
+        next.summary,
         next.stageId,
         next.status,
         next.cardMd,
@@ -1110,6 +1147,202 @@ export class HarnessStore {
 
   removeResearchEdge(fromId: string, toId: string): void {
     this.db.prepare('DELETE FROM research_edges WHERE from_id = ? AND to_id = ?').run(fromId, toId);
+  }
+
+  /**
+   * Transactionally applies an AI-generated (and user-reviewed) ResearchOrganizeProposal.
+   * Never deletes existing nodes or wipes detailed cardMd content; guarantees DAG acyclicity.
+   */
+  applyResearchProposal(
+    workspaceId: string,
+    proposal: ResearchOrganizeProposal,
+    options?: { applyStages?: boolean },
+  ): ResearchGraph {
+    if (!this.getWorkspace(workspaceId)) throw new Error(`Workspace not found: ${workspaceId}`);
+    const applyStages = options?.applyStages !== false;
+    const now = new Date().toISOString();
+
+    this.db.exec('BEGIN');
+    try {
+      this.db.prepare('UPDATE workspaces SET research_enabled = 1 WHERE id = ?').run(workspaceId);
+
+      const existingStages = this.listResearchStages(workspaceId);
+      const existingStageById = new Map(existingStages.map((s) => [s.id, s]));
+      const stageTitleToId = new Map<string, string>();
+      for (const s of existingStages) {
+        stageTitleToId.set(s.title.trim().toLowerCase(), s.id);
+      }
+
+      if (applyStages && Array.isArray(proposal.stages) && proposal.stages.length > 0) {
+        const sortedStageProps = [...proposal.stages].sort((a, b) => a.orderIndex - b.orderIndex);
+        let orderCursor = 0;
+        for (const sp of sortedStageProps) {
+          const cleanTitle = (sp.title ?? '').trim().slice(0, 40);
+          if (sp.action === 'remove') {
+            if (sp.id && existingStageById.has(sp.id)) {
+              this.db.prepare('UPDATE research_nodes SET stage_id = NULL WHERE stage_id = ?').run(sp.id);
+              this.db.prepare('DELETE FROM research_stages WHERE id = ? AND workspace_id = ?').run(sp.id, workspaceId);
+              stageTitleToId.delete(existingStageById.get(sp.id)!.title.trim().toLowerCase());
+            }
+            continue;
+          }
+          if (!cleanTitle) continue;
+          const color = sp.color || RESEARCH_STAGE_PALETTE[orderCursor % RESEARCH_STAGE_PALETTE.length];
+          if ((sp.action === 'keep' || sp.action === 'rename') && sp.id && existingStageById.has(sp.id)) {
+            const oldStage = existingStageById.get(sp.id)!;
+            this.db
+              .prepare('UPDATE research_stages SET title = ?, order_index = ?, color = COALESCE(color, ?) WHERE id = ? AND workspace_id = ?')
+              .run(cleanTitle, orderCursor, color, sp.id, workspaceId);
+            stageTitleToId.set(oldStage.title.trim().toLowerCase(), sp.id);
+            stageTitleToId.set(cleanTitle.toLowerCase(), sp.id);
+            orderCursor += 1;
+          } else {
+            const existingByName = stageTitleToId.get(cleanTitle.toLowerCase());
+            if (existingByName) {
+              this.db
+                .prepare('UPDATE research_stages SET order_index = ? WHERE id = ? AND workspace_id = ?')
+                .run(orderCursor, existingByName, workspaceId);
+              orderCursor += 1;
+            } else {
+              const newId = randomUUID();
+              this.db
+                .prepare('INSERT INTO research_stages (id, workspace_id, title, order_index, color) VALUES (?, ?, ?, ?, ?)')
+                .run(newId, workspaceId, cleanTitle, orderCursor, color);
+              stageTitleToId.set(cleanTitle.toLowerCase(), newId);
+              orderCursor += 1;
+            }
+          }
+        }
+      }
+
+      // Refresh stage map after stage operations
+      const finalStages = this.listResearchStages(workspaceId);
+      const finalStageIdSet = new Set(finalStages.map((s) => s.id));
+      for (const s of finalStages) {
+        stageTitleToId.set(s.title.trim().toLowerCase(), s.id);
+      }
+
+      const existingNodes = this.listResearchNodes(workspaceId);
+      const existingNodeById = new Map(existingNodes.map((n) => [n.id, n]));
+      const refToId = new Map<string, string>();
+      for (const n of existingNodes) refToId.set(n.id, n.id);
+
+      const pendingEdges: Array<{ fromRef: string; toRef: string }> = [];
+
+      for (const np of proposal.nodes ?? []) {
+        const cleanTitle = (np.title ?? '').trim().slice(0, 60);
+        if (!cleanTitle) continue;
+        const cleanSummary = (np.summary ?? '').trim().slice(0, 80);
+        const mappedStageId = np.stageTitle ? stageTitleToId.get(np.stageTitle.trim().toLowerCase()) ?? null : null;
+        const validStatus: ResearchNodeStatus = RESEARCH_STATUSES.includes(np.status) ? np.status : 'exploring';
+
+        if (np.action === 'update' && np.id && existingNodeById.has(np.id)) {
+          const cur = existingNodeById.get(np.id)!;
+          // Preserve rich existing cardMd; if original detailed title is being shortened and cardMd lacks it, preserve it gracefully.
+          let nextCardMd = cur.cardMd;
+          const incomingCard = (np.cardMd ?? '').trim();
+          if (!nextCardMd.trim() && incomingCard) {
+            nextCardMd = incomingCard;
+          } else if (cur.title.length > cleanTitle.length + 4 && !nextCardMd.includes(cur.title)) {
+            nextCardMd = nextCardMd.trim()
+              ? `> 原详细名称：${cur.title}\n\n${nextCardMd.trim()}`
+              : `原详细名称：${cur.title}${incomingCard ? `\n\n${incomingCard}` : ''}`;
+          } else if (incomingCard && incomingCard.length > nextCardMd.length && proposal.mode === 'incremental') {
+            nextCardMd = incomingCard;
+          }
+          const nextStageId =
+            mappedStageId ?? (cur.stageId && finalStageIdSet.has(cur.stageId) ? cur.stageId : null);
+          const mergedMetrics = np.metrics ? { ...cur.metrics, ...np.metrics } : cur.metrics;
+          const nextRejectReason = np.rejectReason?.trim() || cur.rejectReason;
+          const nextReconsiderWhen = np.reconsiderWhen?.trim() || cur.reconsiderWhen;
+          const nextStatus = np.status && RESEARCH_STATUSES.includes(np.status) ? np.status : cur.status;
+
+          this.db
+            .prepare(
+              `UPDATE research_nodes
+               SET title = ?, summary = ?, stage_id = ?, status = ?, card_md = ?, metrics_json = ?,
+                   reject_reason = ?, reconsider_when = ?, updated_at = ?
+               WHERE id = ? AND workspace_id = ?`,
+            )
+            .run(
+              cleanTitle,
+              cleanSummary || cur.summary || '',
+              nextStageId,
+              nextStatus,
+              nextCardMd,
+              JSON.stringify(sortObject(mergedMetrics)),
+              nextRejectReason,
+              nextReconsiderWhen,
+              now,
+              cur.id,
+              workspaceId,
+            );
+          refToId.set(np.refKey || cur.id, cur.id);
+          refToId.set(cur.id, cur.id);
+          for (const pRef of np.parentRefs ?? []) {
+            pendingEdges.push({ fromRef: pRef, toRef: cur.id });
+          }
+        } else {
+          const newId = randomUUID();
+          const cardMd = (np.cardMd ?? '').trim();
+          const autoPublish = validStatus === 'verified' || validStatus === 'rejected';
+          const metricsObj = np.metrics ? sortObject(np.metrics) : {};
+          this.db
+            .prepare(
+              `INSERT INTO research_nodes
+                 (id, workspace_id, stage_id, title, summary, status, card_md, published_card_md, card_version,
+                  metrics_json, reject_reason, reject_evidence, reconsider_when, tombstone_confirmed, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, 0, ?, ?)`,
+            )
+            .run(
+              newId,
+              workspaceId,
+              mappedStageId,
+              cleanTitle,
+              cleanSummary,
+              validStatus,
+              cardMd,
+              autoPublish ? cardMd : '',
+              autoPublish && cardMd ? 1 : 0,
+              JSON.stringify(metricsObj),
+              (np.rejectReason ?? '').trim(),
+              (np.reconsiderWhen ?? '').trim(),
+              now,
+              now,
+            );
+          refToId.set(newId, newId);
+          if (np.refKey) refToId.set(np.refKey, newId);
+          for (const pRef of np.parentRefs ?? []) {
+            pendingEdges.push({ fromRef: pRef, toRef: newId });
+          }
+        }
+      }
+
+      for (const e of proposal.edges ?? []) {
+        pendingEdges.push(e);
+      }
+
+      const currentEdges = this.listResearchEdges(workspaceId);
+      const edgeKeySet = new Set(currentEdges.map((e) => `${e.fromId}->${e.toId}`));
+      const insEdge = this.db.prepare('INSERT INTO research_edges (workspace_id, from_id, to_id) VALUES (?, ?, ?)');
+      for (const pe of pendingEdges) {
+        const fromId = refToId.get(pe.fromRef);
+        const toId = refToId.get(pe.toRef);
+        if (!fromId || !toId || fromId === toId) continue;
+        const key = `${fromId}->${toId}`;
+        if (edgeKeySet.has(key)) continue;
+        if (wouldCreateCycle(currentEdges, fromId, toId)) continue;
+        insEdge.run(workspaceId, fromId, toId);
+        edgeKeySet.add(key);
+        currentEdges.push({ workspaceId, fromId, toId });
+      }
+
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return this.getResearchGraph(workspaceId);
   }
 
   setTaskNode(taskId: string, nodeId: string | null): TaskState | null {
@@ -2921,6 +3154,7 @@ function rowToResearchNode(row: Record<string, unknown>): ResearchNode {
     workspaceId: String(row.workspace_id),
     stageId: row.stage_id ? String(row.stage_id) : undefined,
     title: String(row.title),
+    summary: String(row.summary ?? ''),
     status: RESEARCH_STATUSES.includes(status) ? status : 'exploring',
     cardMd: String(row.card_md ?? ''),
     publishedCardMd: String(row.published_card_md ?? ''),

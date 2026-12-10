@@ -23,6 +23,12 @@ import type {
   ProviderHealth,
   ProviderId,
   ReasoningEffort,
+  ResearchGraph,
+  ResearchNodeProposal,
+  ResearchNodeStatus,
+  ResearchOrganizeMode,
+  ResearchOrganizeProposal,
+  ResearchStageProposal,
   RoundtableInput,
   RunRecord,
   RunRequest,
@@ -80,6 +86,174 @@ import { SkillRegistry } from './skill-registry.js';
 
 export const RESEARCH_DRAFT_START = '<!-- RESEARCH_DRAFT_START -->';
 export const RESEARCH_DRAFT_END = '<!-- RESEARCH_DRAFT_END -->';
+
+export const RESEARCH_ORGANIZE_START = '<!-- RESEARCH_ORGANIZE_START -->';
+export const RESEARCH_ORGANIZE_END = '<!-- RESEARCH_ORGANIZE_END -->';
+
+const VALID_RESEARCH_STATUSES = new Set<ResearchNodeStatus>(['exploring', 'active', 'verified', 'rejected']);
+
+export function parseResearchOrganizeProposal(
+  rawText: string,
+  graph: ResearchGraph,
+  meta: {
+    workspaceId: string;
+    mode: ResearchOrganizeMode;
+    provider: ProviderId;
+    model?: string;
+  },
+): ResearchOrganizeProposal | null {
+  const end = rawText.lastIndexOf(RESEARCH_ORGANIZE_END);
+  if (end === -1) return null;
+  const start = rawText.lastIndexOf(RESEARCH_ORGANIZE_START, end);
+  if (start === -1) return null;
+  let inner = rawText.slice(start + RESEARCH_ORGANIZE_START.length, end).trim();
+  inner = inner.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+  let parsed: Record<string, unknown>;
+  try {
+    const obj = JSON.parse(inner);
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+    parsed = obj as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+
+  const existingStageById = new Map(graph.stages.map((s) => [s.id, s]));
+  const existingNodeById = new Map(graph.nodes.map((n) => [n.id, n]));
+
+  const stagesOut: ResearchStageProposal[] = [];
+  const rawStages = Array.isArray(parsed.stages) ? parsed.stages : [];
+  rawStages.forEach((item, idx) => {
+    if (!item || typeof item !== 'object') return;
+    const o = item as Record<string, unknown>;
+    const rawId = typeof o.id === 'string' && o.id.trim() ? o.id.trim() : undefined;
+    const existingStage = rawId ? existingStageById.get(rawId) : undefined;
+    const title = typeof o.title === 'string' ? o.title.trim().slice(0, 40) : '';
+    const rawAction = typeof o.action === 'string' ? o.action.trim() : '';
+    const orderIndex = typeof o.orderIndex === 'number' && Number.isFinite(o.orderIndex) ? o.orderIndex : idx;
+    const color = typeof o.color === 'string' && o.color.trim() ? o.color.trim().slice(0, 24) : existingStage?.color;
+
+    if (rawAction === 'remove' && existingStage) {
+      stagesOut.push({
+        id: existingStage.id,
+        title: existingStage.title,
+        orderIndex,
+        color: existingStage.color,
+        action: 'remove',
+        previousTitle: existingStage.title,
+      });
+      return;
+    }
+    if (!title) return;
+    if (existingStage) {
+      const action: ResearchStageProposal['action'] = title !== existingStage.title ? 'rename' : 'keep';
+      stagesOut.push({
+        id: existingStage.id,
+        title,
+        orderIndex,
+        color,
+        action,
+        previousTitle: existingStage.title,
+      });
+    } else {
+      stagesOut.push({
+        title,
+        orderIndex,
+        color,
+        action: 'create',
+      });
+    }
+  });
+
+  const nodesOut: ResearchNodeProposal[] = [];
+  const rawNodes = Array.isArray(parsed.nodes) ? parsed.nodes : [];
+  rawNodes.forEach((item, idx) => {
+    if (!item || typeof item !== 'object') return;
+    const o = item as Record<string, unknown>;
+    const rawId = typeof o.id === 'string' && o.id.trim() ? o.id.trim() : undefined;
+    const existingNode = rawId ? existingNodeById.get(rawId) : undefined;
+    if (meta.mode === 'simplify' && !existingNode) return;
+
+    const title = typeof o.title === 'string' ? o.title.trim().slice(0, 60) : '';
+    if (!title) return;
+    const summary = typeof o.summary === 'string' ? o.summary.trim().slice(0, 80) : '';
+    const stageTitle = typeof o.stageTitle === 'string' ? o.stageTitle.trim().slice(0, 40) : '';
+    const rawStatus = typeof o.status === 'string' ? (o.status.trim() as ResearchNodeStatus) : undefined;
+    const status: ResearchNodeStatus =
+      rawStatus && VALID_RESEARCH_STATUSES.has(rawStatus)
+        ? rawStatus
+        : existingNode?.status ?? 'exploring';
+    const refKey =
+      (typeof o.refKey === 'string' && o.refKey.trim()) ||
+      existingNode?.id ||
+      `new-node-${idx + 1}`;
+
+    let metrics: Record<string, string | number | boolean> | undefined;
+    if (o.metrics && typeof o.metrics === 'object' && !Array.isArray(o.metrics)) {
+      const cleanM: Record<string, string | number | boolean> = {};
+      for (const [k, v] of Object.entries(o.metrics as Record<string, unknown>)) {
+        if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+          cleanM[k] = v;
+        }
+      }
+      if (Object.keys(cleanM).length > 0) metrics = cleanM;
+    }
+
+    const parentRefs = Array.isArray(o.parentRefs)
+      ? o.parentRefs.map((p) => String(p ?? '').trim()).filter(Boolean)
+      : undefined;
+
+    const prevStageTitle = existingNode?.stageId
+      ? existingStageById.get(existingNode.stageId)?.title ?? ''
+      : '';
+
+    nodesOut.push({
+      id: existingNode?.id,
+      refKey,
+      title,
+      summary,
+      stageTitle: stageTitle || prevStageTitle,
+      status,
+      cardMd: typeof o.cardMd === 'string' ? o.cardMd.trim() : undefined,
+      metrics,
+      rejectReason: typeof o.rejectReason === 'string' ? o.rejectReason.trim() : undefined,
+      reconsiderWhen: typeof o.reconsiderWhen === 'string' ? o.reconsiderWhen.trim() : undefined,
+      parentRefs,
+      action: existingNode ? 'update' : 'create',
+      ...(existingNode
+        ? {
+            previousTitle: existingNode.title,
+            previousSummary: existingNode.summary ?? '',
+            previousStageTitle: prevStageTitle,
+            previousStatus: existingNode.status,
+          }
+        : {}),
+    });
+  });
+
+  const edgesOut: Array<{ fromRef: string; toRef: string }> = [];
+  const rawEdges = Array.isArray(parsed.edges) ? parsed.edges : [];
+  for (const e of rawEdges) {
+    if (!e || typeof e !== 'object') continue;
+    const o = e as Record<string, unknown>;
+    const fromRef = typeof o.fromRef === 'string' ? o.fromRef.trim() : typeof o.from === 'string' ? o.from.trim() : '';
+    const toRef = typeof o.toRef === 'string' ? o.toRef.trim() : typeof o.to === 'string' ? o.to.trim() : '';
+    if (fromRef && toRef && fromRef !== toRef) {
+      edgesOut.push({ fromRef, toRef });
+    }
+  }
+
+  return {
+    workspaceId: meta.workspaceId,
+    mode: meta.mode,
+    rationale: typeof parsed.rationale === 'string' ? parsed.rationale.trim().slice(0, 400) : '',
+    stages: stagesOut,
+    nodes: nodesOut,
+    edges: edgesOut,
+    provider: meta.provider,
+    model: meta.model,
+    generatedAt: new Date().toISOString(),
+  };
+}
 
 export function parseResearchDraft(text: string): {
   reason?: string;
@@ -1704,6 +1878,198 @@ export class HarnessOrchestrator extends EventEmitter {
       },
     );
     return record;
+  }
+
+  /**
+   * AI Research Organizer:
+   * - `auto`: Analyzes the project's tasks, docs, handoffs, and lab notebook to propose
+   *   project-specific stages (3-6 natural phases) + plain-language nodes & DAG edges.
+   * - `simplify`: Keeps existing nodes & detailed cards intact while rewriting all node titles
+   *   into crisp 4-10 char human labels + ≤28 char plain-language summaries (with optional stage cleanup).
+   * - `incremental`: Reads the latest Spec/Memory/Handoff/runs (especially for `taskId`) and
+   *   proposes only minimal incremental updates/additions to the research graph.
+   */
+  async proposeResearchOrganization(opts: {
+    workspaceId: string;
+    mode: ResearchOrganizeMode;
+    taskId?: string;
+    provider?: ProviderId;
+    model?: string;
+    userHint?: string;
+  }): Promise<ResearchOrganizeProposal> {
+    const ws = this.store.getWorkspace(opts.workspaceId);
+    if (!ws) throw new Error(`Workspace not found: ${opts.workspaceId}`);
+    const graph = this.store.getResearchGraph(ws.id);
+    const stageById = new Map(graph.stages.map((s) => [s.id, s]));
+
+    const existingStagesText = graph.stages.length
+      ? [...graph.stages]
+          .sort((a, b) => a.orderIndex - b.orderIndex)
+          .map((s, i) => `${i}. [id=${s.id}] ${s.title}`)
+          .join('\n')
+      : '（暂无阶段）';
+
+    const existingNodesText = graph.nodes.length
+      ? graph.nodes
+          .map((n) => {
+            const stTitle = n.stageId ? stageById.get(n.stageId)?.title ?? '未分阶段' : '未分阶段';
+            const parents = graph.edges.filter((e) => e.toId === n.id).map((e) => e.fromId);
+            const snippet = (n.rejectReason || n.cardMd || '').replace(/\s+/g, ' ').slice(0, 220);
+            const mText = Object.keys(n.metrics).length ? ` | metrics=${JSON.stringify(n.metrics)}` : '';
+            return `- [id=${n.id}] stage="${stTitle}" status=${n.status} title="${n.title}" summary="${n.summary ?? ''}"${parents.length ? ` parents=[${parents.join(',')}]` : ''}${mText}${snippet ? `\n  详情摘录: ${snippet}` : ''}`;
+          })
+          .join('\n')
+      : '（暂无节点）';
+
+    const materialParts: string[] = [];
+    if (opts.mode !== 'simplify') {
+      const allTasks = this.store.listTasks(ws.id).filter((t) => t.status !== 'trashed');
+      const focusedTasks = opts.taskId
+        ? [
+            ...allTasks.filter((t) => t.id === opts.taskId),
+            ...allTasks.filter((t) => t.id !== opts.taskId).slice(0, 4),
+          ]
+        : allTasks.slice(0, 8);
+
+      for (const task of focusedTasks) {
+        const docs = this.store.readTaskDocs(task.id);
+        const runs = this.store
+          .listRuns(task.id)
+          .filter((r) => r.status === 'completed')
+          .slice(opts.taskId === task.id ? -8 : -3);
+        const isPrimary = opts.taskId === task.id;
+        materialParts.push(`### 对话${isPrimary ? '（当前最新同步）' : ''}：${task.title}${task.nodeId ? ` [关联节点=${task.nodeId}]` : ''}`);
+        if (docs.spec.trim()) materialParts.push(`Spec:\n${docs.spec.trim().slice(0, isPrimary ? 1600 : 700)}`);
+        if (docs.memory.trim()) materialParts.push(`Memory:\n${docs.memory.trim().slice(0, isPrimary ? 2400 : 1000)}`);
+        if (docs.handoff.trim()) materialParts.push(`最新 Handoff:\n${docs.handoff.trim().slice(0, isPrimary ? 1600 : 700)}`);
+        if (runs.length > 0) {
+          materialParts.push(
+            '近期对话摘录:\n' +
+              runs
+                .map(
+                  (r) =>
+                    `- [${r.startedAt.slice(0, 10)}] 问：${r.userMessage.replace(/\s+/g, ' ').slice(0, 140)} → 答：${r.finalText.replace(/\s+/g, ' ').slice(0, isPrimary ? 420 : 220)}`,
+                )
+                .join('\n'),
+          );
+        }
+      }
+
+      try {
+        const nb = readLabNotebook(ws);
+        if (nb.entries.length > 0) {
+          materialParts.push(
+            '### 科研实验记录本条目\n' +
+              nb.entries
+                .slice(0, 20)
+                .map(
+                  (e) =>
+                    `- [${e.date} · ${e.section} · ${e.status}] ${e.title}：${e.bodyMd.replace(/\s+/g, ' ').slice(0, 180)}`,
+                )
+                .join('\n'),
+          );
+        }
+      } catch {
+        // ignore notebook read errors
+      }
+    }
+
+    const modeInstructions =
+      opts.mode === 'simplify'
+        ? [
+            '【当前任务：一键人话精简现有研究树】',
+            '1. 目标：让每个节点扫一眼就明白在干嘛、结果如何！必须覆盖现有全部节点（每个现有节点输出一条 action="update" 且保留原 id，不要凭空新增节点）。',
+            '2. `title` 必须是 **4～10 个汉字的直白人话短标题**（例如「旧仿真基线」「盲区剩余信息量」「双色测温方案」「三工况验收」）：',
+            '   - 严禁放 `.mat`/`.py` 文件名、变量名、长英文缩写串或括号补充说明！',
+            '   - 如果原名本身很长，把核心动作/问题提炼成 4～10 个字（系统会自动保留原专业详情在卡片正文里，不丢信息）。',
+            '3. `summary` 必须是 **≤ 28 字的一句话大白话进展或结论**（例如「先定视域再解盲区，SSIM 升到 0.66」「壁面反射污染比值，已放弃」「正在对比 33 组窗口参数」），直接展示在流程图卡片第二行！',
+            '4. `stages`：如果现有阶段名太生硬或不够贴合项目，可以提出更自然贴切的改名或重分（保留原有 id 或合理增减），并在 nodes 的 `stageTitle` 中对应归类；如果现有阶段已经合适，action 填 `"keep"`。',
+          ]
+        : opts.mode === 'incremental'
+          ? [
+              '【当前任务：将最新对话 / Spec / Memory 进展增量同步到研究树】',
+              '1. 仔细比对「当前最新同步对话」的 Spec / Memory / Handoff 与「现有研究树」。',
+              '2. **克制增量原则**：只输出真正有新进展/新结论/新分支/状态变化的 1～5 个节点（要么 `action="update"` 更新已有节点的 `status`/`summary`/`cardMd`/`metrics`，要么 `action="create"` 新增刚刚开展的分支并用 `parentRefs` 连到最相关的已有节点 id）。',
+              '3. 如果最新进展已经完全涵盖在现有研究树中、没有值得新增或改动的地方，请返回空数组 `"nodes": []` 并在 `rationale` 里用一句人话说明原因。',
+              '4. 所有输出节点的 `title` 必须 **4～10 个汉字说人话**，`summary` 必须 **≤ 28 字一句大白话结论**；除非确实出现了现有阶段装不下的新大阶段，否则 `stages` 保持 `"keep"` 即可。',
+            ]
+          : [
+              '【当前任务：自动分析项目性质，动态划分阶段并梳理全量研究树】',
+              '1. **不要套用固定模板！** 请根据本项目的真实内容（无论是科研建模、软件开发、信号处理、硬件实验还是论文撰写），自动归纳出 **3～6 个最自然贴切的推进阶段**（阶段名 3～6 个字，清晰直白）。',
+              '   - 若现有阶段已存在但命名不贴合本项目，可输出 `action="rename"`（复用原 id）或 `action="create"` / `action="remove"` 合理重整。',
+              '2. 结合项目全部对话、Spec/Memory、Handoff 与实验本，梳理出清晰的主线与关键分支（如有现有节点请尽量复用原 `id` + `action="update"`，不要丢失已有绑定，再为缺失的关键节点补充 `action="create"`）。',
+              '3. **严格说人话**：',
+              '   - `title`：**4～10 个汉字**，一眼看懂这个节点在干嘛（禁止放文件名、代码标识、冗长括号）。',
+              '   - `summary`：**≤ 28 字一句话大白话结论/当前进展**，扫一眼流程图卡片就知道成了没、卡在哪。',
+              '   - `cardMd`：放专业细节、核心参数、公式与依据（供点开详情抽屉和 AI 注入用）。',
+              '4. 用 `parentRefs` 标明因果演进关系（可以是已有节点 id，或本提案里新建节点的 `refKey`），形成干净的无环有向图（DAG）；已走不通的分支标 `status="rejected"` 并写清 `rejectReason` 与 `reconsiderWhen`。',
+            ];
+
+    const prompt = [
+      `你是「奇迹小组」的科研/项目脉络架构师，正在为项目「${ws.name}」梳理直观易懂的研究进度树。`,
+      '',
+      ...modeInstructions,
+      opts.userHint?.trim() ? `\n【用户补充要求】\n${opts.userHint.trim()}` : '',
+      '',
+      '【严格输出格式】只输出一个合法 JSON 对象，放在以下标记之间，不要附加任何解释或 Markdown 废话：',
+      RESEARCH_ORGANIZE_START,
+      JSON.stringify(
+        {
+          rationale: '用1-2句大白话说明本次分阶段和梳理的思路',
+          stages: [
+            { id: '已有阶段id（新建则省略）', title: '4-6字阶段名', orderIndex: 0, action: 'keep|rename|create|remove' },
+          ],
+          nodes: [
+            {
+              id: '已有节点id（新建则省略）',
+              refKey: '唯一引用键（已有节点填其id，新建填如 n1/n2）',
+              action: 'update|create',
+              title: '4-10字人话短标题',
+              summary: '≤28字一句大白话进展或结论',
+              stageTitle: '对应stages里的阶段title',
+              status: 'exploring|active|verified|rejected',
+              parentRefs: ['父节点id或refKey'],
+              cardMd: '（新建或补充时填写专业详情，精简模式下可省略以保留原文）',
+              metrics: { '可选关键指标': '数值' },
+              rejectReason: '（仅 rejected 时填淘汰原因）',
+              reconsiderWhen: '（仅 rejected 时填重开条件）',
+            },
+          ],
+          edges: [{ fromRef: '可选额外连线起点refKey', toRef: '终点refKey' }],
+        },
+        null,
+        2,
+      ),
+      RESEARCH_ORGANIZE_END,
+      '',
+      '===== 现有阶段 =====',
+      existingStagesText,
+      '',
+      '===== 现有研究树节点 =====',
+      existingNodesText.slice(0, 14_000),
+      materialParts.length > 0 ? '\n===== 项目真实文档与对话素材 =====\n' + materialParts.join('\n\n').slice(0, 24_000) : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const aiRes = await this.runCheapSummaryAi({
+      prompt,
+      workspace: ws,
+      preferredProvider: opts.provider ?? 'gemini-local',
+      preferredModel: opts.model,
+      timeoutMs: 120_000,
+    });
+
+    const proposal = parseResearchOrganizeProposal(aiRes.text, graph, {
+      workspaceId: ws.id,
+      mode: opts.mode,
+      provider: aiRes.provider,
+      model: aiRes.model,
+    });
+    if (!proposal) {
+      throw new Error('模型未能输出有效的研究树梳理提案（JSON 格式解析失败），请重试或切换模型。');
+    }
+    return proposal;
   }
 
   abortRun(runId: string): boolean {
