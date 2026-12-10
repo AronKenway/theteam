@@ -15,6 +15,7 @@ import {
   CalendarDays,
   Check,
   ChevronDown,
+  ChevronLeft,
   ChevronUp,
   Combine,
   Copy,
@@ -38,6 +39,7 @@ import {
   X,
 } from 'lucide-react';
 import { daemonApi, getCachedDaemonUrl, getDaemonUrl } from '../lib/api';
+import { useCompactViewport } from '../lib/useCompactViewport';
 import { ImageLightbox } from './ImageLightbox';
 import { RichMarkdown } from './RichMarkdown';
 
@@ -260,12 +262,17 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
   } | null>(null);
 
   const [confirmDeleteEntryId, setConfirmDeleteEntryId] = useState<string | null>(null);
+  const { isCompact } = useCompactViewport();
+  const [mobileDailyPane, setMobileDailyPane] = useState<'list' | 'detail'>('list');
+  const [mobileLabPane, setMobileLabPane] = useState<'list' | 'detail'>('list');
 
   const bodyTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
     if (!open) return;
     setTab(initialTab);
+    setMobileDailyPane('list');
+    setMobileLabPane('list');
     void getDaemonUrl().then(setDaemonBaseUrl).catch(() => {});
   }, [open, initialTab]);
 
@@ -435,6 +442,7 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
       });
       setSelectedDigestKey(res.digest.dateKey);
       setEditingDigest(false);
+      setMobileDailyPane('detail');
       onDigestChanged?.();
       showNotice(
         'info',
@@ -494,7 +502,8 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
       '### 实验目的与参数设置\n\n- 工况 / 参数：\n\n### 核心定量结果\n\n| 参数 | 指标 A | 指标 B | 备注 |\n| --- | --- | --- | --- |\n|  |  |  |  |\n\n### 结论与分析\n\n- \n',
     );
     setDraftFigures([]);
-    setEditPreviewMode('split');
+    setEditPreviewMode(isCompact ? 'edit' : 'split');
+    setMobileLabPane('detail');
   };
 
   const startEditEntry = (entry: LabNotebookEntry) => {
@@ -508,7 +517,8 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
     setDraftTagsText(entry.tags.join(', '));
     setDraftBodyMd(entry.bodyMd);
     setDraftFigures(entry.figures);
-    setEditPreviewMode('split');
+    setEditPreviewMode(isCompact ? 'edit' : 'split');
+    setMobileLabPane('detail');
   };
 
   const handleSaveEntry = async () => {
@@ -828,20 +838,31 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-[max(0.75rem,env(safe-area-inset-top))] backdrop-blur-sm sm:p-5"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 px-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-[max(0.5rem,env(safe-area-inset-top))] backdrop-blur-sm sm:px-5"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="relative flex h-[88vh] w-full max-w-[1220px] flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-popover)] text-[var(--text-primary)] shadow-2xl">
+      <div
+        className={`relative flex w-full max-w-[1220px] flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-popover)] text-[var(--text-primary)] shadow-2xl ${
+          isCompact ? 'h-[92dvh] max-h-[92dvh]' : 'h-[88dvh]'
+        }`}
+      >
         {/* Top Header */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/80 px-4 py-3">
-          <div className="flex items-center gap-3">
+        <div
+          className={`flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/80 ${
+            isCompact ? 'px-3 py-2' : 'px-4 py-3'
+          }`}
+        >
+          <div className="flex items-center gap-2">
             <div className="flex items-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-1">
               <button
                 type="button"
-                onClick={() => setTab('daily')}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                onClick={() => {
+                  setTab('daily');
+                  setMobileDailyPane('list');
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition sm:px-3 ${
                   tab === 'daily'
                     ? 'bg-[var(--accent-solid)] text-white shadow-sm'
                     : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
@@ -852,8 +873,11 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => setTab('lab')}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                onClick={() => {
+                  setTab('lab');
+                  setMobileLabPane('list');
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition sm:px-3 ${
                   tab === 'lab'
                     ? 'bg-[var(--accent-solid)] text-white shadow-sm'
                     : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
@@ -874,22 +898,24 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            <label className="flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)]">
-              <Sparkles className="h-3.5 w-3.5 text-amber-400" />
-              <span className="hidden sm:inline">整理模型</span>
-              <select
-                value={modelOptionId}
-                onChange={(e) => setModelOptionId(e.target.value)}
-                className="bg-transparent text-[11px] font-medium text-[var(--text-primary)] outline-none"
-              >
-                {SUMMARY_MODEL_OPTIONS.map((opt) => (
-                  <option key={opt.id} value={opt.id} className="bg-[#141923] text-slate-100">
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            </label>
+          <div className="flex items-center gap-1.5 sm:gap-2">
+            {(!isCompact || (tab === 'daily' ? mobileDailyPane === 'list' : mobileLabPane === 'list')) && (
+              <label className="flex max-w-[66vw] items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px] text-[var(--text-secondary)] sm:max-w-none sm:px-2.5">
+                <Sparkles className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                <span className="hidden sm:inline">整理模型</span>
+                <select
+                  value={modelOptionId}
+                  onChange={(e) => setModelOptionId(e.target.value)}
+                  className="min-w-0 truncate bg-transparent text-[11px] font-medium text-[var(--text-primary)] outline-none"
+                >
+                  {SUMMARY_MODEL_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id} className="bg-[#141923] text-slate-100">
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
 
             <button
               type="button"
@@ -924,9 +950,16 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
 
         {/* ==================== TAB 1: DAILY WORK DIGEST ==================== */}
         {tab === 'daily' ? (
-          <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
+          <div className={`flex min-h-0 flex-1 overflow-hidden ${isCompact ? 'flex-col' : 'flex-row'}`}>
             {/* Left Sidebar: Date Picker + Activity Snapshot + History */}
-            <aside className="flex max-h-[38vh] w-full shrink-0 flex-col border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/50 md:max-h-none md:w-72 md:border-b-0 md:border-r">
+            {(!isCompact || mobileDailyPane === 'list' || !selectedDigest) && (
+            <aside
+              className={
+                isCompact
+                  ? 'flex min-h-0 w-full flex-1 flex-col overflow-y-auto overscroll-contain bg-[var(--bg-sidebar)]/50'
+                  : 'flex w-72 shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/50'
+              }
+            >
               <div className="space-y-3 border-b border-[var(--border-subtle)] p-3.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[11px] font-medium text-[var(--text-secondary)]">复盘日期</span>
@@ -1030,9 +1063,9 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
               </div>
 
               {/* Saved History List */}
-              <div className="flex-1 overflow-y-auto p-2.5">
+              <div className={isCompact ? 'p-2.5 pb-5' : 'min-h-0 flex-1 overflow-y-auto p-2.5'}>
                 <div className="mb-1.5 px-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                  历史工作日记（{digests.length}）
+                  历史工作日记（{digests.length}）{isCompact && digests.length > 0 ? ' · 点选阅读' : ''}
                 </div>
                 {digests.length === 0 ? (
                   <div className="rounded-xl border border-dashed border-[var(--border-subtle)] p-4 text-center text-[11px] text-[var(--text-muted)]">
@@ -1053,6 +1086,7 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
                             setSelectedDigestKey(d.dateKey);
                             setEditingDigest(false);
                             setConfirmDeleteDigestKey(null);
+                            if (isCompact) setMobileDailyPane('detail');
                           }}
                           className={`flex w-full flex-col gap-1 rounded-xl border px-2.5 py-2 text-left transition ${
                             active
@@ -1087,29 +1121,49 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
                 )}
               </div>
             </aside>
+            )}
 
             {/* Right Pane: Digest Reader / Editor */}
-            <section className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]/40">
+            {(!isCompact || (mobileDailyPane === 'detail' && Boolean(selectedDigest))) && (
+            <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]/40">
               {selectedDigest ? (
                 <>
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-5 py-3">
-                    <div className="min-w-0">
-                      <h3 className="truncate text-sm font-semibold text-[var(--text-primary)]">
-                        {selectedDigest.title}
-                      </h3>
-                      <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)]">
-                        <span>
-                          {selectedDigest.stats.workspaceCount} 个项目 · {selectedDigest.stats.taskCount} 个对话 ·{' '}
-                          {selectedDigest.stats.runCount} 轮协作
-                        </span>
-                        {selectedDigest.stats.computeJobCount > 0 && (
-                          <span>· {selectedDigest.stats.computeJobCount} 个算力任务</span>
-                        )}
-                        <span className="rounded bg-[var(--bg-hover)] px-1.5 py-0.2 font-mono text-[10px]">
-                          {selectedDigest.model || selectedDigest.provider}
-                        </span>
+                  <div
+                    className={`flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] ${
+                      isCompact ? 'px-3 py-2' : 'px-5 py-3'
+                    }`}
+                  >
+                    {isCompact ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingDigest(false);
+                          setMobileDailyPane('list');
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-hover)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)]"
+                      >
+                        <ChevronLeft className="h-3.5 w-3.5" />
+                        <span>返回列表</span>
+                      </button>
+                    ) : (
+                      <div className="min-w-0">
+                        <h3 className="truncate text-sm font-semibold text-[var(--text-primary)]">
+                          {selectedDigest.title}
+                        </h3>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)]">
+                          <span>
+                            {selectedDigest.stats.workspaceCount} 个项目 · {selectedDigest.stats.taskCount} 个对话 ·{' '}
+                            {selectedDigest.stats.runCount} 轮协作
+                          </span>
+                          {selectedDigest.stats.computeJobCount > 0 && (
+                            <span>· {selectedDigest.stats.computeJobCount} 个算力任务</span>
+                          )}
+                          <span className="rounded bg-[var(--bg-hover)] px-1.5 py-0.2 font-mono text-[10px]">
+                            {selectedDigest.model || selectedDigest.provider}
+                          </span>
+                        </div>
                       </div>
-                    </div>
+                    )}
 
                     <div className="flex items-center gap-1.5 text-xs">
                       {editingDigest ? (
@@ -1185,7 +1239,7 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
                     </div>
                   </div>
 
-                  <div className="min-h-0 flex-1 overflow-y-auto p-5">
+                  <div className={`min-h-0 flex-1 overflow-y-auto overscroll-contain ${isCompact ? 'p-3.5' : 'p-5'}`}>
                     {editingDigest ? (
                       <div className="flex h-full flex-col gap-3">
                         <input
@@ -1197,12 +1251,37 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
                         <textarea
                           value={digestDraftMd}
                           onChange={(e) => setDigestDraftMd(e.target.value)}
-                          className="min-h-[380px] flex-1 resize-none rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-input)] p-3.5 font-mono text-xs leading-relaxed outline-none focus:border-[var(--accent)]"
+                          className="min-h-[300px] flex-1 resize-none rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-input)] p-3.5 font-mono text-xs leading-relaxed outline-none focus:border-[var(--accent)]"
                         />
                       </div>
                     ) : (
-                      <div className="mx-auto max-w-2xl rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-popover)]/60 px-7 py-6 text-[14px] leading-7">
-                        <RichMarkdown content={selectedDigest.markdown} />
+                      <div className="mx-auto max-w-2xl space-y-3">
+                        {isCompact && (
+                          <div className="space-y-1 px-1">
+                            <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                              {selectedDigest.title}
+                            </h3>
+                            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                              <span>
+                                {selectedDigest.stats.workspaceCount} 个项目 · {selectedDigest.stats.taskCount} 个对话 ·{' '}
+                                {selectedDigest.stats.runCount} 轮协作
+                              </span>
+                              {selectedDigest.stats.computeJobCount > 0 && (
+                                <span>· {selectedDigest.stats.computeJobCount} 算力任务</span>
+                              )}
+                              <span className="rounded bg-[var(--bg-hover)] px-1.5 py-0.2 font-mono text-[10px]">
+                                {selectedDigest.model || selectedDigest.provider}
+                              </span>
+                            </div>
+                          </div>
+                        )}
+                        <div
+                          className={`rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-popover)]/60 text-[14px] leading-7 ${
+                            isCompact ? 'px-4 py-4' : 'px-7 py-6'
+                          }`}
+                        >
+                          <RichMarkdown content={selectedDigest.markdown} />
+                        </div>
                       </div>
                     )}
                   </div>
@@ -1237,12 +1316,18 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
                 </div>
               )}
             </section>
+            )}
           </div>
         ) : (
           /* ==================== TAB 2: PROJECT-LOCAL LAB NOTEBOOK ==================== */
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-            {/* Top Toolbar */}
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/40 px-4 py-2.5">
+            {/* Top Toolbar (hidden on mobile detail view to maximize reading space) */}
+            {(!isCompact || mobileLabPane === 'list') && (
+            <div
+              className={`flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/40 ${
+                isCompact ? 'px-3 py-2' : 'px-4 py-2.5'
+              }`}
+            >
               <div className="flex flex-wrap items-center gap-2">
                 <select
                   value={labWsId}
@@ -1455,9 +1540,10 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
                 </div>
               </div>
             </div>
+            )}
 
             {/* Batch Multi-Select Action Bar */}
-            {selectedEntryIds.length > 0 && (
+            {selectedEntryIds.length > 0 && (!isCompact || mobileLabPane === 'list') && (
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--accent)]/35 bg-[var(--accent-soft)] px-4 py-2 text-xs">
                 <span className="font-medium text-[var(--text-primary)]">
                   已选中 <span className="font-mono font-bold text-[var(--accent)]">{selectedEntryIds.length}</span>{' '}
@@ -1544,10 +1630,17 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
             )}
 
             {/* Main Split Body */}
-            <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
+            <div className={`flex min-h-0 flex-1 overflow-hidden ${isCompact ? 'flex-col' : 'flex-row'}`}>
               {/* Left Outline: Search + Status Filter + Custom Sections & Reorderable Entries */}
-              <aside className="flex max-h-[34vh] w-full shrink-0 flex-col border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/40 md:max-h-none md:w-80 md:border-b-0 md:border-r">
-                <div className="space-y-2 border-b border-[var(--border-subtle)] p-2.5">
+              {(!isCompact || mobileLabPane === 'list') && (
+              <aside
+                className={
+                  isCompact
+                    ? 'flex min-h-0 w-full flex-1 flex-col overflow-hidden bg-[var(--bg-sidebar)]/40'
+                    : 'flex w-80 shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/40'
+                }
+              >
+                <div className="shrink-0 space-y-2 border-b border-[var(--border-subtle)] p-2.5">
                   <div className="relative">
                     <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
                     <input
@@ -1575,7 +1668,7 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
                   </div>
                 </div>
 
-                <div className="min-h-0 flex-1 overflow-y-auto p-2.5">
+                <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-2.5">
                   {loadingLab ? (
                     <div className="flex items-center justify-center py-12 text-xs text-[var(--text-muted)]">
                       <Loader2 className="mr-2 h-4 w-4 animate-spin" />
@@ -1671,6 +1764,7 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
                                     setIsCreatingEntry(false);
                                     setEditingEntry(false);
                                     setConfirmDeleteEntryId(null);
+                                    if (isCompact) setMobileLabPane('detail');
                                   }}
                                   onContextMenu={(e) => {
                                     e.preventDefault();
@@ -1763,6 +1857,7 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
                                 setIsCreatingEntry(false);
                                 setEditingEntry(false);
                                 setConfirmDeleteEntryId(null);
+                                if (isCompact) setMobileLabPane('detail');
                               }}
                               onContextMenu={(e) => {
                                 e.preventDefault();
@@ -1802,19 +1897,35 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
                   )}
                 </div>
               </aside>
+              )}
 
               {/* Right Pane: Entry Reader or Split Markdown Editor */}
-              <section className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]/35">
+              {(!isCompact || mobileLabPane === 'detail') && (
+              <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]/35">
                 {editingEntry ? (
                   /* ---- EDIT / CREATE MODE ---- */
                   <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-                    <div className="space-y-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/30 px-4 py-3">
+                    <div className="shrink-0 space-y-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/30 px-3 py-2.5 sm:px-4 sm:py-3">
                       <div className="flex flex-wrap items-center gap-2">
+                        {isCompact && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingEntry(false);
+                              setIsCreatingEntry(false);
+                              setMobileLabPane('list');
+                            }}
+                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-hover)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
+                          >
+                            <ChevronLeft className="h-3.5 w-3.5" />
+                            <span>目录</span>
+                          </button>
+                        )}
                         <input
                           value={draftTitle}
                           onChange={(e) => setDraftTitle(e.target.value)}
                           placeholder="输入实验记录标题，例如：发射率 0.1~1.0 隐藏火焰信号占比敏感性扫描"
-                          className="min-w-[240px] flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-1.5 text-sm font-medium outline-none focus:border-[var(--accent)]"
+                          className="min-w-[180px] flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-1.5 text-sm font-medium outline-none focus:border-[var(--accent)]"
                         />
                         <button
                           type="button"
@@ -2014,45 +2125,60 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
                 ) : activeEntry ? (
                   /* ---- READING MODE ---- */
                   <>
-                    <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--border-subtle)] px-5 py-3.5">
-                      <div className="min-w-0 space-y-1.5">
-                        <h3 className="text-base font-semibold text-[var(--text-primary)]">{activeEntry.title}</h3>
-                        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                          <span
-                            className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium ${LAB_STATUS_META[activeEntry.status].badgeClass}`}
-                          >
-                            {LAB_STATUS_META[activeEntry.status].emoji}{' '}
-                            {LAB_STATUS_META[activeEntry.status].label}
-                          </span>
-                          <span className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-hover)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)]">
-                            <Layers className="h-3 w-3 text-[var(--accent)]" />
-                            {activeEntry.section}
-                          </span>
-                          <span className="font-mono text-[11px] text-[var(--text-muted)]">{activeEntry.date}</span>
-                          {activeEntry.tags.map((t) => (
+                    <div
+                      className={`flex shrink-0 flex-wrap items-start justify-between gap-2 border-b border-[var(--border-subtle)] ${
+                        isCompact ? 'items-center px-3 py-2' : 'gap-3 px-5 py-3.5'
+                      }`}
+                    >
+                      {isCompact ? (
+                        <button
+                          type="button"
+                          onClick={() => setMobileLabPane('list')}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-hover)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)]"
+                        >
+                          <ChevronLeft className="h-3.5 w-3.5" />
+                          <span>实验目录</span>
+                        </button>
+                      ) : (
+                        <div className="min-w-0 space-y-1.5">
+                          <h3 className="text-base font-semibold text-[var(--text-primary)]">{activeEntry.title}</h3>
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                             <span
-                              key={t}
-                              className="rounded-md bg-[var(--bg-active)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]"
+                              className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium ${LAB_STATUS_META[activeEntry.status].badgeClass}`}
                             >
-                              #{t}
+                              {LAB_STATUS_META[activeEntry.status].emoji}{' '}
+                              {LAB_STATUS_META[activeEntry.status].label}
                             </span>
-                          ))}
-                          {activeEntry.sourceTaskId && onJumpToTask && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                onJumpToTask(labWsId, activeEntry.sourceTaskId!);
-                                onClose();
-                              }}
-                              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] px-1.5 py-0.5 text-[10.5px] text-[var(--accent)] hover:bg-[var(--bg-hover)]"
-                              title="跳回产生这条实验记录的原对话"
-                            >
-                              <ExternalLink className="h-3 w-3" />
-                              <span>{activeEntry.sourceTaskTitle || '查看源对话'}</span>
-                            </button>
-                          )}
+                            <span className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-hover)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)]">
+                              <Layers className="h-3 w-3 text-[var(--accent)]" />
+                              {activeEntry.section}
+                            </span>
+                            <span className="font-mono text-[11px] text-[var(--text-muted)]">{activeEntry.date}</span>
+                            {activeEntry.tags.map((t) => (
+                              <span
+                                key={t}
+                                className="rounded-md bg-[var(--bg-active)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]"
+                              >
+                                #{t}
+                              </span>
+                            ))}
+                            {activeEntry.sourceTaskId && onJumpToTask && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onJumpToTask(labWsId, activeEntry.sourceTaskId!);
+                                  onClose();
+                                }}
+                                className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] px-1.5 py-0.5 text-[10.5px] text-[var(--accent)] hover:bg-[var(--bg-hover)]"
+                                title="跳回产生这条实验记录的原对话"
+                              >
+                                <ExternalLink className="h-3 w-3" />
+                                <span>{activeEntry.sourceTaskTitle || '查看源对话'}</span>
+                              </button>
+                            )}
+                          </div>
                         </div>
-                      </div>
+                      )}
 
                       <div className="relative flex flex-wrap items-center gap-1.5">
                         <button
@@ -2138,9 +2264,54 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
                       </div>
                     </div>
 
-                    <div className="min-h-0 flex-1 overflow-y-auto p-6">
-                      <div className="mx-auto max-w-3xl space-y-5">
-                        <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-popover)]/60 p-6">
+                    <div className={`min-h-0 flex-1 overflow-y-auto overscroll-contain ${isCompact ? 'p-3.5' : 'p-6'}`}>
+                      <div className="mx-auto max-w-3xl space-y-4 sm:space-y-5">
+                        {isCompact && (
+                          <div className="space-y-2 px-0.5">
+                            <h3 className="text-base font-semibold leading-snug text-[var(--text-primary)]">
+                              {activeEntry.title}
+                            </h3>
+                            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                              <span
+                                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium ${LAB_STATUS_META[activeEntry.status].badgeClass}`}
+                              >
+                                {LAB_STATUS_META[activeEntry.status].emoji}{' '}
+                                {LAB_STATUS_META[activeEntry.status].label}
+                              </span>
+                              <span className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-hover)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)]">
+                                <Layers className="h-3 w-3 text-[var(--accent)]" />
+                                {activeEntry.section}
+                              </span>
+                              <span className="font-mono text-[11px] text-[var(--text-muted)]">{activeEntry.date}</span>
+                              {activeEntry.tags.map((t) => (
+                                <span
+                                  key={t}
+                                  className="rounded-md bg-[var(--bg-active)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]"
+                                >
+                                  #{t}
+                                </span>
+                              ))}
+                              {activeEntry.sourceTaskId && onJumpToTask && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onJumpToTask(labWsId, activeEntry.sourceTaskId!);
+                                    onClose();
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] px-1.5 py-0.5 text-[10.5px] text-[var(--accent)] hover:bg-[var(--bg-hover)]"
+                                >
+                                  <ExternalLink className="h-3 w-3" />
+                                  <span>{activeEntry.sourceTaskTitle || '查看源对话'}</span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                        <div
+                          className={`rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-popover)]/60 ${
+                            isCompact ? 'p-4' : 'p-6'
+                          }`}
+                        >
                           <RichMarkdown content={activeEntry.bodyMd} workspaceId={labWsId} />
                         </div>
 
@@ -2231,6 +2402,7 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
                   </div>
                 )}
               </section>
+              )}
             </div>
           </div>
         )}

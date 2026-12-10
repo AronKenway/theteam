@@ -33,6 +33,7 @@ import type {
   VpsProfile,
 } from '@theteam/shared';
 import { daemonApi } from '../lib/api';
+import { useCompactViewport } from '../lib/useCompactViewport';
 
 interface ComputeNodesModalProps {
   open: boolean;
@@ -580,32 +581,152 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
 
   if (!open) return null;
 
+  const { isCompact, isShortLandscape } = useCompactViewport();
   const activeMetrics = selectedId === 'local' ? localMetrics : metricsByNode[selectedId] ?? null;
 
+  const policyBar = (
+    <div
+      className={`flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-card)]/45 ${
+        isCompact ? 'px-3.5 py-2' : 'px-5 py-2.5'
+      }`}
+    >
+      <div className="flex flex-wrap items-center gap-1.5 text-xs sm:gap-2">
+        <span className="font-medium text-[var(--text-secondary)]">AI 计算调度策略</span>
+        <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 text-[11px]">
+          {(
+            [
+              { id: 'local-only', label: '仅本机', title: 'AI 仅使用本机设备，不调用远程算力节点' },
+              { id: 'ask', label: '询问我（推荐）', title: 'AI 知道远程算力机，发起计算时在对话流里弹窗让你选本机或远程' },
+              { id: 'prefer-remote', label: '优先算力机', title: '自动增量同步代码并直接调度到默认远程算力机' },
+            ] as const
+          ).map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              title={opt.title}
+              onClick={() => onChangeComputePolicy(opt.id)}
+              className={`rounded-md px-2 py-1 font-medium transition sm:px-2.5 ${
+                computePolicy === opt.id
+                  ? 'bg-[var(--accent-solid)] text-white shadow-sm'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+      </div>
+      {nodes.length > 0 && computePolicy !== 'local-only' && (
+        <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+          <span>默认远程算力机：</span>
+          <select
+            value={preferredNodeId || nodes[0]?.id || ''}
+            onChange={(e) => onChangePreferredNodeId(e.target.value)}
+            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+          >
+            {nodes.map((n) => (
+              <option key={n.id} value={n.id}>
+                {n.name}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+    </div>
+  );
+
+  const compactDeviceStrip = (
+    <div className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/70 px-3 py-2">
+      <button
+        type="button"
+        onClick={() => {
+          setEditingForm(null);
+          setSelectedId('local');
+        }}
+        className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
+          !editingForm && selectedId === 'local'
+            ? 'border-[var(--accent)]/70 bg-[var(--bg-active)] text-[var(--text-primary)]'
+            : 'border-[var(--border-subtle)] bg-[var(--bg-card)]/70 text-[var(--text-secondary)]'
+        }`}
+      >
+        <Laptop className="h-3.5 w-3.5 text-[var(--accent)]" />
+        <span>本机设备</span>
+        <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+      </button>
+
+      {nodes.map((node) => {
+        const m = metricsByNode[node.id];
+        const isSelected = !editingForm && selectedId === node.id;
+        return (
+          <button
+            key={node.id}
+            type="button"
+            onClick={() => {
+              setEditingForm(null);
+              setSelectedId(node.id);
+              setProvisionMsg(null);
+              setProvisionErr(null);
+            }}
+            className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
+              isSelected
+                ? 'border-[var(--accent)]/70 bg-[var(--bg-active)] text-[var(--text-primary)]'
+                : 'border-[var(--border-subtle)] bg-[var(--bg-card)]/70 text-[var(--text-secondary)]'
+            }`}
+          >
+            <Server className="h-3.5 w-3.5 text-[var(--accent)]" />
+            <span className="max-w-[140px] truncate">{node.name}</span>
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${m?.online ? 'bg-emerald-400' : 'bg-zinc-500'}`}
+            />
+          </button>
+        );
+      })}
+
+      <button
+        type="button"
+        onClick={openCreateForm}
+        className="inline-flex shrink-0 items-center gap-1 rounded-xl bg-[var(--accent-solid)] px-2.5 py-1.5 text-xs font-semibold text-white"
+      >
+        <Plus className="h-3.5 w-3.5" />
+        <span>添加</span>
+      </button>
+    </div>
+  );
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 px-3 pb-[max(1rem,env(safe-area-inset-bottom))] pt-[max(1rem,env(safe-area-inset-top))] backdrop-blur-sm sm:p-4">
-      <div className="flex h-[84vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-popover)] shadow-2xl">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 px-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-[max(0.5rem,env(safe-area-inset-top))] backdrop-blur-sm sm:px-4">
+      <div
+        className={`flex w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-popover)] shadow-2xl ${
+          isCompact ? 'h-[92dvh] max-h-[92dvh]' : 'h-[84dvh]'
+        }`}
+      >
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent)]">
+        <div
+          className={`flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] ${
+            isCompact ? 'px-3.5 py-2.5' : 'px-5 py-3.5'
+          }`}
+        >
+          <div className="flex min-w-0 items-center gap-2.5">
+            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent)] sm:h-8 sm:w-8">
               <Server className="h-4 w-4" />
             </div>
-            <div>
-              <div className="text-sm font-semibold text-[var(--text-primary)]">算力设备与远程计算节点</div>
-              <div className="text-[11px] text-[var(--text-muted)]">
-                统一管理本机与实验室/云端 GPU 算力机 · 实时查看显存占用、隔离中继穿透与后台长任务
-              </div>
+            <div className="min-w-0">
+              <div className="truncate text-sm font-semibold text-[var(--text-primary)]">算力设备与远程计算节点</div>
+              {!isCompact && (
+                <div className="text-[11px] text-[var(--text-muted)]">
+                  统一管理本机与实验室/云端 GPU 算力机 · 实时查看显存占用、隔离中继穿透与后台长任务
+                </div>
+              )}
             </div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
             <button
               type="button"
               onClick={() => void refreshAll()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2 py-1.5 text-xs text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] sm:px-2.5"
             >
               <RefreshCw className="h-3.5 w-3.5" />
-              <span>刷新全部</span>
+              <span>{isCompact ? '刷新' : '刷新全部'}</span>
             </button>
             <button
               type="button"
@@ -617,56 +738,25 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
           </div>
         </div>
 
-        {/* AI Compute Routing Policy Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-card)]/45 px-5 py-2.5">
-          <div className="flex items-center gap-2 text-xs">
-            <span className="font-medium text-[var(--text-secondary)]">AI 计算调度策略</span>
-            <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 text-[11px]">
-              {(
-                [
-                  { id: 'local-only', label: '仅本机', title: 'AI 仅使用本机设备，不调用远程算力节点' },
-                  { id: 'ask', label: '询问我（推荐）', title: 'AI 知道远程算力机，发起计算时在对话流里弹窗让你选本机或远程' },
-                  { id: 'prefer-remote', label: '优先算力机', title: '自动增量同步代码并直接调度到默认远程算力机' },
-                ] as const
-              ).map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  title={opt.title}
-                  onClick={() => onChangeComputePolicy(opt.id)}
-                  className={`rounded-md px-2.5 py-1 font-medium transition ${
-                    computePolicy === opt.id
-                      ? 'bg-[var(--accent-solid)] text-white shadow-sm'
-                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-          </div>
-          {nodes.length > 0 && computePolicy !== 'local-only' && (
-            <div className="flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
-              <span>默认远程算力机：</span>
-              <select
-                value={preferredNodeId || nodes[0]?.id || ''}
-                onChange={(e) => onChangePreferredNodeId(e.target.value)}
-                className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
-              >
-                {nodes.map((n) => (
-                  <option key={n.id} value={n.id}>
-                    {n.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-        </div>
+        {/* AI Compute Routing Policy Bar (pinned on tall viewports; scrolls with body in short landscape) */}
+        {!isShortLandscape && policyBar}
 
         {/* Body */}
-        <div className="flex min-h-0 flex-1">
-          {/* Left Device List */}
-          <aside className="flex w-72 shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/70 p-3">
+        <div
+          className={`flex min-h-0 flex-1 ${
+            isCompact
+              ? isShortLandscape
+                ? 'flex-col overflow-y-auto overscroll-contain'
+                : 'flex-col overflow-hidden'
+              : 'flex-row overflow-hidden'
+          }`}
+        >
+          {isShortLandscape && policyBar}
+          {isCompact ? (
+            compactDeviceStrip
+          ) : (
+            /* Left Device List (Desktop) */
+            <aside className="flex w-72 shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/70 p-3">
             <div className="mb-2 px-1 text-[11px] font-medium text-[var(--text-muted)]">本机设备</div>
             <button
               type="button"
@@ -813,9 +903,14 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
               <span>添加算力服务器</span>
             </button>
           </aside>
+          )}
 
           {/* Right Detail / Form Area */}
-          <div className="min-w-0 flex-1 overflow-y-auto p-5">
+          <div
+            className={`min-w-0 flex-1 ${
+              isShortLandscape ? 'p-3.5' : 'min-h-0 overflow-y-auto overscroll-contain p-3.5 sm:p-5'
+            }`}
+          >
             {editingForm ? (
               <form onSubmit={(e) => void handleSaveForm(e)} className="mx-auto max-w-2xl space-y-4">
                 <div className="flex items-center justify-between">
@@ -837,7 +932,7 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                   </div>
                 )}
 
-                <div className="grid grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div>
                     <label className="mb-1 block text-xs text-[var(--text-secondary)]">设备名称</label>
                     <input
@@ -930,7 +1025,7 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                         ))}
                       </select>
                     </div>
-                    <div className="grid grid-cols-2 gap-3">
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                       <div>
                         <label className="mb-1 block text-xs text-[var(--text-secondary)]">
                           VPS 隔离转发账号（自动建无 Shell 账号）
@@ -1164,12 +1259,12 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                 )}
 
                 {/* Sub-Tabs */}
-                <div className="flex items-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/60 p-1">
+                <div className="flex items-center gap-1 overflow-x-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/60 p-1">
                   {(
                     [
-                      { id: 'status', label: '硬件状态与体检', icon: Activity },
-                      { id: 'deploy', label: '连接部署向导', icon: ShieldCheck },
-                      { id: 'jobs', label: '远程试跑与后台任务', icon: Terminal },
+                      { id: 'status', label: '硬件状态与体检', shortLabel: '硬件状态', icon: Activity },
+                      { id: 'deploy', label: '连接部署向导', shortLabel: '部署向导', icon: ShieldCheck },
+                      { id: 'jobs', label: '远程试跑与后台任务', shortLabel: '后台任务', icon: Terminal },
                     ] as const
                   ).map((t) => {
                     const Icon = t.icon;
@@ -1178,14 +1273,14 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                         key={t.id}
                         type="button"
                         onClick={() => setDetailTab(t.id)}
-                        className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                        className={`flex flex-1 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-medium transition sm:px-3 ${
                           detailTab === t.id
                             ? 'bg-[var(--bg-active)] text-[var(--text-primary)] shadow-sm'
                             : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                         }`}
                       >
                         <Icon className="h-3.5 w-3.5" />
-                        <span>{t.label}</span>
+                        <span>{isCompact ? t.shortLabel : t.label}</span>
                       </button>
                     );
                   })}

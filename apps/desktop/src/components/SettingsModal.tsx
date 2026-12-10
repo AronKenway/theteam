@@ -38,6 +38,7 @@ import type {
   WorkspaceConfig,
 } from '@theteam/shared';
 import { daemonApi, exitDesktopApp, openExternalPath, type AppUpdateInfo, type AppUpdateProgress } from '../lib/api';
+import { useCompactViewport } from '../lib/useCompactViewport';
 import {
   clampEffortForModel,
   EFFORT_META,
@@ -185,6 +186,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onLogoutRemote,
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTabId>('appearance');
+  const { isCompact } = useCompactViewport();
 
   // Personal Profile draft state
   const [profileDisplayName, setProfileDisplayName] = useState(userProfile.displayName || '');
@@ -541,16 +543,34 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 px-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-[max(0.5rem,env(safe-area-inset-top))] backdrop-blur-xs sm:p-4">
-      <div className="prism-popover animate-prism-pop flex h-[90dvh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl text-[var(--text-primary)] md:h-[82vh] md:flex-row">
-        {/* Left Tab Navigation Sidebar (horizontal strip on mobile) */}
-        <aside className="flex shrink-0 flex-col border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/80 p-2 md:w-[196px] md:border-b-0 md:border-r md:p-3">
-          <div className="mb-1.5 hidden items-center gap-2 px-2 py-1 md:mb-3 md:flex">
-            <Sparkles className="h-4 w-4 text-[var(--accent)]" />
-            <span className="text-sm font-semibold">设置</span>
-          </div>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 px-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-[max(0.5rem,env(safe-area-inset-top))] backdrop-blur-xs sm:px-4">
+      <div
+        className={`prism-popover animate-prism-pop flex w-full max-w-4xl overflow-hidden rounded-2xl text-[var(--text-primary)] ${
+          isCompact ? 'h-[92dvh] flex-col' : 'h-[82dvh] flex-row'
+        }`}
+      >
+        {/* Left Tab Navigation Sidebar (horizontal strip on mobile & short landscape) */}
+        <aside
+          className={`flex shrink-0 flex-col bg-[var(--bg-sidebar)]/80 ${
+            isCompact
+              ? 'border-b border-[var(--border-subtle)] p-2'
+              : 'w-[196px] border-r border-[var(--border-subtle)] p-3'
+          }`}
+        >
+          {!isCompact && (
+            <div className="mb-3 flex items-center gap-2 px-2 py-1">
+              <Sparkles className="h-4 w-4 text-[var(--accent)]" />
+              <span className="text-sm font-semibold">设置</span>
+            </div>
+          )}
 
-          <nav className="flex flex-row gap-1 overflow-x-auto md:flex-1 md:flex-col md:space-y-1 md:overflow-x-visible">
+          <nav
+            className={
+              isCompact
+                ? 'flex flex-row gap-1 overflow-x-auto'
+                : 'flex flex-1 flex-col space-y-1 overflow-y-auto'
+            }
+          >
             {TABS.map((tab) => {
               const active = tab.id === activeTab;
               return (
@@ -558,7 +578,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   key={tab.id}
                   type="button"
                   onClick={() => setActiveTab(tab.id)}
-                  className={`flex shrink-0 items-center gap-2 rounded-xl px-2.5 py-2 text-left transition md:w-full md:gap-2.5 md:px-3 md:py-2.5 ${
+                  className={`flex shrink-0 items-center rounded-xl text-left transition ${
+                    isCompact ? 'gap-1.5 px-2.5 py-1.5' : 'w-full gap-2.5 px-3 py-2.5'
+                  } ${
                     active
                       ? 'prism-nav-active text-[var(--text-primary)]'
                       : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
@@ -569,34 +591,44 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </span>
                   <div className="min-w-0">
                     <div className="whitespace-nowrap text-xs font-semibold leading-tight">{tab.label}</div>
-                    <div className="mt-0.5 hidden truncate text-[10px] text-[var(--text-muted)] md:block">{tab.desc}</div>
+                    {!isCompact && (
+                      <div className="mt-0.5 truncate text-[10px] text-[var(--text-muted)]">{tab.desc}</div>
+                    )}
                   </div>
                 </button>
               );
             })}
           </nav>
 
-          <div className="border-t border-[var(--border-subtle)] px-2 pt-3 font-mono text-[10px] text-[var(--text-muted)]">
-            奇迹小组 · The Team
-          </div>
+          {!isCompact && (
+            <div className="border-t border-[var(--border-subtle)] px-2 pt-3 font-mono text-[10px] text-[var(--text-muted)]">
+              奇迹小组 · The Team
+            </div>
+          )}
         </aside>
 
         {/* Right Tab Content Pane */}
-        <div className="flex min-w-0 flex-1 flex-col">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           {/* Top Bar */}
-          <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-6 py-3.5">
-            <div>
+          <div
+            className={`flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] ${
+              isCompact ? 'px-4 py-2.5' : 'px-6 py-3.5'
+            }`}
+          >
+            <div className="min-w-0">
               <h2 className="text-sm font-semibold">
                 {TABS.find((t) => t.id === activeTab)?.label}
               </h2>
-              <p className="text-[11px] text-[var(--text-muted)]">
-                {activeTab === 'appearance' && '自定义四套光学主题、对话字号与低耗能动效'}
-                {activeTab === 'profile' && '设置你的头像、显示名，以及同步给三家模型的统一称呼与偏好'}
-                {activeTab === 'models' && '管理三家 AI 默认模型、思考强度、VPS SSH 零入侵连接与项目存储'}
-                {activeTab === 'mcp' && '管理 奇迹小组 内置脱敏桥接与外部 stdio / HTTP MCP 工具服务器'}
-                {activeTab === 'skills' && '统一发现与管理 奇迹小组 / Antigravity / Codex Skills，输入框打 / 即用'}
-                {activeTab === 'remote' && '安全开启局域网 / 手机远程控制台，扫码配对即可多端同步对话与审批'}
-              </p>
+              {!isCompact && (
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  {activeTab === 'appearance' && '自定义四套光学主题、对话字号与低耗能动效'}
+                  {activeTab === 'profile' && '设置你的头像、显示名，以及同步给三家模型的统一称呼与偏好'}
+                  {activeTab === 'models' && '管理三家 AI 默认模型、思考强度、VPS SSH 零入侵连接与项目存储'}
+                  {activeTab === 'mcp' && '管理 奇迹小组 内置脱敏桥接与外部 stdio / HTTP MCP 工具服务器'}
+                  {activeTab === 'skills' && '统一发现与管理 奇迹小组 / Antigravity / Codex Skills，输入框打 / 即用'}
+                  {activeTab === 'remote' && '安全开启局域网 / 手机远程控制台，扫码配对即可多端同步对话与审批'}
+                </p>
+              )}
             </div>
             <button
               type="button"
@@ -608,7 +640,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
 
           {/* Scrollable Body */}
-          <div className="flex-1 space-y-6 overflow-y-auto p-6">
+          <div className={`min-h-0 flex-1 space-y-6 overflow-y-auto overscroll-contain ${isCompact ? 'p-4' : 'p-6'}`}>
             {/* ==================== TAB 1: APPEARANCE ==================== */}
             {activeTab === 'appearance' && (
               <>

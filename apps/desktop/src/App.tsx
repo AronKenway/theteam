@@ -77,6 +77,7 @@ import {
   subscribeRemoteUnauthorized,
 } from './lib/api';
 import { clampEffortForModel, normalizeModelId } from './lib/modelCatalog';
+import { useCompactViewport } from './lib/useCompactViewport';
 import { ArtifactPreviewPane } from './components/ArtifactPreviewPane';
 import { AmbientAuraCanvas } from './components/AmbientAuraCanvas';
 import { ClaudeWebImportModal } from './components/ClaudeWebImportModal';
@@ -483,22 +484,12 @@ export function App() {
       ? { status: 'ready', mode: 'local' }
       : { status: 'checking', mode: 'local' },
   );
-  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
-    typeof window !== 'undefined' ? window.matchMedia('(max-width: 767px)').matches : false,
-  );
+  const { isCompact: isMobileViewport } = useCompactViewport();
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
 
   useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const mq = window.matchMedia('(max-width: 767px)');
-    const onChange = (e: MediaQueryListEvent) => {
-      setIsMobileViewport(e.matches);
-      if (!e.matches) setMobileSidebarOpen(false);
-    };
-    setIsMobileViewport(mq.matches);
-    mq.addEventListener('change', onChange);
-    return () => mq.removeEventListener('change', onChange);
-  }, []);
+    if (!isMobileViewport) setMobileSidebarOpen(false);
+  }, [isMobileViewport]);
 
   useEffect(() => {
     if (isTauriDesktopEnv()) return;
@@ -681,8 +672,12 @@ export function App() {
     }
     const ro = new ResizeObserver(update);
     ro.observe(el);
-    return () => ro.disconnect();
-  }, [remoteAuth.status]);
+    window.addEventListener('orientationchange', update);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('orientationchange', update);
+    };
+  }, [remoteAuth.status, isMobileViewport]);
 
   useEffect(() => {
     const onResize = () => {

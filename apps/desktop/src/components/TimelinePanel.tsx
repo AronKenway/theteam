@@ -52,6 +52,7 @@ import { dispatchNeedsConfirmation } from '@theteam/shared';
 import { daemonApi, getDaemonUrl } from '../lib/api';
 import { getProviderContextSpec } from '../lib/modelCatalog';
 import { parseTimelineMessage, stripHandoffForDisplay } from '../lib/timelineMessage';
+import { useCompactViewport } from '../lib/useCompactViewport';
 import { AmbientAuraCanvas } from './AmbientAuraCanvas';
 import { ImageLightbox } from './ImageLightbox';
 import { ArtifactContextMenu, type ArtifactMenuState } from './ArtifactContextMenu';
@@ -1354,6 +1355,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   const [sideAskTarget, setSideAskTarget] = useState<SideAskTarget | null>(null);
   const [daemonBase, setDaemonBase] = useState('http://127.0.0.1:47821');
   const [lightboxImg, setLightboxImg] = useState<{ url: string; name: string } | null>(null);
+  const { isCompact: isCompactViewport, isShortLandscape } = useCompactViewport();
   const [artifactMenu, setArtifactMenu] = useState<ArtifactMenuState | null>(null);
   const [artifactToast, setArtifactToast] = useState<string | null>(null);
   const [composerHeight, setComposerHeight] = useState<number | null>(() => readSavedComposerHeight());
@@ -2113,20 +2115,26 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       </div>
 
       {/* Floating Group-Chat Prism Composer */}
-      <div className="relative z-20 px-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-2 sm:px-5 sm:pb-4 lg:px-8 xl:px-10">
+      <div
+        className={`relative z-20 px-2.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:px-5 lg:px-8 xl:px-10 ${
+          isShortLandscape ? 'pt-1' : 'pt-2 sm:pb-4'
+        }`}
+      >
         <div className="relative mx-auto w-full max-w-[78rem]">
-          {/* Dual Sitting Pixel Mascots (hidden on narrow mobile screens to avoid composer overlap) */}
-          <div className="hidden sm:block">
-            <PixelMascots
-              visible={showMascots}
-              isBusy={isStreaming}
-              onStartRoundtable={() => onOpenRoundtable(input)}
-              freshHint={mascotFreshHint}
-              onAcceptFreshHint={() => onArmOneShotFresh?.()}
-              onDismissFreshHint={handleDismissFreshHint}
-              eveningNudge={eveningNudge}
-            />
-          </div>
+          {/* Dual Sitting Pixel Mascots (hidden on compact portrait & landscape phones to avoid covering chat) */}
+          {!isCompactViewport && (
+            <div>
+              <PixelMascots
+                visible={showMascots}
+                isBusy={isStreaming}
+                onStartRoundtable={() => onOpenRoundtable(input)}
+                freshHint={mascotFreshHint}
+                onAcceptFreshHint={() => onArmOneShotFresh?.()}
+                onDismissFreshHint={handleDismissFreshHint}
+                eveningNudge={eveningNudge}
+              />
+            </div>
+          )}
 
           {/* Popovers */}
           <ModelPickerPopover
@@ -2673,7 +2681,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             )}
 
             <SmoothCaretTextarea
-              rows={2}
+              rows={isShortLandscape ? 1 : 2}
               value={input}
               onChange={(val, pos) => {
                 setInput(val);
