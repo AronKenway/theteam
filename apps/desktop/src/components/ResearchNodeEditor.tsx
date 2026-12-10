@@ -232,10 +232,10 @@ export const ResearchNodeEditor: React.FC<ResearchNodeEditorProps> = ({
         </div>
         {error && <div className="mb-3 rounded-lg border border-red-400/40 bg-red-500/10 px-3 py-2 text-sm text-red-300">{error}</div>}
         <div className="grid gap-3 sm:grid-cols-2">
-          <label className="sm:col-span-2 text-sm">人话短标题 <span className="text-xs text-[var(--text-muted)]">（建议 4～10 字，扫一眼知道在干嘛）</span>
+          <label className="sm:col-span-2 text-sm">节点标题 <span className="text-xs text-[var(--text-muted)]">（建议 4～10 字，直观概括核心主题）</span>
             <input autoFocus value={title} onChange={(event) => { setTitle(event.target.value); markDirty('title'); }} onKeyDown={handleKeyDown} placeholder="如：居中窗口选型、双色测温方案、三工况验收" className="mt-1 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-input)] px-3 py-2" />
           </label>
-          <label className="sm:col-span-2 text-sm">一句话进展 / 结论 <span className="text-xs text-[var(--text-muted)]">（≤ 28 字，直接显示在流程图卡片上）</span>
+          <label className="sm:col-span-2 text-sm">核心摘要 <span className="text-xs text-[var(--text-muted)]">（一句话概括进展或结论，直接显示在脉络图卡片上）</span>
             <input value={summary} onChange={(event) => { setSummary(event.target.value); markDirty('summary'); }} placeholder="如：先定视域再解盲区，SSIM 提升至 0.66" className="mt-1 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-input)] px-3 py-2" />
           </label>
           <label className="text-sm">阶段

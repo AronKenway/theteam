@@ -41,7 +41,7 @@ interface ModelOption {
 }
 
 const MODEL_OPTIONS: ModelOption[] = [
-  { id: 'gemini-hydrogen', label: 'Gemini 4 Hydrogen（默认 · 最轻快省额度）', provider: 'gemini-local', model: 'gemini-4-hydrogen' },
+  { id: 'gemini-hydrogen', label: 'Gemini 4 Hydrogen（默认 · 轻快省额度）', provider: 'gemini-local', model: 'gemini-4-hydrogen' },
   { id: 'gemini-neon', label: 'Gemini 4 Neon（本地 · 均衡梳理）', provider: 'gemini-local', model: 'gemini-4-neon' },
   { id: 'gemini-carbon', label: 'Gemini 4 Carbon（本地 · 深度架构）', provider: 'gemini-local', model: 'gemini-4-carbon' },
   { id: 'claude-haiku', label: 'Claude Haiku（VPS · 轻量快速）', provider: 'claude-vps', model: 'haiku' },
@@ -70,18 +70,16 @@ export const ResearchOrganizeModal: React.FC<ResearchOrganizeModalProps> = ({
   onApplied,
 }) => {
   const hasNodes = graph.nodes.length > 0;
-  const resolveDefaultMode = useCallback(
-    (): ResearchOrganizeMode => {
-      if (initialMode) {
-        if (initialMode === 'simplify' && !hasNodes) return 'auto';
-        return initialMode;
-      }
-      return hasNodes ? 'simplify' : 'auto';
-    },
-    [initialMode, hasNodes],
-  );
 
-  const [mode, setMode] = useState<ResearchOrganizeMode>(() => resolveDefaultMode());
+  const getDefaultMode = (): ResearchOrganizeMode => {
+    if (initialMode) {
+      if (initialMode === 'simplify' && !hasNodes) return 'auto';
+      return initialMode;
+    }
+    return hasNodes ? 'simplify' : 'auto';
+  };
+
+  const [mode, setMode] = useState<ResearchOrganizeMode>(getDefaultMode);
   const [modelOptionId, setModelOptionId] = useState<string>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
@@ -98,7 +96,8 @@ export const ResearchOrganizeModal: React.FC<ResearchOrganizeModalProps> = ({
   const [proposal, setProposal] = useState<ResearchOrganizeProposal | null>(null);
   const [applyStages, setApplyStages] = useState(true);
   const [selectedRefKeys, setSelectedRefKeys] = useState<Set<string>>(() => new Set());
-  const autoTriggeredRef = useRef(false);
+
+  const wasOpenRef = useRef(false);
 
   const selectedModel = useMemo(
     () => MODEL_OPTIONS.find((m) => m.id === modelOptionId) ?? MODEL_OPTIONS[0],
@@ -106,8 +105,9 @@ export const ResearchOrganizeModal: React.FC<ResearchOrganizeModalProps> = ({
   );
 
   const runPropose = useCallback(
-    async (overrideMode?: ResearchOrganizeMode) => {
+    async (overrideMode?: ResearchOrganizeMode, overrideHint?: string) => {
       const targetMode = overrideMode ?? mode;
+      const targetHint = overrideHint !== undefined ? overrideHint : userHint;
       setProposing(true);
       setError(null);
       try {
@@ -116,11 +116,10 @@ export const ResearchOrganizeModal: React.FC<ResearchOrganizeModalProps> = ({
           taskId: targetMode === 'incremental' ? activeTaskId || undefined : undefined,
           provider: selectedModel.provider,
           model: selectedModel.model,
-          userHint: userHint.trim() || undefined,
+          userHint: targetHint.trim() || undefined,
         });
         setProposal(res.proposal);
         setSelectedRefKeys(new Set(res.proposal.nodes.map((n) => n.refKey)));
-        // Default: apply stage proposals if any stage is created/renamed/removed
         const hasStageDelta = res.proposal.stages.some((s) => s.action !== 'keep');
         setApplyStages(targetMode === 'auto' ? true : hasStageDelta);
       } catch (err) {
@@ -132,21 +131,33 @@ export const ResearchOrganizeModal: React.FC<ResearchOrganizeModalProps> = ({
     [workspaceId, mode, activeTaskId, selectedModel, userHint],
   );
 
+  const runProposeRef = useRef(runPropose);
+  runProposeRef.current = runPropose;
+
+  // Reset modal state ONLY when transitioning from closed -> open (never on mode/input edits!)
   useEffect(() => {
     if (!open) {
-      autoTriggeredRef.current = false;
+      wasOpenRef.current = false;
       return;
     }
-    const nextMode = resolveDefaultMode();
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
+
+    const nextMode: ResearchOrganizeMode = initialMode
+      ? initialMode === 'simplify' && !hasNodes
+        ? 'auto'
+        : initialMode
+      : hasNodes
+        ? 'simplify'
+        : 'auto';
     setMode(nextMode);
     setProposal(null);
     setError(null);
     setUserHint('');
-    if (autoRunOnOpen && !autoTriggeredRef.current) {
-      autoTriggeredRef.current = true;
-      void runPropose(nextMode);
+    if (autoRunOnOpen) {
+      void runProposeRef.current(nextMode, '');
     }
-  }, [open, resolveDefaultMode, autoRunOnOpen, runPropose]);
+  }, [open, initialMode, hasNodes, autoRunOnOpen]);
 
   useEffect(() => {
     if (!open) return;
@@ -221,7 +232,7 @@ export const ResearchOrganizeModal: React.FC<ResearchOrganizeModalProps> = ({
             <div className="min-w-0">
               <h2 className="truncate text-sm font-semibold">AI 智能梳理研究脉络 · {workspaceName}</h2>
               <p className="truncate text-[11px] text-[var(--text-muted)]">
-                先预览对比、再确认应用；绝不删除已有节点或覆盖专业详情卡片
+                先预览对比、再确认应用；完整保留已有节点与详细卡片
               </p>
             </div>
           </div>
@@ -248,16 +259,16 @@ export const ResearchOrganizeModal: React.FC<ResearchOrganizeModalProps> = ({
               }}
               className={`rounded-xl border p-3 text-left transition disabled:cursor-not-allowed disabled:opacity-40 ${
                 mode === 'simplify'
-                  ? 'border-[#9B72CB]/60 bg-[#9B72CB]/14'
+                  ? 'border-[#9B72CB]/65 bg-[#9B72CB]/16 shadow-sm'
                   : 'border-[var(--border-subtle)] bg-[var(--bg-card)]/60 hover:border-[var(--border-strong)]'
               }`}
             >
               <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
                 <Wand2 className="h-3.5 w-3.5 text-[#C084FC]" />
-                <span>一键人话精简</span>
+                <span>提炼与优化</span>
               </div>
               <p className="mt-1 text-[11px] leading-relaxed text-[var(--text-muted)]">
-                把现有长黑话标题改成 4～10 字直白短名 + 补齐一句话结论，原文细节全保留。
+                将冗长节点名提炼为简洁直观的短标题，并补齐一句话核心摘要，原有细节全保留。
               </p>
             </button>
 
@@ -270,16 +281,16 @@ export const ResearchOrganizeModal: React.FC<ResearchOrganizeModalProps> = ({
               }}
               className={`rounded-xl border p-3 text-left transition disabled:opacity-40 ${
                 mode === 'auto'
-                  ? 'border-sky-400/60 bg-sky-500/12'
+                  ? 'border-sky-400/65 bg-sky-500/14 shadow-sm'
                   : 'border-[var(--border-subtle)] bg-[var(--bg-card)]/60 hover:border-[var(--border-strong)]'
               }`}
             >
               <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
                 <Compass className="h-3.5 w-3.5 text-sky-400" />
-                <span>自动分阶段 &amp; 建树</span>
+                <span>重构阶段与脉络</span>
               </div>
               <p className="mt-1 text-[11px] leading-relaxed text-[var(--text-muted)]">
-                自动分析项目对话与文档，动态归纳 3～6 个贴合本项目的阶段并生成完整脉络。
+                自动分析项目对话与文档，动态划分贴合本项目的 3～6 个自然阶段并梳理完整脉络。
               </p>
             </button>
 
@@ -292,16 +303,16 @@ export const ResearchOrganizeModal: React.FC<ResearchOrganizeModalProps> = ({
               }}
               className={`rounded-xl border p-3 text-left transition disabled:opacity-40 ${
                 mode === 'incremental'
-                  ? 'border-emerald-400/60 bg-emerald-500/12'
+                  ? 'border-emerald-400/65 bg-emerald-500/14 shadow-sm'
                   : 'border-[var(--border-subtle)] bg-[var(--bg-card)]/60 hover:border-[var(--border-strong)]'
               }`}
             >
               <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
                 <Zap className="h-3.5 w-3.5 text-emerald-400" />
-                <span>增量同步最新进展</span>
+                <span>同步最新进展</span>
               </div>
               <p className="mt-1 text-[11px] leading-relaxed text-[var(--text-muted)]">
-                结合刚同步的 Spec / Memory 与近期对话，只增补新分支或更新已有节点进度。
+                结合最新的 Spec / Memory 与近期对话，增量更新已有节点进度或补充新分支。
               </p>
             </button>
           </div>
@@ -354,7 +365,7 @@ export const ResearchOrganizeModal: React.FC<ResearchOrganizeModalProps> = ({
             <div className="flex flex-col items-center justify-center gap-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/50 py-12 text-center">
               <Loader2 className="h-6 w-6 animate-spin text-[#C084FC]" />
               <div className="text-xs font-medium text-[var(--text-primary)]">
-                正在调用 {selectedModel.label.split('（')[0]} 分析项目脉络与提炼人话摘要…
+                正在调用 {selectedModel.label.split('（')[0]} 分析项目脉络与提炼摘要…
               </div>
               <p className="text-[11px] text-[var(--text-muted)]">
                 静默只读分析，不影响任何活跃对话与 Prompt 缓存，约需 8～20 秒
@@ -367,7 +378,7 @@ export const ResearchOrganizeModal: React.FC<ResearchOrganizeModalProps> = ({
             <div className="space-y-4">
               {proposal.rationale && (
                 <div className="rounded-xl border border-[#9B72CB]/30 bg-[#9B72CB]/10 px-3.5 py-2.5 text-xs leading-relaxed text-[#E9D5FF]">
-                  <span className="mr-1.5 font-semibold text-[#C084FC]">AI 梳理思路：</span>
+                  <span className="mr-1.5 font-semibold text-[#C084FC]">梳理思路：</span>
                   {proposal.rationale}
                 </div>
               )}

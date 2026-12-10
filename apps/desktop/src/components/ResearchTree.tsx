@@ -342,7 +342,7 @@ export const ResearchSidebarTree: React.FC<ResearchSidebarTreeProps> = ({
             <button
               type="button"
               onClick={() => onOpenOrganize(graph.nodes.length > 0 ? 'simplify' : 'auto')}
-              title="AI 自动分阶段、梳理节点或一键人话精简"
+              title="AI 自动分阶段、梳理脉络与提炼摘要"
               className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10px] font-medium text-[#C4A6EC] transition hover:bg-[#9B72CB]/15"
             >
               <Sparkles className="h-3 w-3" />
@@ -372,7 +372,7 @@ export const ResearchSidebarTree: React.FC<ResearchSidebarTreeProps> = ({
 
       {graph.nodes.length === 0 && (
         <div className="mb-2 space-y-1.5 rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-canvas)]/45 p-2.5 text-[10px] leading-relaxed text-[var(--text-muted)]">
-          <p>自动分析项目对话与文档，生成贴合本项目的阶段与人话节点：</p>
+          <p>自动分析项目对话与文档，动态划分阶段并生成清晰脉络：</p>
           {onOpenOrganize && (
             <button
               type="button"
@@ -380,7 +380,7 @@ export const ResearchSidebarTree: React.FC<ResearchSidebarTreeProps> = ({
               className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#9B72CB]/40 bg-[#9B72CB]/15 px-2 py-1.5 text-[11px] font-medium text-[#D8B4FE] transition hover:bg-[#9B72CB]/25"
             >
               <Sparkles className="h-3 w-3" />
-              AI 自动分析分阶段并建树
+              AI 自动分阶段并建树
             </button>
           )}
         </div>
@@ -555,12 +555,14 @@ export const ResearchCanvas: React.FC<ResearchCanvasProps> = ({
     const vw = Math.max(320, vp.clientWidth - (selectedNode && !isCompact ? 380 : 24));
     const vh = Math.max(240, vp.clientHeight - 64);
     const scaleX = vw / Math.max(layout.canvasWidth, 1);
-    const scaleY = vh / Math.max(layout.canvasHeight, 1);
-    const nextZoom = Math.max(0.45, Math.min(1.05, Math.min(scaleX, scaleY)));
+    const scaleY = vh / Math.max(layout.canvasHeight + 48, 1);
+    const nextZoom = Math.max(0.55, Math.min(1.05, Math.min(scaleX, scaleY)));
     const scaledW = layout.canvasWidth * nextZoom;
-    const offsetX = scaledW < vw ? Math.round((vw - scaledW) / 2) : 12;
+    const scaledH = (layout.canvasHeight + 48) * nextZoom;
+    const offsetX = scaledW < vw ? Math.round((vw - scaledW) / 2) : 14;
+    const offsetY = scaledH < vh ? Math.round((vh - scaledH) / 2) : 10;
     setZoom(Number(nextZoom.toFixed(2)));
-    setPan({ x: offsetX, y: 8 });
+    setPan({ x: offsetX, y: offsetY });
   }, [layout.canvasWidth, layout.canvasHeight, selectedNode, isCompact]);
 
   // Auto-fit nicely on initial mount
@@ -748,7 +750,7 @@ export const ResearchCanvas: React.FC<ResearchCanvasProps> = ({
         </div>
 
         <div className="ml-auto flex flex-wrap items-center gap-1.5">
-          {/* AI Organize / Simplify CTA */}
+          {/* AI Organize CTA */}
           {onOpenOrganize && (
             <button
               type="button"
@@ -756,7 +758,7 @@ export const ResearchCanvas: React.FC<ResearchCanvasProps> = ({
               className="inline-flex items-center gap-1.5 rounded-lg border border-[#9B72CB]/45 bg-gradient-to-r from-[#4285F4]/18 via-[#7C67E8]/20 to-[#9B72CB]/22 px-2.5 py-1.5 text-xs font-medium text-[#E2CEFF] shadow-sm transition hover:border-[#C084FC]/70 hover:brightness-110"
             >
               <Sparkles className="h-3.5 w-3.5 text-[#C084FC]" />
-              <span>{graph.nodes.length > 0 ? 'AI 梳理 / 人话精简' : 'AI 自动分阶段建树'}</span>
+              <span>{graph.nodes.length > 0 ? 'AI 智能梳理' : 'AI 自动分阶段建树'}</span>
             </button>
           )}
 
@@ -908,7 +910,7 @@ export const ResearchCanvas: React.FC<ResearchCanvasProps> = ({
                   还没有研究脉络节点
                 </h3>
                 <p className="mt-1.5 text-xs leading-relaxed text-[var(--text-secondary)]">
-                  让 AI 自动通读当前项目的对话、Spec / Memory 与实验记录本，动态划分最贴合本项目的阶段并生成人话进度脉络图。
+                  让 AI 自动通读当前项目的对话、Spec / Memory 与实验记录本，动态划分最贴合本项目的阶段并生成清晰进度脉络图。
                 </p>
                 <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
                   {onOpenOrganize && (
@@ -944,7 +946,7 @@ export const ResearchCanvas: React.FC<ResearchCanvasProps> = ({
                 willChange: 'transform',
               }}
             >
-              {/* Stage Swimlane Columns + Editable Headers */}
+              {/* Stage Swimlane Columns + Editable Headers (spanning 1..N sub-columns seamlessly) */}
               {layout.columns.map((col, idx) => {
                 const isEditingThis = col.stage && editingStageId === col.stage.id;
                 const stageCount = graph.stages.length;
@@ -953,8 +955,8 @@ export const ResearchCanvas: React.FC<ResearchCanvasProps> = ({
                     key={col.stage?.id ?? 'unassigned'}
                     className="absolute top-0 bottom-0 rounded-2xl border border-[var(--border-subtle)]/55 bg-[var(--bg-surface)]/28"
                     style={{
-                      left: col.x + 8,
-                      width: col.width - 16,
+                      left: col.x,
+                      width: col.width,
                       height: layout.canvasHeight + headerH - 12,
                     }}
                   >
@@ -1365,10 +1367,10 @@ export const ResearchCanvas: React.FC<ResearchCanvasProps> = ({
 
             {/* Scrollable Body */}
             <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-3.5">
-              {/* Plain-Language One-Line Summary */}
+              {/* One-Line Core Summary */}
               {deriveNodeSummary(selectedNode) && (
                 <div className="rounded-xl border border-[var(--accent)]/25 bg-[var(--accent)]/8 px-3 py-2.5 text-xs leading-relaxed text-[var(--text-primary)]">
-                  <div className="mb-0.5 text-[10px] font-medium text-[var(--accent)]">一句话进展 / 结论</div>
+                  <div className="mb-0.5 text-[10px] font-medium text-[var(--accent)]">核心摘要</div>
                   {deriveNodeSummary(selectedNode)}
                 </div>
               )}
