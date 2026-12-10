@@ -385,8 +385,13 @@ select optgroup {
   color: var(--text-primary);
   min-width: 0;
   max-width: 100%;
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
   word-break: break-word;
+}
+.harness-prose a,
+.harness-prose :not(pre) > code {
+  word-break: break-all;
+  overflow-wrap: anywhere;
 }
 .harness-prose pre {
   max-width: 100%;

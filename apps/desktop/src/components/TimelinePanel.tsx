@@ -698,7 +698,7 @@ const RunBubbleRow = memo(function RunBubbleRow({
                       void submitInlineEdit();
                     }
                   }}
-                  className="harness-chat-text w-full resize-none bg-transparent leading-relaxed text-[var(--text-primary)] outline-none"
+                  className="harness-chat-text w-full resize-none break-all bg-transparent leading-relaxed text-[var(--text-primary)] outline-none [overflow-wrap:anywhere]"
                 />
                 <div className="mt-2 flex items-center justify-between border-t border-[var(--border-subtle)] pt-2 text-[11px]">
                   <span className="text-[10px] text-[var(--text-muted)]">
@@ -730,7 +730,7 @@ const RunBubbleRow = memo(function RunBubbleRow({
                   style={{ boxShadow: 'var(--specular-top), 0 4px 16px -6px rgba(49,134,255,0.2)' }}
                 >
                   {displayUserText && (
-                    <div className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{displayUserText}</div>
+                    <div className="whitespace-pre-wrap break-all [overflow-wrap:anywhere]">{displayUserText}</div>
                   )}
                   {run.record.attachments && run.record.attachments.length > 0 && (() => {
                     const imgAtts = run.record.attachments.filter((a) => a.isImage);
@@ -2758,7 +2758,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                   ? { height: effectiveComposerHeight }
                   : undefined
               }
-              className="harness-chat-text w-full resize-none overflow-y-auto bg-transparent px-1 text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+              className="harness-chat-text w-full resize-none overflow-y-auto break-all bg-transparent px-1 text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)] [overflow-wrap:anywhere]"
             />
 
             {/* Bottom Controls */}
