@@ -966,9 +966,14 @@ export class LocalMcpBridgeHandler {
       blind: Boolean(args.blind),
     });
 
+    const PEER_CONSULT_MAX_CHARS = 60_000;
     const body = res.response.trim() || '(no response)';
     const header = `[Peer response from ${res.peer} · status=${res.ok ? 'ok' : 'error'}]`;
-    return `${header}\n\n${body.slice(0, 16000)}`;
+    const rendered =
+      body.length > PEER_CONSULT_MAX_CHARS
+        ? `${body.slice(0, PEER_CONSULT_MAX_CHARS)}\n\n[...内容过长，已保留前 ${PEER_CONSULT_MAX_CHARS} 字符，原全文共 ${body.length} 字符]`
+        : body;
+    return `${header}\n\n${rendered}`;
   }
 
   private async toolPeerDispatch(args: Record<string, unknown>): Promise<string> {
@@ -1014,7 +1019,17 @@ export class LocalMcpBridgeHandler {
     if (s.errorMessage) lines.push(`error: ${s.errorMessage}`);
     const text = s.finalText.trim();
     if (text) {
-      lines.push('', text.length > 12000 ? `…(truncated)…\n${text.slice(-12000)}` : text);
+      const PEER_DISPATCH_MAX_CHARS = 40_000;
+      if (text.length > PEER_DISPATCH_MAX_CHARS) {
+        const head = text.slice(0, 28_000);
+        const tail = text.slice(-10_000);
+        lines.push(
+          '',
+          `${head}\n\n[...中间内容过长已略去（原全文共 ${text.length} 字符，保留首 28000 字与尾 10000 字）...]\n\n${tail}`,
+        );
+      } else {
+        lines.push('', text);
+      }
     } else if (s.status === 'running') {
       lines.push('', '(still running, no final reply yet)');
     }

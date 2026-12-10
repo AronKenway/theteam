@@ -288,6 +288,128 @@ describe('Multi-Model Collaboration (peer_consult + Roundtable)', () => {
     expect(deltas.join('')).toContain('[gemini-local] independent answer');
     expect(store.listRuns(task.id).length).toBe(3);
   });
+
+  it('preserves long Gemini outputs across blind synthesis, peer-delta resume, and MCP peer_consult without silent truncation', async () => {
+    const dataDir = makeTempDir('myharness-long-relay-data-');
+    const repoDir = makeTempDir('myharness-long-relay-repo-');
+    const store = new HarnessStore(dataDir);
+    stores.push(store);
+
+    const longGeminiBlind = `${'G'.repeat(24_000)}\nGEMINI_BLIND_TAIL_SENTINEL`;
+    const longGeminiFollowup = `${'F'.repeat(12_000)}\nPEER_DELTA_TAIL_SENTINEL`;
+    const seenClaudePrompts: string[] = [];
+    let geminiCallCount = 0;
+
+    const claudeAdapter: WorkerAdapter = {
+      id: 'claude-vps',
+      async checkHealth(): Promise<ProviderHealth> {
+        return { provider: 'claude-vps', available: true };
+      },
+      async run(request: RunRequest, ctx: RunExecutionContext): Promise<WorkerRunResult> {
+        seenClaudePrompts.push(ctx.renderedPrompt);
+        const text = `Claude reply #${seenClaudePrompts.length}`;
+        ctx.emit({ type: 'text.delta', runId: request.runId, delta: text, ts: Date.now() });
+        return { sessionId: 'sid-claude-long', finalText: text, exitCode: 0 };
+      },
+    };
+
+    const geminiAdapter: WorkerAdapter = {
+      id: 'gemini-local',
+      async checkHealth(): Promise<ProviderHealth> {
+        return { provider: 'gemini-local', available: true };
+      },
+      async run(request: RunRequest, ctx: RunExecutionContext): Promise<WorkerRunResult> {
+        geminiCallCount += 1;
+        const text = geminiCallCount === 1 ? longGeminiBlind : longGeminiFollowup;
+        ctx.emit({ type: 'text.delta', runId: request.runId, delta: text, ts: Date.now() });
+        return { sessionId: 'sid-gemini-long', finalText: text, exitCode: 0 };
+      },
+    };
+
+    const orchestrator = new HarnessOrchestrator(store, [claudeAdapter, geminiAdapter]);
+    const ws = store.createWorkspace({ name: 'LongRelayRepo', rootPath: repoDir });
+    const task = store.createTask(ws.id, 'Long relay test');
+
+    // 1) Blind dual proposal: Gemini outputs 24k+ chars; Phase 2 Claude synthesis gets full text
+    //    AND <myharness_context> must NOT duplicate a truncated recent-turns copy of Phase 1!
+    await orchestrator.startBlindProposal({
+      workspaceId: ws.id,
+      taskId: task.id,
+      prompt: '对比两种重建算法',
+    });
+    await waitUntil(() => store.listRuns(task.id).filter((r) => r.status === 'completed').length === 3);
+
+    const synthPrompt = seenClaudePrompts[1];
+    expect(synthPrompt).toContain('GEMINI_BLIND_TAIL_SENTINEL');
+    expect(synthPrompt).not.toContain('…（已精简，完整记录在历史对话或工作区文件中）');
+
+    // 2) Intervening 12k Gemini turn followed by resumed Claude turn:
+    //    <peer_updates> must preserve the full 12k reply instead of silently slicing at 1,400 chars
+    const gRun = await orchestrator.startRun({
+      workspaceId: ws.id,
+      taskId: task.id,
+      provider: 'gemini-local',
+      permission: 'read-only',
+      sessionStrategy: 'fresh',
+      userMessage: '补充一个详细的误差分析',
+      requireStructuredHandoff: false,
+    });
+    await waitUntil(() => store.listRuns(task.id).find((r) => r.id === gRun.id)?.status === 'completed');
+
+    const cFollow = await orchestrator.startRun({
+      workspaceId: ws.id,
+      taskId: task.id,
+      provider: 'claude-vps',
+      permission: 'read-only',
+      sessionStrategy: 'resume',
+      userMessage: '请点评 Gemini 刚才的误差分析',
+      requireStructuredHandoff: false,
+    });
+    await waitUntil(() => store.listRuns(task.id).find((r) => r.id === cFollow.id)?.status === 'completed');
+
+    const resumedPrompt = seenClaudePrompts[2];
+    expect(resumedPrompt).toContain('<peer_updates>');
+    expect(resumedPrompt).toContain('PEER_DELTA_TAIL_SENTINEL');
+
+    // 3) MCP peer_consult preserves 25k response intact and marks explicit truncation only above 60k
+    const mcp = new LocalMcpBridgeHandler({
+      runId: 'r-long-mcp',
+      provider: 'claude-vps',
+      workspaceRoot: repoDir,
+      permission: 'guided',
+      emit: () => {},
+      requestApproval: async () => 'allow-once',
+      maxPeerConsults: 3,
+      consultPeer: async (req) => ({
+        peer: req.peer,
+        runId: 'child-long',
+        ok: true,
+        response: req.question.includes('huge')
+          ? `${'H'.repeat(65_000)}HUGE_TAIL`
+          : `${'M'.repeat(25_000)}MCP_TAIL_OK`,
+      }),
+    });
+
+    const ok25k = await mcp.handleJsonRpc({
+      jsonrpc: '2.0',
+      id: 101,
+      method: 'tools/call',
+      params: { name: 'peer_consult', arguments: { peer: 'gemini-local', question: '25k review', blind: true } },
+    });
+    const text25k = JSON.stringify(ok25k?.result);
+    expect(text25k).toContain('MCP_TAIL_OK');
+    expect(text25k).not.toContain('内容过长');
+
+    const over60k = await mcp.handleJsonRpc({
+      jsonrpc: '2.0',
+      id: 102,
+      method: 'tools/call',
+      params: { name: 'peer_consult', arguments: { peer: 'gemini-local', question: 'huge review', blind: true } },
+    });
+    const textOver60k = JSON.stringify(over60k?.result);
+    expect(textOver60k).toContain('已保留前 60000 字符');
+    expect(textOver60k).toContain('原全文共 65009 字符');
+  });
 });
 
 async function waitUntil(pred: () => boolean, timeoutMs = 5000): Promise<void> {

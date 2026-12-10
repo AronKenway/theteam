@@ -674,7 +674,11 @@ export class HarnessOrchestrator extends EventEmitter {
           ],
           requireStructuredHandoff: false,
         },
-        { noSessionPersistence: true },
+        {
+          noSessionPersistence: true,
+          // Strict anti-anchoring isolation: never leak sibling blind runs started in this batch
+          excludeRecentTurnRunIds: records.map((r) => r.id),
+        },
       );
       records.push(record);
       blindPromises.push(
@@ -697,11 +701,13 @@ export class HarnessOrchestrator extends EventEmitter {
           ? 'claude-vps'
           : providers[0];
 
+      const blindRunIds = records.map((r) => r.id);
+
       void Promise.all(blindPromises).then(async (results) => {
         const succeeded = results.filter((r) => r.ok && r.text.trim());
         if (succeeded.length === 0) return;
 
-        const BLIND_SYNTH_MAX_CHARS_PER_MODEL = 40_000;
+        const BLIND_SYNTH_MAX_CHARS_PER_MODEL = 80_000;
         const digest = results
           .map((r) => {
             const body =
@@ -728,19 +734,26 @@ export class HarnessOrchestrator extends EventEmitter {
 
         try {
           const synthPrefs = this.resolvePeerModelPrefs(preferredSynth, input.taskId);
-          const { request, adapter, abortController } = await this.prepareRun({
-            workspaceId: input.workspaceId,
-            taskId: input.taskId,
-            provider: preferredSynth,
-            model: input.models?.[preferredSynth] || synthPrefs.model,
-            effort: input.efforts?.[preferredSynth] || synthPrefs.effort,
-            permission: 'read-only',
-            sessionStrategy: 'fresh',
-            userMessage: synthPrompt,
-            attachments: input.attachments,
-            contextOverrides: [{ id: 'git-diff', enabled: Boolean(input.includeGitDiff) }],
-            requireStructuredHandoff: true,
-          });
+          const { request, adapter, abortController } = await this.prepareRun(
+            {
+              workspaceId: input.workspaceId,
+              taskId: input.taskId,
+              provider: preferredSynth,
+              model: input.models?.[preferredSynth] || synthPrefs.model,
+              effort: input.efforts?.[preferredSynth] || synthPrefs.effort,
+              permission: 'read-only',
+              sessionStrategy: 'fresh',
+              userMessage: synthPrompt,
+              attachments: input.attachments,
+              contextOverrides: [{ id: 'git-diff', enabled: Boolean(input.includeGitDiff) }],
+              requireStructuredHandoff: true,
+            },
+            {
+              // Exclude Phase 1 blind runs from recent-turns so <myharness_context> never injects
+              // duplicate 8k-truncated copies of proposals already embedded verbatim in synthPrompt.
+              excludeRecentTurnRunIds: blindRunIds,
+            },
+          );
           await this.executeRun(request, adapter, abortController, {
             acquireLock: true,
             enablePeerConsult: false,
@@ -2380,7 +2393,11 @@ export class HarnessOrchestrator extends EventEmitter {
 
   private async prepareRun(
     input: StartRunInput,
-    extra?: { dispatch?: RunRequest['dispatch']; noSessionPersistence?: boolean },
+    extra?: {
+      dispatch?: RunRequest['dispatch'];
+      noSessionPersistence?: boolean;
+      excludeRecentTurnRunIds?: string[];
+    },
   ) {
     const ws = this.store.getWorkspace(input.workspaceId);
     if (!ws) throw new Error(`Workspace not found: ${input.workspaceId}`);
@@ -2392,6 +2409,7 @@ export class HarnessOrchestrator extends EventEmitter {
     const contextPack = await this.context.buildPack(input.workspaceId, input.taskId, {
       overrides: input.contextOverrides,
       extraFilePaths: input.extraFilePaths,
+      excludeRecentTurnRunIds: extra?.excludeRecentTurnRunIds,
     });
 
     // Auto-title generic "新对话" / "默认任务" tasks from the user's first message (including Blind Proposal & Roundtable Round 1)
@@ -2727,12 +2745,14 @@ export class HarnessOrchestrator extends EventEmitter {
   }): Promise<void> {
     const { input, participants, moderator, debateRounds } = params;
     const roundTranscripts: Array<{ round: number; label: string; entries: Array<{ provider: ProviderId; text: string; ok: boolean }> }> = [];
+    const roundtableRunIds: string[] = [];
 
     // Round 1..debateRounds
     for (let round = 1; round <= debateRounds; round++) {
       const isFirst = round === 1;
       const label = isFirst ? `第 ${round} 轮 · 背靠背独立提案` : `第 ${round} 轮 · 交叉质询与辩论`;
       const prevRound = roundTranscripts[roundTranscripts.length - 1];
+      const excludeSnapshot = [...roundtableRunIds];
 
       const roundTasks = participants.map(async (provider) => {
         let prompt: string;
@@ -2747,7 +2767,7 @@ export class HarnessOrchestrator extends EventEmitter {
             '3. 如果存在不同技术路线，你推荐的取舍依据。',
           ].join('\n');
         } else {
-          const ROUNDTABLE_MAX_CHARS_PER_ENTRY = 24_000;
+          const ROUNDTABLE_MAX_CHARS_PER_ENTRY = 40_000;
           const peersDigest = (prevRound?.entries ?? [])
             .map((e) => {
               const tag = e.provider === provider ? `${PROVIDER_DISPLAY[e.provider]}（你上一轮的观点）` : PROVIDER_DISPLAY[e.provider];
@@ -2774,7 +2794,7 @@ export class HarnessOrchestrator extends EventEmitter {
           ].join('\n');
         }
 
-        const { request, adapter, abortController } = await this.prepareRun(
+        const { record, request, adapter, abortController } = await this.prepareRun(
           {
             workspaceId: input.workspaceId,
             taskId: input.taskId,
@@ -2787,8 +2807,12 @@ export class HarnessOrchestrator extends EventEmitter {
             contextOverrides: [{ id: 'git-diff', enabled: Boolean(input.includeGitDiff) }],
             requireStructuredHandoff: false,
           },
-          { noSessionPersistence: true },
+          {
+            noSessionPersistence: true,
+            excludeRecentTurnRunIds: excludeSnapshot,
+          },
         );
+        roundtableRunIds.push(record.id);
 
         const outcome = await this.executeRun(request, adapter, abortController, {
           acquireLock: true,
@@ -2808,7 +2832,7 @@ export class HarnessOrchestrator extends EventEmitter {
     }
 
     // Final Synthesis Round by Moderator
-    const ROUNDTABLE_SYNTH_MAX_CHARS_PER_ENTRY = 24_000;
+    const ROUNDTABLE_SYNTH_MAX_CHARS_PER_ENTRY = 40_000;
     const fullTranscript = roundTranscripts
       .map(
         (r) =>
@@ -2852,7 +2876,10 @@ export class HarnessOrchestrator extends EventEmitter {
         contextOverrides: [{ id: 'git-diff', enabled: Boolean(input.includeGitDiff) }],
         requireStructuredHandoff: true,
       },
-      { noSessionPersistence: true },
+      {
+        noSessionPersistence: true,
+        excludeRecentTurnRunIds: [...roundtableRunIds],
+      },
     );
 
     await this.executeRun(request, adapter, abortController, {
@@ -2962,12 +2989,36 @@ export class HarnessOrchestrator extends EventEmitter {
             resumeMode = 'same-model-delta';
           } else {
             resumeMode = 'peer-delta';
+            const recentIntervening = intervening.slice(-4);
+            const perReplyLimit = recentIntervening.length === 1 ? 32_000 : 16_000;
+            const totalBudget = 48_000;
+            const maxUserChars = 1_200;
+            const blocks: string[] = [];
+            let usedChars = 0;
+            // Prioritize newest peer turns so the most recent teammate reply is preserved intact
+            for (let idx = recentIntervening.length - 1; idx >= 0; idx--) {
+              const r = recentIntervening[idx];
+              const remaining = Math.max(4_000, totalBudget - usedChars);
+              const replyCap = Math.min(perReplyLimit, remaining);
+              const rawUser = r.userMessage.trim();
+              const userPart =
+                rawUser.length > maxUserChars
+                  ? `${rawUser.slice(0, maxUserChars)}\n[...用户原话过长，已保留前 ${maxUserChars} 字符]`
+                  : rawUser;
+              const rawReply = r.finalText.trim();
+              const replyPart =
+                rawReply.length > replyCap
+                  ? `${rawReply.slice(0, replyCap)}\n\n[...内容过长，已保留前 ${replyCap} 字符，原全文共 ${rawReply.length} 字符]`
+                  : rawReply;
+              const block = `### ${PROVIDER_DISPLAY[r.provider]}\n用户问：${userPart}\n回复内容：\n${replyPart}`;
+              if (blocks.length > 0 && usedChars + block.length > totalBudget) break;
+              blocks.push(block);
+              usedChars += block.length + 4;
+            }
+            blocks.reverse();
             peerUpdates = [
               '自你上一轮回复以来，群聊中其他模型有以下新进展（无需重复前面已知静态背景）：',
-              ...intervening.slice(-4).map(
-                (r) =>
-                  `### ${PROVIDER_DISPLAY[r.provider]}\n用户问：${r.userMessage.slice(0, 260)}\n回复要点：${r.finalText.slice(0, 1400)}`,
-              ),
+              ...blocks,
             ].join('\n\n');
           }
         }

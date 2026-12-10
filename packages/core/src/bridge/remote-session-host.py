@@ -368,10 +368,16 @@ def run_daemon(tmp_dir: str) -> int:
     ]
     home = os.environ.get("HOME") or os.environ.get("USERPROFILE") or tmp_dir
 
+    proc_env = os.environ.copy()
+    # Prevent Claude Code CLI from truncating or spilling large peer_consult / workspace_read
+    # MCP tool responses to a VPS /tmp file (VPS built-in Read is intentionally disabled).
+    proc_env.setdefault("MAX_MCP_OUTPUT_TOKENS", "100000")
+
     popen_kwargs: dict = {
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
         "cwd": home,
+        "env": proc_env,
     }
     if os.name == "posix":
         popen_kwargs["start_new_session"] = True

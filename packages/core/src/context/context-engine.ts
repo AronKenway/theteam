@@ -115,7 +115,7 @@ function truncateClean(text: string, maxChars: number): string {
 }
 
 const RECENT_TURNS_MAX_COUNT = 6;
-const RECENT_TURNS_MAX_TOTAL_CHARS = 18_000;
+const RECENT_TURNS_MAX_TOTAL_CHARS = 28_000;
 
 const CHAT_UI_CAPABILITIES_PROMPT = [
   '<chat_ui_capabilities>',
@@ -143,6 +143,7 @@ export class ContextEngine {
       overrides?: Array<Partial<ContextItem> & { id: string }>;
       extraFilePaths?: string[];
       includeGitDiff?: boolean;
+      excludeRecentTurnRunIds?: string[];
     },
   ): Promise<ContextPack> {
     const ws = this.store.getWorkspace(workspaceId);
@@ -244,7 +245,11 @@ export class ContextEngine {
       content: docs.handoff,
     });
 
-    const recentTurns = this.buildRecentTurnsDigest(taskId, imported.recent);
+    const recentTurns = this.buildRecentTurnsDigest(
+      taskId,
+      imported.recent,
+      options?.excludeRecentTurnRunIds,
+    );
     if (recentTurns) {
       items.push({
         id: 'recent-turns',
@@ -321,10 +326,17 @@ export class ContextEngine {
   private buildRecentTurnsDigest(
     taskId: string,
     importedRecent: string,
+    excludeRunIds?: string[],
   ): { content: string; turnCount: number } | null {
+    const excludeSet = excludeRunIds?.length ? new Set(excludeRunIds) : null;
     const completed = this.store
       .listRuns(taskId)
-      .filter((r) => r.status === 'completed' && (r.userMessage.trim() || r.finalText.trim()));
+      .filter(
+        (r) =>
+          r.status === 'completed' &&
+          !(excludeSet && excludeSet.has(r.id)) &&
+          (r.userMessage.trim() || r.finalText.trim()),
+      );
     if (completed.length === 0) return null;
 
     // Avoid duplicating turns right after branchTaskFromRun / rewindTaskFromRun snapshotted imported-recent.md
@@ -347,8 +359,8 @@ export class ContextEngine {
     for (let i = candidates.length - 1; i >= 0; i--) {
       const run = candidates[i];
       const rankFromEnd = candidates.length - 1 - i; // 0 = newest
-      const maxUserChars = rankFromEnd < 2 ? 1200 : 700;
-      const maxReplyChars = rankFromEnd < 2 ? 3600 : 1800;
+      const maxUserChars = rankFromEnd < 2 ? 1600 : 800;
+      const maxReplyChars = rankFromEnd < 2 ? 8000 : 2400;
 
       const userText = truncateClean(run.userMessage, maxUserChars);
       const cleanReply = stripHandoffBlock(run.finalText);
