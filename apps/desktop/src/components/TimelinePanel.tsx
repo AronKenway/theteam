@@ -2468,8 +2468,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
               <span
                 className={`h-1 rounded-full transition-all duration-150 ${
                   resizingComposer
-                    ? 'w-20 bg-[var(--accent)] shadow-[0_0_10px_var(--accent)]'
-                    : 'w-11 bg-[var(--border-strong)]/60 group-hover:w-20 group-hover:bg-[var(--accent)]/85'
+                    ? 'w-20 bg-[var(--accent)] opacity-100 shadow-[0_0_10px_var(--accent)]'
+                    : 'w-11 bg-[var(--border-strong)]/80 opacity-0 group-hover:w-20 group-hover:bg-[var(--accent)]/90 group-hover:opacity-100'
                 }`}
               />
             </div>
