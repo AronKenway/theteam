@@ -85,6 +85,7 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
   onChangePreferredNodeId,
   onNodesSummaryChange,
 }) => {
+  const { isCompact, isShortLandscape } = useCompactViewport();
   const [nodes, setNodes] = useState<ComputeNode[]>([]);
   const [localMetrics, setLocalMetrics] = useState<ComputeNodeMetrics | null>(null);
   const [metricsByNode, setMetricsByNode] = useState<Record<string, ComputeNodeMetrics>>({});
@@ -581,7 +582,6 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
 
   if (!open) return null;
 
-  const { isCompact, isShortLandscape } = useCompactViewport();
   const activeMetrics = selectedId === 'local' ? localMetrics : metricsByNode[selectedId] ?? null;
 
   const policyBar = (
