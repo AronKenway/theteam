@@ -18,33 +18,51 @@ interface SmoothCaretTextareaProps {
   };
 }
 
+/**
+ * Full text-shaping & line-breaking properties copied from the real <textarea>
+ * to the hidden measurement mirror so Chromium produces byte-identical line wraps
+ * for mixed CJK/Latin text, custom fonts, and arbitrary line-heights.
+ * Border widths are intentionally excluded (handled explicitly via subpixel offsets).
+ */
 const MIRROR_STYLE_PROPS: Array<keyof CSSStyleDeclaration> = [
-  'boxSizing',
   'fontFamily',
   'fontSize',
   'fontWeight',
   'fontStyle',
   'fontVariant',
+  'fontStretch',
+  'fontKerning',
+  'fontFeatureSettings',
+  'fontOpticalSizing',
   'letterSpacing',
+  'wordSpacing',
   'lineHeight',
   'textTransform',
   'textIndent',
+  'textRendering',
+  'textAlign',
+  'direction',
+  'unicodeBidi',
+  'whiteSpace',
+  'overflowWrap',
+  'wordBreak',
+  'lineBreak',
+  'hyphens',
   'paddingTop',
   'paddingRight',
   'paddingBottom',
   'paddingLeft',
-  'borderTopWidth',
-  'borderRightWidth',
-  'borderBottomWidth',
-  'borderLeftWidth',
   'tabSize',
 ];
 
 /**
  * Obsidian Prism optical smooth-gliding caret textarea.
- * - Uses a synced invisible mirror div to measure exact selectionStart coordinates.
+ * - Uses a subpixel-matched invisible mirror div (full before+after text around a
+ *   non-breaking U+FEFF marker) and getBoundingClientRect() to track selectionStart
+ *   with subpixel accuracy across CJK/Latin text, high-DPI scaling, and custom line-heights.
  * - Glides via damped spring interpolation and stops rAF immediately once settled (0fps idle).
- * - IME-safe: falls back immediately to the native caret during CJK composition or range selection.
+ * - IME-safe: switches immediately to the native caret during CJK composition or range selection,
+ *   then snaps cleanly upon compositionend + selectionchange.
  */
 export const SmoothCaretTextarea: React.FC<SmoothCaretTextareaProps> = ({
   value,
@@ -60,6 +78,7 @@ export const SmoothCaretTextarea: React.FC<SmoothCaretTextareaProps> = ({
   style,
   autoGrow,
 }) => {
+  const wrapperRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const mirrorRef = useRef<HTMLDivElement | null>(null);
   const caretRef = useRef<HTMLSpanElement | null>(null);
@@ -70,6 +89,8 @@ export const SmoothCaretTextarea: React.FC<SmoothCaretTextareaProps> = ({
   const [isTyping, setIsTyping] = useState(false);
   const [inView, setInView] = useState(true);
 
+  const focusedRef = useRef(false);
+  const isComposingRef = useRef(false);
   const typingTimerRef = useRef<number | null>(null);
   const rafRef = useRef<number>(0);
   const animRef = useRef({
@@ -113,18 +134,20 @@ export const SmoothCaretTextarea: React.FC<SmoothCaretTextareaProps> = ({
       return;
     }
 
-    s.x += dx * 0.38;
-    s.y += dy * 0.38;
-    s.h += dh * 0.38;
+    s.x += dx * 0.42;
+    s.y += dy * 0.42;
+    s.h += dh * 0.42;
     applyCaretTransform(s.x, s.y, s.h);
     rafRef.current = requestAnimationFrame(stepAnim);
   }, [applyCaretTransform]);
 
   const measureCaret = useCallback(
     (snap = false) => {
+      const wrapper = wrapperRef.current;
       const ta = textareaRef.current;
       const mirror = mirrorRef.current;
-      if (!ta || !mirror) return;
+      if (!wrapper || !ta || !mirror) return;
+      if (isComposingRef.current) return;
 
       const start = ta.selectionStart ?? 0;
       const end = ta.selectionEnd ?? start;
@@ -140,25 +163,80 @@ export const SmoothCaretTextarea: React.FC<SmoothCaretTextareaProps> = ({
           (mirror.style as unknown as Record<string, string>)[prop as string] = val;
         }
       }
-      mirror.style.width = `${ta.clientWidth}px`;
+      mirror.style.boxSizing = 'border-box';
+      mirror.style.borderWidth = '0px';
 
-      const beforeText = ta.value.slice(0, start);
-      mirror.textContent = beforeText;
+      const wrapperRect = wrapper.getBoundingClientRect();
+      const taRect = ta.getBoundingClientRect();
+      const borderLeft = parseFloat(computed.borderLeftWidth) || 0;
+      const borderRight = parseFloat(computed.borderRightWidth) || 0;
+      const borderTop = parseFloat(computed.borderTopWidth) || 0;
+      const borderBottom = parseFloat(computed.borderBottomWidth) || 0;
+
+      // Preserve exact subpixel inner width at 125%/150%/200% Windows DPI while subtracting
+      // the active vertical scrollbar width when present (compare offsetWidth vs clientWidth
+      // to avoid ±1px rounding artifacts between getBoundingClientRect() and clientWidth).
+      const innerWidthWithScrollbar = Math.max(0, taRect.width - borderLeft - borderRight);
+      const rawScrollbarDiff = ta.offsetWidth - Math.round(borderLeft + borderRight) - ta.clientWidth;
+      const scrollbarW = rawScrollbarDiff >= 3 ? rawScrollbarDiff : 0;
+      const mirrorWidth = Math.max(0, innerWidthWithScrollbar - scrollbarW);
+      mirror.style.width = `${mirrorWidth}px`;
+      if (!mirror.style.whiteSpace || mirror.style.whiteSpace === 'normal') {
+        mirror.style.whiteSpace = 'pre-wrap';
+      }
+
+      // Render BOTH beforeText and afterText around a non-breaking zero-width marker (U+FEFF)
+      // so words, CJK punctuation, and soft wraps match the real <textarea> identically.
+      const fullText = ta.value;
+      const clampedStart = Math.max(0, Math.min(start, fullText.length));
+      const beforeText = fullText.slice(0, clampedStart);
+      const afterText = fullText.slice(clampedStart);
 
       const marker = document.createElement('span');
-      marker.textContent = '\u200b';
-      mirror.appendChild(marker);
+      marker.style.display = 'inline';
+      marker.style.padding = '0';
+      marker.style.margin = '0';
+      marker.style.border = '0';
+      marker.textContent = '\ufeff';
 
-      const lineHeight = parseFloat(computed.lineHeight) || parseFloat(computed.fontSize) * 1.45 || 20;
-      const caretHeight = Math.max(15, Math.min(lineHeight * 0.92, 24));
-      const x = marker.offsetLeft - ta.scrollLeft;
-      const y = marker.offsetTop - ta.scrollTop + (lineHeight - caretHeight) * 0.4;
+      if (afterText.length > 0) {
+        mirror.replaceChildren(
+          document.createTextNode(beforeText),
+          marker,
+          document.createTextNode(afterText),
+        );
+      } else {
+        mirror.replaceChildren(document.createTextNode(beforeText), marker);
+      }
 
-      const visibleInViewport = y + caretHeight >= -2 && y <= ta.clientHeight + 2;
+      const mirrorRect = mirror.getBoundingClientRect();
+      const markerRect = marker.getBoundingClientRect();
+
+      const fontSize = parseFloat(computed.fontSize) || 15;
+      const lineHeight = parseFloat(computed.lineHeight) || fontSize * 1.45;
+      const caretHeight = Math.max(14, Math.min(fontSize * 1.28, lineHeight * 0.88));
+
+      const taOffsetLeft = taRect.left - wrapperRect.left;
+      const taOffsetTop = taRect.top - wrapperRect.top;
+
+      // Marker bounding box is the actual inline glyph box on that line; center caret on it
+      // so varying line-heights (1.45x .. 2.2x) never push the caret below the glyphs.
+      const rawX = taOffsetLeft + borderLeft + (markerRect.left - mirrorRect.left) - ta.scrollLeft;
+      const markerCenterY = markerRect.top - mirrorRect.top + markerRect.height / 2;
+      const rawY = taOffsetTop + borderTop + markerCenterY - caretHeight / 2 - ta.scrollTop;
+
+      const minX = taOffsetLeft + borderLeft;
+      const maxX = Math.max(minX, taOffsetLeft + borderLeft + mirrorWidth - 2);
+      const x = Math.max(minX, Math.min(rawX, maxX));
+      const y = rawY;
+
+      const visibleTop = taOffsetTop + borderTop;
+      const visibleBottom = taOffsetTop + taRect.height - borderBottom;
+      const visibleInViewport = y + caretHeight >= visibleTop - 2 && y <= visibleBottom + 2;
       setInView(visibleInViewport);
 
       const s = animRef.current;
-      s.tx = Math.max(0, x);
+      s.tx = x;
       s.ty = y;
       s.th = caretHeight;
 
@@ -196,7 +274,7 @@ export const SmoothCaretTextarea: React.FC<SmoothCaretTextareaProps> = ({
 
     if (explicitHeight !== undefined) {
       ta.style.height = typeof explicitHeight === 'number' ? `${explicitHeight}px` : explicitHeight;
-      if (focused && !isComposing) measureCaret(true);
+      if (focusedRef.current && !isComposingRef.current) measureCaret(true);
       return;
     }
 
@@ -208,7 +286,7 @@ export const SmoothCaretTextarea: React.FC<SmoothCaretTextareaProps> = ({
       const next = Math.max(minH, Math.min(ta.scrollHeight, maxH));
       ta.style.height = `${next}px`;
       ta.scrollTop = prevScrollTop;
-      if (focused && !isComposing) measureCaret(true);
+      if (focusedRef.current && !isComposingRef.current) measureCaret(true);
     }
   }, [value, explicitHeight, autoGrowMin, autoGrowMax, focused, isComposing, measureCaret]);
 
@@ -218,15 +296,40 @@ export const SmoothCaretTextarea: React.FC<SmoothCaretTextareaProps> = ({
     }
   }, [value, focused, isComposing, smoothCaret, measureCaret]);
 
+  // Keep caret locked during keyboard shortcuts, IME commits, font loads, and programmatic moves
+  useEffect(() => {
+    if (!focused || !smoothCaret) return;
+    const handleSelectionChange = () => {
+      const ta = textareaRef.current;
+      if (!ta || document.activeElement !== ta || isComposingRef.current) return;
+      measureCaret(false);
+    };
+    document.addEventListener('selectionchange', handleSelectionChange);
+
+    let cancelled = false;
+    if (typeof document.fonts !== 'undefined' && document.fonts?.ready) {
+      void document.fonts.ready.then(() => {
+        if (!cancelled && focusedRef.current && !isComposingRef.current) {
+          measureCaret(true);
+        }
+      });
+    }
+
+    return () => {
+      cancelled = true;
+      document.removeEventListener('selectionchange', handleSelectionChange);
+    };
+  }, [focused, smoothCaret, measureCaret]);
+
   useEffect(() => {
     const ta = textareaRef.current;
     if (!ta || typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(() => {
-      if (focused && !isComposing) measureCaret(true);
+      if (focusedRef.current && !isComposingRef.current) measureCaret(true);
     });
     ro.observe(ta);
     return () => ro.disconnect();
-  }, [focused, isComposing, measureCaret]);
+  }, [measureCaret]);
 
   useEffect(() => {
     return () => {
@@ -238,12 +341,12 @@ export const SmoothCaretTextarea: React.FC<SmoothCaretTextareaProps> = ({
   const caretColor = accentColor || 'var(--accent)';
 
   return (
-    <div className="relative w-full">
-      {/* Hidden mirror used strictly for exact caret coordinate measurement */}
+    <div ref={wrapperRef} className="relative w-full">
+      {/* Hidden mirror used strictly for exact subpixel caret coordinate measurement */}
       <div
         ref={mirrorRef}
         aria-hidden="true"
-        className="pointer-events-none invisible absolute left-0 top-0 -z-10 overflow-hidden whitespace-pre-wrap break-words"
+        className="pointer-events-none invisible absolute left-0 top-0 -z-10 overflow-hidden"
       />
 
       {/* Optical Gliding Caret */}
@@ -266,45 +369,61 @@ export const SmoothCaretTextarea: React.FC<SmoothCaretTextareaProps> = ({
         value={value}
         onChange={(e) => {
           onChange(e.target.value, e.target.selectionStart ?? e.target.value.length);
+          if (e.nativeEvent instanceof InputEvent && e.nativeEvent.isComposing) {
+            isComposingRef.current = true;
+            setIsComposing(true);
+            return;
+          }
           pulseTyping();
           requestAnimationFrame(() => measureCaret(false));
         }}
         onFocus={() => {
+          focusedRef.current = true;
           setFocused(true);
           animRef.current.initialized = false;
           requestAnimationFrame(() => measureCaret(true));
         }}
         onBlur={() => {
+          focusedRef.current = false;
+          isComposingRef.current = false;
           setFocused(false);
+          setIsComposing(false);
           stopAnim();
         }}
         onCompositionStart={() => {
+          isComposingRef.current = true;
           setIsComposing(true);
+          stopAnim();
         }}
-        onCompositionEnd={() => {
+        onCompositionEnd={(e) => {
+          isComposingRef.current = false;
           setIsComposing(false);
+          onCursorChange?.(e.currentTarget.selectionStart ?? e.currentTarget.value.length);
+          // Snap immediately after microtask + next paint so Windows CJK IME commits
+          // and autoGrow height/scroll adjustments never leave the caret lagging behind.
+          queueMicrotask(() => measureCaret(true));
           requestAnimationFrame(() => measureCaret(true));
         }}
         onSelect={(e) => {
           onCursorChange?.(e.currentTarget.selectionStart ?? 0);
-          if (focused && !isComposing) measureCaret(false);
+          if (focusedRef.current && !isComposingRef.current) measureCaret(false);
         }}
         onClick={(e) => {
           onCursorChange?.(e.currentTarget.selectionStart ?? 0);
-          if (focused && !isComposing) measureCaret(false);
+          if (focusedRef.current && !isComposingRef.current) measureCaret(false);
         }}
         onKeyUp={(e) => {
           onCursorChange?.(e.currentTarget.selectionStart ?? 0);
-          if (focused && !isComposing) {
+          if (focusedRef.current && !isComposingRef.current && !e.nativeEvent.isComposing) {
             pulseTyping();
             measureCaret(false);
           }
         }}
         onScroll={() => {
-          if (focused && !isComposing) measureCaret(true);
+          if (focusedRef.current && !isComposingRef.current) measureCaret(true);
         }}
         onKeyDown={(e) => {
-          if (e.nativeEvent.isComposing || isComposing) return;
+          if (e.nativeEvent.isComposing || isComposingRef.current) return;
           onKeyDown?.(e);
         }}
         onPaste={onPaste}
@@ -313,7 +432,7 @@ export const SmoothCaretTextarea: React.FC<SmoothCaretTextareaProps> = ({
           ...style,
           caretColor: showOpticalCaret ? 'transparent' : style?.caretColor,
         }}
-        className={className}
+        className={`block ${className}`}
       />
     </div>
   );
