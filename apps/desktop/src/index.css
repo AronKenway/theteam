@@ -453,6 +453,10 @@ select optgroup {
   overflow-wrap: anywhere;
   word-break: break-word;
 }
+.harness-prose {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
 .harness-prose .katex-display {
   overflow-x: auto;
   overflow-y: hidden;

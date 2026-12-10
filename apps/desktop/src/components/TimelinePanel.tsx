@@ -656,7 +656,7 @@ const RunBubbleRow = memo(function RunBubbleRow({
         </div>
       ) : hideUserBubble ? null : (
         <div className="group/user flex items-start justify-end gap-3">
-          <div className={`flex flex-col items-end ${editing ? 'w-[84%]' : 'max-w-[82%]'}`}>
+          <div className={`flex min-w-0 flex-col items-end ${editing ? 'w-[84%]' : 'max-w-[82%]'}`}>
             <div className="mb-1 flex flex-wrap items-center justify-end gap-1.5 text-[11px] text-[var(--text-muted)]">
               <span title={formatFullTimestamp(run.record.startedAt)}>{formatTime(run.record.startedAt)}</span>
               {userCollabBadge && (
@@ -724,10 +724,12 @@ const RunBubbleRow = memo(function RunBubbleRow({
             ) : (
               <>
                 <div
-                  className="harness-chat-text rounded-2xl rounded-tr-[4px] border border-[#3186FF]/30 bg-gradient-to-br from-[#3186FF]/22 to-[#5B5CE6]/18 px-4 py-2.5 leading-relaxed text-[var(--text-primary)] shadow-[0_4px_16px_-6px_rgba(49,134,255,0.28)]"
+                  className="harness-chat-text max-w-full rounded-2xl rounded-tr-[4px] border border-[#3186FF]/30 bg-gradient-to-br from-[#3186FF]/22 to-[#5B5CE6]/18 px-4 py-2.5 leading-relaxed text-[var(--text-primary)] shadow-[0_4px_16px_-6px_rgba(49,134,255,0.28)]"
                   style={{ boxShadow: 'var(--specular-top), 0 4px 16px -6px rgba(49,134,255,0.2)' }}
                 >
-                  {displayUserText && <div className="whitespace-pre-wrap">{displayUserText}</div>}
+                  {displayUserText && (
+                    <div className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{displayUserText}</div>
+                  )}
                   {run.record.attachments && run.record.attachments.length > 0 && (() => {
                     const imgAtts = run.record.attachments.filter((a) => a.isImage);
                     const fileAtts = run.record.attachments.filter((a) => !a.isImage);
@@ -830,7 +832,7 @@ const RunBubbleRow = memo(function RunBubbleRow({
               </>
             )}
           </div>
-          <AgentAvatar who="user" size={36} className="mt-0.5" userProfile={userProfile} />
+          <AgentAvatar who="user" size={36} className="mt-0.5 shrink-0" userProfile={userProfile} />
         </div>
       )}
 
