@@ -42,6 +42,7 @@ import type {
   PermissionTier,
   ProviderHealth,
   ProviderId,
+  ProviderQuota,
   ResearchNode,
   RunRecord,
   SessionStrategy,
@@ -289,6 +290,7 @@ interface TimelinePanelProps {
   requireHandoff: boolean;
   contextPack: ContextPack | null;
   providerHealth: ProviderHealth[];
+  providerQuotas?: Record<ProviderId, ProviderQuota>;
   skills: SkillItem[];
   mcpServers: McpServerConfig[];
   theme: PrismThemeId;
@@ -1235,6 +1237,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   requireHandoff,
   contextPack,
   providerHealth,
+  providerQuotas,
   skills,
   mcpServers,
   theme,
@@ -2049,11 +2052,14 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
               </div>
             ) : (
               <StudioHomeCard
+                workspaceId={workspaceId}
                 taskTitle={taskTitle}
                 workspaceName={workspaceName}
+                activeProvider={provider}
                 totalRunsCount={totalRunsCount}
                 contextTokens={contextTokens}
                 providerHealth={providerHealth}
+                providerQuotas={providerQuotas}
                 onOpenRoundtable={() => onOpenRoundtable(input)}
                 onParallelReview={() => void onParallelReview()}
                 onOpenContext={onOpenContext}

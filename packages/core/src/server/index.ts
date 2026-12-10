@@ -1551,6 +1551,20 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         return sendJson(res, status ? 200 : 404, status ?? { error: 'Peer run not found' });
       }
 
+      // ---- Activity Heatmap (多模型协作真实热图) ----
+      if (method === 'GET' && pathname === '/api/activity/heatmap') {
+        const daysRaw = Number(url.searchParams.get('days') ?? 84);
+        const workspaceId = url.searchParams.get('workspaceId')?.trim() || undefined;
+        const endDateKey = url.searchParams.get('endDate')?.trim() || undefined;
+        return sendJson(res, 200, {
+          heatmap: orchestrator.store.getActivityHeatmap({
+            days: Number.isFinite(daysRaw) ? daysRaw : 84,
+            workspaceId,
+            endDateKey,
+          }),
+        });
+      }
+
       // ---- Daily Work Digest (今日工作总结) ----
       if (method === 'GET' && pathname === '/api/daily-digests') {
         const limit = Number(url.searchParams.get('limit') ?? 60);

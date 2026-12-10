@@ -4,6 +4,8 @@ import path from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import type {
+  ActivityHeatmapDay,
+  ActivityHeatmapResponse,
   ArtifactItem,
   ComputeConnectionMode,
   ComputeJobKind,
@@ -2280,6 +2282,114 @@ export class HarnessStore {
     };
   }
 
+  getActivityHeatmap(options?: {
+    days?: number;
+    workspaceId?: string;
+    endDateKey?: string;
+  }): ActivityHeatmapResponse {
+    const rangeDays = Math.min(365, Math.max(7, Math.floor(options?.days ?? 84)));
+    const workspaceId = options?.workspaceId?.trim() || undefined;
+    const rawEndKey = options?.endDateKey?.trim();
+    const endMatch = rawEndKey?.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    const now = new Date();
+    const endYear = endMatch ? Number(endMatch[1]) : now.getFullYear();
+    const endMonth = endMatch ? Number(endMatch[2]) - 1 : now.getMonth();
+    const endDay = endMatch ? Number(endMatch[3]) : now.getDate();
+    const endDate = new Date(endYear, endMonth, endDay);
+    const resolvedEndDateKey = formatLocalDateKey(endDate);
+
+    const days: ActivityHeatmapDay[] = [];
+    const byKey = new Map<string, ActivityHeatmapDay>();
+    for (let offset = rangeDays - 1; offset >= 0; offset -= 1) {
+      const dt = new Date(endYear, endMonth, endDay - offset);
+      const dateKey = formatLocalDateKey(dt);
+      const bucket: ActivityHeatmapDay = {
+        dateKey,
+        total: 0,
+        claude: 0,
+        gemini: 0,
+        codex: 0,
+      };
+      days.push(bucket);
+      byKey.set(dateKey, bucket);
+    }
+
+    const { startIso, endIso } = localDateWindowToUtcIso(resolvedEndDateKey, rangeDays);
+    const sql = workspaceId
+      ? `SELECT r.provider, COALESCE(r.finished_at, r.started_at) AS ts
+         FROM runs r
+         JOIN tasks t ON t.id = r.task_id
+         WHERE r.status IN ('completed', 'running')
+           AND t.status != 'trashed'
+           AND COALESCE(r.finished_at, r.started_at) >= ?
+           AND COALESCE(r.finished_at, r.started_at) <= ?
+           AND r.workspace_id = ?`
+      : `SELECT r.provider, COALESCE(r.finished_at, r.started_at) AS ts
+         FROM runs r
+         JOIN tasks t ON t.id = r.task_id
+         WHERE r.status IN ('completed', 'running')
+           AND t.status != 'trashed'
+           AND COALESCE(r.finished_at, r.started_at) >= ?
+           AND COALESCE(r.finished_at, r.started_at) <= ?`;
+
+    const rows = (
+      workspaceId
+        ? this.db.prepare(sql).all(startIso, endIso, workspaceId)
+        : this.db.prepare(sql).all(startIso, endIso)
+    ) as Array<{ provider: string; ts: string }>;
+
+    const providerTotals = { claude: 0, gemini: 0, codex: 0 };
+    for (const row of rows) {
+      const dt = new Date(row.ts);
+      if (Number.isNaN(dt.getTime())) continue;
+      const bucket = byKey.get(formatLocalDateKey(dt));
+      if (!bucket) continue;
+      bucket.total += 1;
+      if (row.provider === 'claude-vps') {
+        bucket.claude += 1;
+        providerTotals.claude += 1;
+      } else if (row.provider === 'gemini-local') {
+        bucket.gemini += 1;
+        providerTotals.gemini += 1;
+      } else if (row.provider === 'codex-local') {
+        bucket.codex += 1;
+        providerTotals.codex += 1;
+      }
+    }
+
+    let totalRuns = 0;
+    let activeDays = 0;
+    let maxDayRuns = 0;
+    for (const d of days) {
+      totalRuns += d.total;
+      if (d.total > 0) activeDays += 1;
+      if (d.total > maxDayRuns) maxDayRuns = d.total;
+    }
+    const todayRuns = days[days.length - 1]?.total ?? 0;
+
+    let streakDays = 0;
+    let idx = days.length - 1;
+    if (idx >= 0 && days[idx].total === 0) {
+      idx -= 1;
+    }
+    while (idx >= 0 && days[idx].total > 0) {
+      streakDays += 1;
+      idx -= 1;
+    }
+
+    return {
+      rangeDays,
+      days,
+      totalRuns,
+      todayRuns,
+      activeDays,
+      streakDays,
+      maxDayRuns,
+      providerTotals,
+      ...(workspaceId ? { workspaceId } : {}),
+    };
+  }
+
   collectDigestMaterial(params: {
     dateKey: string;
     days?: number;
@@ -2657,6 +2767,13 @@ function rowToVpsProfile(row: Record<string, unknown>): VpsProfile {
     runAsUser: row.run_as_user ? String(row.run_as_user) : undefined,
     claudeBinPath: row.claude_bin_path ? String(row.claude_bin_path) : undefined,
   };
+}
+
+function formatLocalDateKey(d = new Date()): string {
+  const y = d.getFullYear();
+  const mo = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${mo}-${day}`;
 }
 
 function localDateWindowToUtcIso(dateKey: string, days = 1): { startIso: string; endIso: string } {

@@ -1,4 +1,5 @@
 import type {
+  ActivityHeatmapResponse,
   ActiveRunSummary,
   ApprovalDecision,
   ApprovalRequest,
@@ -848,6 +849,16 @@ export const daemonApi = {
       method: 'POST',
       body: JSON.stringify({ target }),
     }),
+
+  // Activity Heatmap (多模型协作真实热图)
+  getActivityHeatmap: (options?: { days?: number; workspaceId?: string; endDate?: string }) => {
+    const qs = new URLSearchParams();
+    if (options?.days) qs.set('days', String(options.days));
+    if (options?.workspaceId) qs.set('workspaceId', options.workspaceId);
+    if (options?.endDate) qs.set('endDate', options.endDate);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiFetch<{ heatmap: ActivityHeatmapResponse }>(`/api/activity/heatmap${suffix}`);
+  },
 
   // Daily Work Digest (今日工作总结)
   listDailyDigests: (dateKey?: string) =>

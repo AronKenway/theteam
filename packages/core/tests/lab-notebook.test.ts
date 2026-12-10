@@ -312,6 +312,139 @@ describe('Daily Digests Store & Activity Collection', () => {
     expect(store.deleteDailyDigest(todayKey)).toBe(true);
     expect(store.getDailyDigest(todayKey)).toBeNull();
   });
+
+  it('aggregates real multi-model activity heatmap with per-provider counts, workspace filtering, and streak', () => {
+    const dataDir = makeTempDir('theteam-heatmap-data-');
+    const ws1Root = makeTempDir('theteam-heatmap-ws1-');
+    const ws2Root = makeTempDir('theteam-heatmap-ws2-');
+    const store = new HarnessStore(dataDir);
+    stores.push(store);
+
+    const ws1 = store.createWorkspace({ name: 'Project A', rootPath: ws1Root });
+    const ws2 = store.createWorkspace({ name: 'Project B', rootPath: ws2Root });
+    const t1 = store.createTask(ws1.id, 'Task A');
+    const t2 = store.createTask(ws2.id, 'Task B');
+    const trashed = store.createTask(ws1.id, 'Trashed Task');
+
+    // Local mid-day timestamps for deterministic local date bucketing
+    const day0 = new Date(2026, 11, 10, 10, 0, 0).toISOString(); // 2026-12-10
+    const day1 = new Date(2026, 11, 9, 15, 0, 0).toISOString();  // 2026-12-09
+    const day2 = new Date(2026, 11, 8, 9, 30, 0).toISOString();  // 2026-12-08
+    const day5 = new Date(2026, 11, 5, 14, 0, 0).toISOString();  // 2026-12-05 (gap before streak)
+
+    store.createRunRecord({
+      id: 'hm-1',
+      workspaceId: ws1.id,
+      taskId: t1.id,
+      provider: 'claude-vps',
+      permission: 'guided',
+      sessionStrategy: 'fresh',
+      userMessage: 'q1',
+      finalText: 'a1',
+      status: 'completed',
+      startedAt: day0,
+      finishedAt: day0,
+    });
+    store.createRunRecord({
+      id: 'hm-2',
+      workspaceId: ws1.id,
+      taskId: t1.id,
+      provider: 'gemini-local',
+      permission: 'guided',
+      sessionStrategy: 'fresh',
+      userMessage: 'q2',
+      finalText: 'a2',
+      status: 'completed',
+      startedAt: day0,
+      finishedAt: day0,
+    });
+    store.createRunRecord({
+      id: 'hm-3',
+      workspaceId: ws2.id,
+      taskId: t2.id,
+      provider: 'codex-local',
+      permission: 'guided',
+      sessionStrategy: 'fresh',
+      userMessage: 'q3',
+      finalText: 'a3',
+      status: 'completed',
+      startedAt: day1,
+      finishedAt: day1,
+    });
+    store.createRunRecord({
+      id: 'hm-4',
+      workspaceId: ws1.id,
+      taskId: t1.id,
+      provider: 'claude-vps',
+      permission: 'guided',
+      sessionStrategy: 'fresh',
+      userMessage: 'q4',
+      finalText: 'a4',
+      status: 'completed',
+      startedAt: day2,
+      finishedAt: day2,
+    });
+    store.createRunRecord({
+      id: 'hm-5',
+      workspaceId: ws1.id,
+      taskId: t1.id,
+      provider: 'claude-vps',
+      permission: 'guided',
+      sessionStrategy: 'fresh',
+      userMessage: 'q5',
+      finalText: 'a5',
+      status: 'completed',
+      startedAt: day5,
+      finishedAt: day5,
+    });
+    // Failed and trashed runs must NOT inflate counts
+    store.createRunRecord({
+      id: 'hm-failed',
+      workspaceId: ws1.id,
+      taskId: t1.id,
+      provider: 'claude-vps',
+      permission: 'guided',
+      sessionStrategy: 'fresh',
+      userMessage: 'qf',
+      finalText: '',
+      status: 'failed',
+      startedAt: day0,
+      finishedAt: day0,
+    });
+    store.createRunRecord({
+      id: 'hm-trashed',
+      workspaceId: ws1.id,
+      taskId: trashed.id,
+      provider: 'gemini-local',
+      permission: 'guided',
+      sessionStrategy: 'fresh',
+      userMessage: 'qt',
+      finalText: 'at',
+      status: 'completed',
+      startedAt: day0,
+      finishedAt: day0,
+    });
+    store.trashTask(trashed.id);
+
+    const all = store.getActivityHeatmap({ days: 14, endDateKey: '2026-12-10' });
+    expect(all.rangeDays).toBe(14);
+    expect(all.days).toHaveLength(14);
+    expect(all.totalRuns).toBe(5);
+    expect(all.todayRuns).toBe(2);
+    expect(all.activeDays).toBe(4);
+    expect(all.streakDays).toBe(3); // 12-08, 12-09, 12-10
+    expect(all.maxDayRuns).toBe(2);
+    expect(all.providerTotals).toEqual({ claude: 3, gemini: 1, codex: 1 });
+    const todayBucket = all.days[all.days.length - 1];
+    expect(todayBucket).toEqual({ dateKey: '2026-12-10', total: 2, claude: 1, gemini: 1, codex: 0 });
+
+    // Workspace-scoped query filters out Project B (12-09), breaking streak to 1
+    const scoped = store.getActivityHeatmap({ days: 14, workspaceId: ws1.id, endDateKey: '2026-12-10' });
+    expect(scoped.workspaceId).toBe(ws1.id);
+    expect(scoped.totalRuns).toBe(4);
+    expect(scoped.streakDays).toBe(1);
+    expect(scoped.providerTotals).toEqual({ claude: 3, gemini: 1, codex: 0 });
+  });
 });
 
 describe('Journal & Lab AI Response Parsers', () => {

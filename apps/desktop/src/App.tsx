@@ -3207,6 +3207,7 @@ export function App() {
                     requireHandoff={requireHandoff}
                     contextPack={contextPack}
                     providerHealth={providerHealth}
+                    providerQuotas={providerQuotas}
                     skills={skills}
                     mcpServers={mcpServers}
                     theme={theme}

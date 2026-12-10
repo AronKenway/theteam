@@ -886,3 +886,29 @@ export interface RemoteAuthState {
   mode: 'local' | 'remote';
   deviceLabel?: string;
 }
+
+export interface ActivityHeatmapDay {
+  /** Local calendar date YYYY-MM-DD */
+  dateKey: string;
+  /** Completed or running multi-model runs on this local day (excluding trashed tasks) */
+  total: number;
+  claude: number;
+  gemini: number;
+  codex: number;
+}
+
+export interface ActivityHeatmapResponse {
+  rangeDays: number;
+  days: ActivityHeatmapDay[];
+  totalRuns: number;
+  todayRuns: number;
+  activeDays: number;
+  streakDays: number;
+  maxDayRuns: number;
+  providerTotals: {
+    claude: number;
+    gemini: number;
+    codex: number;
+  };
+  workspaceId?: string;
+}
