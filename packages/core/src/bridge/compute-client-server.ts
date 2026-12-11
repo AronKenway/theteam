@@ -636,7 +636,7 @@ export async function startComputeClientServer(
             ok: true,
             protocol: 'mcp-streamable-http',
             server: 'theteam-compute',
-            version: options.version || '0.1.28',
+            version: options.version || '0.1.29',
             tools: MCP_TOOLS_SPEC.map((t) => t.name),
           });
         }
@@ -668,7 +668,7 @@ export async function startComputeClientServer(
                 capabilities: { tools: {} },
                 serverInfo: {
                   name: 'theteam-compute',
-                  version: options.version || '0.1.28',
+                  version: options.version || '0.1.29',
                 },
               },
             });
@@ -721,7 +721,7 @@ export async function startComputeClientServer(
         return sendJson(res, 200, {
           ok: true,
           app: 'theteam-compute',
-          version: options.version || '0.1.28',
+          version: options.version || '0.1.29',
           port: actualPort,
           bundledAgentVersion: getBundledComputeAgentVersion(),
           cliScriptPath: options.cliScriptPath ?? null,

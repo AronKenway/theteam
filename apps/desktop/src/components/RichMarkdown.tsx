@@ -274,18 +274,18 @@ function WorkspaceImage({ src, alt }: { src?: string; alt?: string }) {
 
   return (
     <>
-      <figure className="group/img my-3 inline-block max-w-full">
+      <figure className="group/img my-3.5 flex w-full flex-col items-center">
         <div
           onClick={() => setLightboxOpen(true)}
           title="点击放大查看高清原图（支持滚轮缩放与拖拽）"
-          className="relative cursor-zoom-in overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/80 shadow-sm transition hover:border-[var(--border-strong)]"
+          className="relative inline-block max-w-full cursor-zoom-in overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/80 shadow-sm transition hover:border-[var(--border-strong)]"
         >
           <img
             src={url}
             alt={alt || '图片'}
             loading="lazy"
             onError={() => setFailed(true)}
-            className="block max-h-[460px] max-w-full object-contain"
+            className="mx-auto block max-h-[460px] max-w-full object-contain"
           />
           <span className="pointer-events-none absolute right-2 top-2 inline-flex items-center gap-1 rounded-full bg-black/65 px-2 py-0.5 text-[10px] font-medium text-white opacity-0 backdrop-blur-sm transition group-hover/img:opacity-100">
             <ZoomIn className="h-3 w-3" />
@@ -366,6 +366,17 @@ const MARKDOWN_COMPONENTS: Components = {
         {children}
       </code>
     );
+  },
+  p({ node, children, ...props }) {
+    const hasImg = Boolean(
+      node?.children?.some(
+        (child) => child.type === 'element' && child.tagName === 'img',
+      ),
+    );
+    if (hasImg) {
+      return <div className="my-2">{children}</div>;
+    }
+    return <p {...props}>{children}</p>;
   },
   img({ src, alt }) {
     return <WorkspaceImage src={src} alt={alt} />;

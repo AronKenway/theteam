@@ -3240,7 +3240,7 @@ dependencies = [
 
 [[package]]
 name = "theteam-compute"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "serde",
  "serde_json",

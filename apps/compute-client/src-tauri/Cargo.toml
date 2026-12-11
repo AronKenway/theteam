@@ -1,6 +1,6 @@
 [package]
 name = "theteam-compute"
-version = "0.1.28"
+version = "0.1.29"
 description = "The Team Compute (奇迹算力桥) — Standalone GPU/CPU Compute Bridge & AI MCP Client"
 authors = ["The Team"]
 edition = "2021"

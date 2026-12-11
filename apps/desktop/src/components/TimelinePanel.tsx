@@ -738,7 +738,7 @@ const RunBubbleRow = memo(function RunBubbleRow({
                     return (
                       <div className={displayUserText ? 'mt-2.5 space-y-2' : 'space-y-2'}>
                         {imgAtts.length > 0 && (
-                          <div className="flex flex-wrap gap-2">
+                          <div className="flex flex-wrap justify-center gap-2">
                             {imgAtts.map((att, idx) => {
                               const url = att.previewUrl
                                 ? att.previewUrl.startsWith('http')
