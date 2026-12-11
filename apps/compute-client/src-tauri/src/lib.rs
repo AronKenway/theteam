@@ -10,26 +10,36 @@ struct DaemonState {
     port: u16,
 }
 
-fn is_port_open(port: u16) -> bool {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
-}
-
-fn resolve_server_entry(app: &tauri::App) -> Option<PathBuf> {
-    if let Ok(resource_dir) = app.path().resource_dir() {
-        for rel in ["core/compute-server.mjs", "bundled/core/compute-server.mjs"] {
-            let p = resource_dir.join(rel);
-            if p.exists() {
-                return Some(p);
-            }
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let s = path.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{stripped}"));
+        }
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
         }
     }
+    path
+}
+
+fn clean_path(path: PathBuf) -> PathBuf {
+    strip_verbatim_prefix(path.canonicalize().unwrap_or(path))
+}
+
+fn is_port_open(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
+}
+
+fn resolve_server_entry() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
             for rel in ["core/compute-server.mjs", "bundled/core/compute-server.mjs"] {
                 let p = exe_dir.join(rel);
                 if p.exists() {
-                    return Some(p);
+                    return Some(clean_path(p));
                 }
             }
         }
@@ -40,11 +50,11 @@ fn resolve_server_entry(app: &tauri::App) -> Option<PathBuf> {
             if let Some(dir) = cursor {
                 let dev_dist = dir.join("packages/core/dist/compute-client-entry.js");
                 if dev_dist.exists() {
-                    return Some(dev_dist);
+                    return Some(clean_path(dev_dist));
                 }
                 let bundled = dir.join("apps/compute-client/src-tauri/bundled/core/compute-server.mjs");
                 if bundled.exists() {
-                    return Some(bundled);
+                    return Some(clean_path(bundled));
                 }
                 cursor = dir.parent();
             }
@@ -53,36 +63,41 @@ fn resolve_server_entry(app: &tauri::App) -> Option<PathBuf> {
     None
 }
 
-fn resolve_node_binary(app: &tauri::App) -> PathBuf {
+fn resolve_node_binary() -> PathBuf {
     let bin_name = if cfg!(target_os = "windows") { "node.exe" } else { "node" };
-    if let Ok(resource_dir) = app.path().resource_dir() {
-        for rel in [
-            format!("runtime/{bin_name}"),
-            format!("bundled/runtime/{bin_name}"),
-        ] {
-            let p = resource_dir.join(rel);
-            if p.exists() {
-                return p;
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            for rel in [
+                format!("runtime/{bin_name}"),
+                format!("bundled/runtime/{bin_name}"),
+            ] {
+                let p = exe_dir.join(rel);
+                if p.exists() {
+                    return clean_path(p);
+                }
             }
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            let p = exe_dir.join("runtime").join(bin_name);
-            if p.exists() {
-                return p;
+    #[cfg(target_os = "windows")]
+    {
+        for fallback in [
+            PathBuf::from(r"C:\Program Files\nodejs\node.exe"),
+            PathBuf::from(r"C:\Program Files (x86)\nodejs\node.exe"),
+        ] {
+            if fallback.exists() {
+                return fallback;
             }
         }
     }
     PathBuf::from(bin_name)
 }
 
-fn spawn_compute_daemon(app: &tauri::App, port: u16) -> Option<Child> {
+fn spawn_compute_daemon(port: u16) -> Option<Child> {
     if is_port_open(port) {
         return None;
     }
-    let entry = resolve_server_entry(app)?;
-    let node_bin = resolve_node_binary(app);
+    let entry = resolve_server_entry()?;
+    let node_bin = resolve_node_binary();
 
     let mut cmd = Command::new(&node_bin);
     cmd.arg(&entry)
@@ -109,7 +124,7 @@ fn spawn_compute_daemon(app: &tauri::App, port: u16) -> Option<Child> {
 
     if let Some(parent) = entry.parent() {
         if parent.exists() {
-            cmd.current_dir(parent);
+            cmd.current_dir(clean_path(parent.to_path_buf()));
         }
     }
 
@@ -120,9 +135,12 @@ fn spawn_compute_daemon(app: &tauri::App, port: u16) -> Option<Child> {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let child = cmd.spawn().ok()?;
-    for _ in 0..60 {
+    let mut child = cmd.spawn().ok()?;
+    for _ in 0..40 {
         if is_port_open(port) {
+            break;
+        }
+        if let Ok(Some(_)) = child.try_wait() {
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -187,14 +205,13 @@ pub fn run() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(47980);
 
+    // Spawn BEFORE Tauri creates/shows the Win32 window so the GUI message loop is never blocked.
+    let child = spawn_compute_daemon(port);
+
     tauri::Builder::default()
-        .setup(move |app| {
-            let child = spawn_compute_daemon(app, port);
-            app.manage(DaemonState {
-                child: Mutex::new(child),
-                port,
-            });
-            Ok(())
+        .manage(DaemonState {
+            child: Mutex::new(child),
+            port,
         })
         .invoke_handler(tauri::generate_handler![get_compute_daemon_url, pick_folder])
         .build(tauri::generate_context!())
@@ -211,4 +228,28 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_windows_verbatim_prefixes() {
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(
+                strip_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\Test\core\compute-server.mjs")),
+                PathBuf::from(r"C:\Users\Test\core\compute-server.mjs")
+            );
+            assert_eq!(
+                strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\file.mjs")),
+                PathBuf::from(r"\\server\share\file.mjs")
+            );
+        }
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from("normal/path/file.mjs")),
+            PathBuf::from("normal/path/file.mjs")
+        );
+    }
 }

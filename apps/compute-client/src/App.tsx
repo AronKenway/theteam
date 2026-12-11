@@ -184,6 +184,15 @@ export default function App() {
     void refreshAll();
   }, [refreshAll]);
 
+  // If the embedded bridge takes a moment longer on cold start, retry automatically.
+  useEffect(() => {
+    if (!daemonError) return;
+    const timer = window.setTimeout(() => {
+      void refreshAll();
+    }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [daemonError, refreshAll]);
+
   // Auto-refresh live metrics every 5s
   useEffect(() => {
     const timer = window.setInterval(() => {
