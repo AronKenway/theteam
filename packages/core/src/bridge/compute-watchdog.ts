@@ -1,4 +1,6 @@
-import type { ComputeWatchRecord, ComputeWatchUpdatedEvent } from '@theteam/shared';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { ComputeWatchNotifyMode, ComputeWatchRecord, ComputeWatchUpdatedEvent } from '@theteam/shared';
 import type { HarnessStore } from '../storage/workspace-store.js';
 import type { ComputeManager } from './compute-manager.js';
 
@@ -24,6 +26,7 @@ export class ComputeWatchdog {
   private readonly compute: ComputeManager;
   private readonly callbacks: ComputeWatchdogCallbacks;
   private readonly pollIntervalMs: number;
+  private readonly unsubLocalExit?: () => void;
   private timer: ReturnType<typeof setInterval> | null = null;
   private polling = false;
   private closed = false;
@@ -38,6 +41,12 @@ export class ComputeWatchdog {
     this.compute = compute;
     this.callbacks = callbacks;
     this.pollIntervalMs = Math.max(200, pollIntervalMs);
+    // Instant zero-latency wake when any local background job finishes!
+    this.unsubLocalExit = this.compute.onLocalJobExit?.(() => {
+      if (!this.closed) {
+        void this.pollOnce();
+      }
+    });
   }
 
   /** Resumes watching any unfinished jobs left in SQLite from before app restart/reboot. */
@@ -70,12 +79,23 @@ export class ComputeWatchdog {
     return updated;
   }
 
+  updateWatchNotifyMode(watchId: string, notifyMode: ComputeWatchNotifyMode): ComputeWatchRecord | null {
+    const existing = this.store.getComputeWatch(watchId);
+    if (!existing) return null;
+    const updated = this.store.updateComputeWatch(watchId, { notifyMode });
+    if (updated) {
+      this.emitUpdated(updated);
+    }
+    return updated;
+  }
+
   isTimerActive(): boolean {
     return this.timer !== null;
   }
 
   close(): void {
     this.closed = true;
+    this.unsubLocalExit?.();
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
@@ -129,17 +149,20 @@ export class ComputeWatchdog {
   }
 
   private async checkSingleWatch(watch: ComputeWatchRecord): Promise<void> {
-    const node = this.store.getComputeNode(watch.nodeId);
-    if (!node) {
-      // User deleted the compute node itself — cleanly retire this watch so it does not spin forever.
-      const retired = this.store.updateComputeWatch(watch.id, {
-        status: 'dismissed',
-        dismissed: true,
-        lastCheckedAt: new Date().toISOString(),
-        lastError: '关联的算力节点已删除',
-      });
-      if (retired) this.emitUpdated(retired);
-      return;
+    const isLocal = watch.nodeId === 'local';
+    if (!isLocal) {
+      const node = this.store.getComputeNode(watch.nodeId);
+      if (!node) {
+        // User deleted the compute node itself — cleanly retire this watch so it does not spin forever.
+        const retired = this.store.updateComputeWatch(watch.id, {
+          status: 'dismissed',
+          dismissed: true,
+          lastCheckedAt: new Date().toISOString(),
+          lastError: '关联的算力节点已删除',
+        });
+        if (retired) this.emitUpdated(retired);
+        return;
+      }
     }
 
     const nowIso = new Date().toISOString();
@@ -175,26 +198,54 @@ export class ComputeWatchdog {
       if (watch.pullPaths.length > 0 && remoteStatus === 'completed') {
         const ws = this.store.getWorkspace(watch.workspaceId);
         if (ws) {
-          try {
-            const pulled = await this.compute.pullFilesFromNode(
-              watch.nodeId,
-              ws.rootPath,
-              watch.remoteSubdir,
-              watch.pullPaths,
-              'compute_outputs',
-            );
-            pulledVirtualPaths = pulled.pulledFiles.map((f) => f.localVirtualPath);
-            if (pulled.localHostPaths.length > 0) {
-              this.callbacks.onFilesPulled?.(watch, pulled.localHostPaths);
+          if (isLocal) {
+            // Local output files are already inside ws.rootPath — validate and register into Artifacts directly!
+            const rootAbs = path.resolve(ws.rootPath);
+            const existingHostPaths: string[] = [];
+            for (const rawRel of watch.pullPaths) {
+              const cleanRel = rawRel.replace(/\\/g, '/').replace(/^\/+/, '').replace(/^workspace\//, '').trim();
+              if (!cleanRel) continue;
+              const abs = path.resolve(rootAbs, cleanRel);
+              if (!abs.startsWith(rootAbs)) continue;
+              try {
+                if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+                  existingHostPaths.push(abs);
+                  pulledVirtualPaths.push(`/workspace/${path.relative(rootAbs, abs).replace(/\\/g, '/')}`);
+                }
+              } catch {
+                // ignore unreadable path
+              }
             }
-          } catch {
-            // non-fatal: user/AI can still pull files manually
+            if (existingHostPaths.length > 0) {
+              this.callbacks.onFilesPulled?.(watch, existingHostPaths);
+            }
+          } else {
+            try {
+              const pulled = await this.compute.pullFilesFromNode(
+                watch.nodeId,
+                ws.rootPath,
+                watch.remoteSubdir,
+                watch.pullPaths,
+                'compute_outputs',
+              );
+              pulledVirtualPaths = pulled.pulledFiles.map((f) => f.localVirtualPath);
+              if (pulled.localHostPaths.length > 0) {
+                this.callbacks.onFilesPulled?.(watch, pulled.localHostPaths);
+              }
+            } catch {
+              // non-fatal: user/AI can still pull files manually
+            }
           }
         }
       }
 
+      // Re-read the latest notifyMode right before acting so live mid-run toggles always take effect!
+      const latestBeforeFinish = this.store.getComputeWatch(watch.id);
+      const effectiveNotifyMode = latestBeforeFinish?.notifyMode ?? watch.notifyMode;
+
       const finalWatch = this.store.updateComputeWatch(watch.id, {
         status: remoteStatus,
+        notifyMode: effectiveNotifyMode,
         exitCode: logRes.job.exitCode ?? null,
         logTail: fullTail.slice(-12_000),
         pulledFiles: pulledVirtualPaths,

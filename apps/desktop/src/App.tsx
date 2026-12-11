@@ -18,6 +18,7 @@ import {
   FolderSearch,
   GitBranch,
   Globe,
+  Laptop,
   Layers,
   Loader2,
   Menu,
@@ -41,6 +42,7 @@ import type {
   ArtifactItem,
   AttachmentItem,
   ComputePolicy,
+  ComputeWatchNotifyMode,
   ComputeWatchRecord,
   ComputeWatchUpdatedEvent,
   ContextPack,
@@ -575,6 +577,22 @@ export function App() {
   }>({ total: 0, onlineCount: 0, runningJobs: 0 });
   const [computeWatches, setComputeWatches] = useState<ComputeWatchRecord[]>([]);
   const [analyzingWatchId, setAnalyzingWatchId] = useState<string | null>(null);
+  const [hiddenWatchingToastIds, setHiddenWatchingToastIds] = useState<Set<string>>(() => new Set());
+  const [updatingWatchNotifyId, setUpdatingWatchNotifyId] = useState<string | null>(null);
+  const [computeModalTarget, setComputeModalTarget] = useState<{
+    nodeId?: 'local' | string;
+    tab?: 'status' | 'deploy' | 'jobs';
+    jobId?: string | null;
+  } | null>(null);
+
+  const openComputeJobLogs = useCallback((nodeId: string, jobId?: string | null) => {
+    setComputeModalTarget({
+      nodeId: nodeId === 'local' ? 'local' : nodeId,
+      tab: 'jobs',
+      jobId: jobId ?? null,
+    });
+    setComputeModalOpen(true);
+  }, []);
   const [roundtableOpen, setRoundtableOpen] = useState(false);
   const [roundtableDraft, setRoundtableDraft] = useState('');
   const [newWsModal, setNewWsModal] = useState(false);
@@ -1417,6 +1435,36 @@ export function App() {
             ? prev.map((w) => (w.id === ev.watch.id ? ev.watch : w))
             : [ev.watch, ...prev];
         });
+        if (ev.watch.status === 'completed' || ev.watch.status === 'failed' || ev.watch.status === 'killed') {
+          setHiddenWatchingToastIds((prev) => {
+            if (!prev.has(ev.watch.id)) return prev;
+            const next = new Set(prev);
+            next.delete(ev.watch.id);
+            return next;
+          });
+          if (
+            !ev.watch.dismissed &&
+            typeof document !== 'undefined' &&
+            document.hidden &&
+            typeof Notification !== 'undefined' &&
+            Notification.permission === 'granted'
+          ) {
+            const title = `${ev.watch.nodeName} · ${
+              ev.watch.status === 'completed'
+                ? '后台计算已完成'
+                : ev.watch.status === 'killed'
+                  ? '后台任务已终止'
+                  : '后台计算失败'
+            }`;
+            try {
+              new Notification(title, {
+                body: `${ev.watch.label}（${ev.watch.kind.toUpperCase()}）`,
+              });
+            } catch {
+              // ignore notification permission errors
+            }
+          }
+        }
         if (ev.watch.status === 'completed' && ev.watch.pulledFiles.length > 0 && ev.watch.workspaceId === activeWorkspaceIdRef.current) {
           void refreshWorkspaceData(ev.watch.workspaceId);
         }
@@ -4385,16 +4433,119 @@ export function App() {
         );
       })()}
 
-      {/* Floating Completion Toast Stack for Finished Long-Running Remote Compute Jobs */}
+      {/* Floating Toast Stack for Background-Handoff & Finished Local/Remote Compute Jobs */}
       {(() => {
+        const watchingToasts = computeWatches.filter(
+          (w) => !w.dismissed && w.status === 'watching' && !hiddenWatchingToastIds.has(w.id),
+        );
         const finishedWatches = computeWatches.filter(
           (w) => !w.dismissed && (w.status === 'completed' || w.status === 'failed' || w.status === 'killed'),
         );
-        if (finishedWatches.length === 0) return null;
+        if (watchingToasts.length === 0 && finishedWatches.length === 0) return null;
+
+        const handleLiveToggleNotify = async (watchId: string, mode: ComputeWatchNotifyMode) => {
+          if (updatingWatchNotifyId === watchId) return;
+          setUpdatingWatchNotifyId(watchId);
+          try {
+            const res = await daemonApi.updateComputeWatchNotifyMode(watchId, mode);
+            if (res.watch) {
+              setComputeWatches((prev) => prev.map((item) => (item.id === watchId ? res.watch! : item)));
+            }
+          } catch {
+            // ignore transient failure
+          } finally {
+            setUpdatingWatchNotifyId(null);
+          }
+        };
+
         return (
-          <div className="fixed right-5 top-[calc(3.5rem+env(safe-area-inset-top))] z-50 flex w-96 max-w-[92vw] flex-col gap-2.5">
+          <div className="fixed right-5 top-[calc(3.5rem+env(safe-area-inset-top))] z-50 flex w-[25rem] max-w-[92vw] flex-col gap-2.5">
+            {/* Active Background-Handoff Notification Cards */}
+            {watchingToasts.slice(0, 2).map((w) => {
+              const isLocal = w.nodeId === 'local';
+              const updating = updatingWatchNotifyId === w.id;
+              return (
+                <div
+                  key={`watch-${w.id}`}
+                  className="rounded-2xl border border-[#5CC6FC]/45 bg-[var(--bg-popover)]/95 p-3.5 shadow-2xl backdrop-blur-md animate-prism-pop"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
+                        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#5CC6FC]" />
+                        {isLocal ? (
+                          <Laptop className="h-3.5 w-3.5 shrink-0 text-[#5CC6FC]" />
+                        ) : (
+                          <Server className="h-3.5 w-3.5 shrink-0 text-[#5CC6FC]" />
+                        )}
+                        <span className="truncate">已自动转入后台计算 · {w.nodeName}</span>
+                      </div>
+                      <div className="mt-0.5 text-[10.5px] text-sky-300/90">
+                        正在后台运行中（非失败），你可以继续对话或随时看日志
+                      </div>
+                      <div className="mt-1 truncate text-[11px] text-[var(--text-secondary)]">
+                        {w.label}（{w.kind.toUpperCase()} · #{w.jobId}）
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Live Notify vs Auto-Wake Toggle */}
+                  <div className="mt-2.5 flex flex-wrap items-center gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 px-2.5 py-1.5 text-[11px]">
+                    <span className="text-[var(--text-muted)]">完成后：</span>
+                    <label className="inline-flex cursor-pointer items-center gap-1 text-[var(--text-primary)]">
+                      <input
+                        type="radio"
+                        name={`live-notify-${w.id}`}
+                        disabled={updating}
+                        checked={w.notifyMode !== 'wake-ai'}
+                        onChange={() => void handleLiveToggleNotify(w.id, 'notify')}
+                        className="h-3 w-3 accent-[#5CC6FC]"
+                      />
+                      <span>仅通知我</span>
+                    </label>
+                    <label className="inline-flex cursor-pointer items-center gap-1 text-[var(--text-secondary)]">
+                      <input
+                        type="radio"
+                        name={`live-notify-${w.id}`}
+                        disabled={updating}
+                        checked={w.notifyMode === 'wake-ai'}
+                        onChange={() => void handleLiveToggleNotify(w.id, 'wake-ai')}
+                        className="h-3 w-3 accent-[#9B72CB]"
+                      />
+                      <span>自动唤醒原对话继续</span>
+                    </label>
+                  </div>
+
+                  <div className="mt-2.5 flex items-center gap-1.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => openComputeJobLogs(w.nodeId, w.jobId)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[#5CC6FC]/40 bg-[#5CC6FC]/12 px-2.5 py-1 font-medium text-[#7AD3FF] hover:bg-[#5CC6FC]/20"
+                    >
+                      查看实时日志
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setHiddenWatchingToastIds((prev) => {
+                          const next = new Set(prev);
+                          next.add(w.id);
+                          return next;
+                        })
+                      }
+                      className="ml-auto rounded-lg px-2 py-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      收起提示
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+
+            {/* Finished / Failed / Killed Notification Cards */}
             {finishedWatches.slice(0, 3).map((w) => {
               const ok = w.status === 'completed';
+              const isLocal = w.nodeId === 'local';
               const busy = analyzingWatchId === w.id;
               return (
                 <div
@@ -4408,7 +4559,11 @@ export function App() {
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
-                        <Server className={`h-3.5 w-3.5 shrink-0 ${ok ? 'text-emerald-400' : 'text-rose-400'}`} />
+                        {isLocal ? (
+                          <Laptop className={`h-3.5 w-3.5 shrink-0 ${ok ? 'text-emerald-400' : 'text-rose-400'}`} />
+                        ) : (
+                          <Server className={`h-3.5 w-3.5 shrink-0 ${ok ? 'text-emerald-400' : 'text-rose-400'}`} />
+                        )}
                         <span className="truncate">
                           {w.nodeName} · {ok ? '计算已完成' : w.status === 'killed' ? '任务已终止' : '计算失败'}
                         </span>
@@ -4418,7 +4573,9 @@ export function App() {
                       </div>
                       {w.pulledFiles.length > 0 && (
                         <div className="mt-1 text-[10.5px] text-emerald-400">
-                          已自动拉回 {w.pulledFiles.length} 个结果文件至 Artifacts
+                          {isLocal
+                            ? `已自动注册 ${w.pulledFiles.length} 个结果文件至 Artifacts`
+                            : `已自动拉回 ${w.pulledFiles.length} 个结果文件至 Artifacts`}
                         </div>
                       )}
                     </div>
@@ -4441,11 +4598,11 @@ export function App() {
                       className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-solid)] px-2.5 py-1 font-medium text-white hover:opacity-90 disabled:opacity-50"
                     >
                       <Sparkles className="h-3 w-3" />
-                      <span>{busy ? '正在唤醒 AI...' : '让 AI 分析结果'}</span>
+                      <span>{busy ? '正在续接原对话...' : '回原对话让 AI 继续'}</span>
                     </button>
                     <button
                       type="button"
-                      onClick={() => setComputeModalOpen(true)}
+                      onClick={() => openComputeJobLogs(w.nodeId, w.jobId)}
                       className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     >
                       查看日志
@@ -4499,13 +4656,20 @@ export function App() {
       {/* Compute Devices & Remote GPU Nodes Modal */}
       <ComputeNodesModal
         open={computeModalOpen}
-        onClose={() => setComputeModalOpen(false)}
+        onClose={() => {
+          setComputeModalOpen(false);
+          setComputeModalTarget(null);
+        }}
         vpsProfiles={vpsProfiles}
         computePolicy={computePolicy}
         onChangeComputePolicy={handleChangeComputePolicy}
         preferredNodeId={preferredComputeNodeId || undefined}
         onChangePreferredNodeId={handleChangePreferredComputeNodeId}
         onNodesSummaryChange={setComputeSummary}
+        initialNodeId={computeModalTarget?.nodeId}
+        initialTab={computeModalTarget?.tab}
+        initialJobId={computeModalTarget?.jobId}
+        activeWorkspaceRoot={activeWorkspace?.rootPath}
       />
 
       {/* Multi-Model Roundtable Modal */}

@@ -30,6 +30,8 @@ import type {
   ComputeNodeMetrics,
   ComputeOsHint,
   ComputePolicy,
+  ComputeWatchNotifyMode,
+  LocalComputePreferences,
   VpsProfile,
 } from '@theteam/shared';
 import { daemonApi } from '../lib/api';
@@ -44,6 +46,10 @@ interface ComputeNodesModalProps {
   preferredNodeId?: string;
   onChangePreferredNodeId: (nodeId: string) => void;
   onNodesSummaryChange?: (summary: { total: number; onlineCount: number; runningJobs: number }) => void;
+  initialNodeId?: 'local' | string;
+  initialTab?: NodeDetailTab;
+  initialJobId?: string | null;
+  activeWorkspaceRoot?: string;
 }
 
 type NodeDetailTab = 'status' | 'deploy' | 'jobs';
@@ -84,14 +90,24 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
   preferredNodeId,
   onChangePreferredNodeId,
   onNodesSummaryChange,
+  initialNodeId,
+  initialTab,
+  initialJobId,
+  activeWorkspaceRoot,
 }) => {
   const { isCompact, isShortLandscape } = useCompactViewport();
   const [nodes, setNodes] = useState<ComputeNode[]>([]);
   const [localMetrics, setLocalMetrics] = useState<ComputeNodeMetrics | null>(null);
+  const [localPrefs, setLocalPrefs] = useState<LocalComputePreferences>({
+    defaultNotifyMode: 'notify',
+    syncWaitSeconds: 60,
+  });
+  const [savingLocalPrefs, setSavingLocalPrefs] = useState(false);
   const [metricsByNode, setMetricsByNode] = useState<Record<string, ComputeNodeMetrics>>({});
   const [probingIds, setProbingIds] = useState<Record<string, boolean>>({});
   const [selectedId, setSelectedId] = useState<'local' | string>('local');
   const [detailTab, setDetailTab] = useState<NodeDetailTab>('status');
+  const wasOpenRef = useRef(false);
   const [editingForm, setEditingForm] = useState<NodeFormState | null>(null);
   const [savingForm, setSavingForm] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -150,6 +166,28 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
     () => (selectedId === 'local' ? null : nodes.find((n) => n.id === selectedId) ?? null),
     [nodes, selectedId],
   );
+  const activeTargetId: string | null = selectedId === 'local' ? 'local' : selectedNode?.id ?? null;
+
+  useEffect(() => {
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
+    if (initialNodeId) {
+      setEditingForm(null);
+      setSelectedId(initialNodeId);
+    }
+    if (initialTab) {
+      setDetailTab(initialNodeId === 'local' && initialTab === 'deploy' ? 'status' : initialTab);
+    }
+    if (initialJobId) {
+      setActiveLogJobId(initialJobId);
+      setLogContent('');
+      setLogOffset(0);
+    }
+  }, [open, initialNodeId, initialTab, initialJobId]);
 
   const probeNode = useCallback(async (nodeId: string, silent = false) => {
     if (!silent) {
@@ -183,18 +221,31 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
 
   const refreshAll = useCallback(async () => {
     try {
-      const [localRes, nodesRes] = await Promise.all([
+      const [localRes, nodesRes, prefsRes] = await Promise.all([
         daemonApi.getLocalComputeMetrics(),
         daemonApi.listComputeNodes(),
+        daemonApi.getLocalComputePrefs().catch(() => null),
       ]);
       setLocalMetrics(localRes.metrics);
       setNodes(nodesRes.nodes);
+      if (prefsRes?.prefs) setLocalPrefs(prefsRes.prefs);
       // Probe remote nodes in parallel without blocking initial render
       void Promise.all(nodesRes.nodes.map((n) => probeNode(n.id)));
     } catch {
       // ignore transient daemon error
     }
   }, [probeNode]);
+
+  const handleChangeLocalNotifyMode = async (mode: ComputeWatchNotifyMode) => {
+    if (savingLocalPrefs) return;
+    setSavingLocalPrefs(true);
+    try {
+      const { prefs } = await daemonApi.updateLocalComputePrefs({ defaultNotifyMode: mode });
+      setLocalPrefs(prefs);
+    } finally {
+      setSavingLocalPrefs(false);
+    }
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -221,10 +272,10 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, editingForm, selectedId, probeNode]);
 
-  // Report summary upward for topbar indicator dot/count
+  // Report summary upward for topbar indicator dot/count (includes local running background jobs!)
   useEffect(() => {
     let onlineCount = 0;
-    let runningJobs = 0;
+    let runningJobs = localMetrics?.activeJobsCount || 0;
     for (const n of nodes) {
       const m = metricsByNode[n.id];
       if (m?.online) {
@@ -233,7 +284,7 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
       }
     }
     onNodesSummaryChange?.({ total: nodes.length, onlineCount, runningJobs });
-  }, [nodes, metricsByNode, onNodesSummaryChange]);
+  }, [nodes, metricsByNode, localMetrics?.activeJobsCount, onNodesSummaryChange]);
 
   // Load deploy bundle when viewing deploy tab
   const loadDeployBundle = useCallback(async (nodeId: string) => {
@@ -252,7 +303,7 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
     }
   }, [open, selectedNode, detailTab, loadDeployBundle]);
 
-  // Load jobs when viewing jobs tab
+  // Load jobs when viewing jobs tab (works uniformly for both 'local' and remote nodes!)
   const refreshJobs = useCallback(async (nodeId: string) => {
     setLoadingJobs(true);
     setJobError(null);
@@ -260,9 +311,13 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
       const { jobs: list } = await daemonApi.listComputeJobs(nodeId);
       setJobs(list);
       const runningCount = list.filter((j) => j.status === 'running').length;
-      setMetricsByNode((prev) =>
-        prev[nodeId] ? { ...prev, [nodeId]: { ...prev[nodeId], activeJobsCount: runningCount } } : prev,
-      );
+      if (nodeId === 'local') {
+        setLocalMetrics((prev) => (prev ? { ...prev, activeJobsCount: runningCount } : prev));
+      } else {
+        setMetricsByNode((prev) =>
+          prev[nodeId] ? { ...prev, [nodeId]: { ...prev[nodeId], activeJobsCount: runningCount } } : prev,
+        );
+      }
     } catch (err) {
       setJobError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -271,14 +326,14 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
   }, []);
 
   useEffect(() => {
-    if (open && selectedNode && detailTab === 'jobs') {
-      void refreshJobs(selectedNode.id);
+    if (open && activeTargetId && detailTab === 'jobs') {
+      void refreshJobs(activeTargetId);
     }
-  }, [open, selectedNode, detailTab, refreshJobs]);
+  }, [open, activeTargetId, detailTab, refreshJobs]);
 
-  // Live incremental log polling for selected job
+  // Live incremental log polling for selected job (local or remote)
   useEffect(() => {
-    if (!open || !selectedNode || detailTab !== 'jobs' || !activeLogJobId) return;
+    if (!open || !activeTargetId || detailTab !== 'jobs' || !activeLogJobId) return;
     let cancelled = false;
     let finishedNotified = false;
     let curOffset = logOffset;
@@ -286,7 +341,7 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
 
     const poll = async () => {
       try {
-        const res = await daemonApi.getComputeJobLogs(selectedNode.id, activeLogJobId, curOffset);
+        const res = await daemonApi.getComputeJobLogs(activeTargetId, activeLogJobId, curOffset);
         if (cancelled) return;
         if (res.content) {
           setLogContent((prev) => prev + res.content);
@@ -301,11 +356,15 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
         setJobs((prev) => {
           const nextList = prev.map((j) => (j.id === res.job.id ? res.job : j));
           const runningCount = nextList.filter((j) => j.status === 'running').length;
-          setMetricsByNode((mPrev) =>
-            mPrev[selectedNode.id]
-              ? { ...mPrev, [selectedNode.id]: { ...mPrev[selectedNode.id], activeJobsCount: runningCount } }
-              : mPrev,
-          );
+          if (activeTargetId === 'local') {
+            setLocalMetrics((lPrev) => (lPrev ? { ...lPrev, activeJobsCount: runningCount } : lPrev));
+          } else {
+            setMetricsByNode((mPrev) =>
+              mPrev[activeTargetId]
+                ? { ...mPrev, [activeTargetId]: { ...mPrev[activeTargetId], activeJobsCount: runningCount } }
+                : mPrev,
+            );
+          }
           return nextList;
         });
         if (res.job.status !== 'running' && !res.truncated) {
@@ -315,7 +374,14 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
           }
           if (!finishedNotified) {
             finishedNotified = true;
-            void probeNode(selectedNode.id);
+            if (activeTargetId === 'local') {
+              void daemonApi
+                .getLocalComputeMetrics()
+                .then(({ metrics }) => setLocalMetrics(metrics))
+                .catch(() => {});
+            } else {
+              void probeNode(activeTargetId);
+            }
           }
         }
       } catch {
@@ -324,13 +390,13 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
     };
 
     void poll();
-    timer = window.setInterval(() => void poll(), 1800);
+    timer = window.setInterval(() => void poll(), activeTargetId === 'local' ? 1200 : 1800);
     return () => {
       cancelled = true;
       if (timer !== null) window.clearInterval(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, selectedNode?.id, detailTab, activeLogJobId]);
+  }, [open, activeTargetId, detailTab, activeLogJobId]);
 
   const openCreateForm = () => {
     const defaultVps = vpsProfiles[0]?.id ?? '';
@@ -498,21 +564,33 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
     URL.revokeObjectURL(url);
   };
 
+  const refreshActiveNodeMetrics = (targetId: string, silent = false) => {
+    if (targetId === 'local') {
+      void daemonApi
+        .getLocalComputeMetrics()
+        .then(({ metrics }) => setLocalMetrics(metrics))
+        .catch(() => {});
+    } else {
+      void probeNode(targetId, silent);
+    }
+  };
+
   const handleRunJob = async () => {
-    if (!selectedNode || !jobCmd.trim() || startingJob) return;
+    if (!activeTargetId || !jobCmd.trim() || startingJob) return;
     setStartingJob(true);
     setJobError(null);
     try {
-      const { job } = await daemonApi.runComputeJob(selectedNode.id, {
+      const { job } = await daemonApi.runComputeJob(activeTargetId, {
         kind: jobKind,
         command: jobCmd.trim(),
         label: jobLabel.trim() || undefined,
+        subdir: activeTargetId === 'local' ? activeWorkspaceRoot || undefined : undefined,
       });
       setJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
       setActiveLogJobId(job.id);
       setLogContent('');
       setLogOffset(0);
-      void probeNode(selectedNode.id);
+      refreshActiveNodeMetrics(activeTargetId);
     } catch (err) {
       setJobError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -521,22 +599,22 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
   };
 
   const handleKillJob = async (jobId: string) => {
-    if (!selectedNode) return;
+    if (!activeTargetId) return;
     try {
-      const { job } = await daemonApi.killComputeJob(selectedNode.id, jobId);
+      const { job } = await daemonApi.killComputeJob(activeTargetId, jobId);
       setJobs((prev) => prev.map((j) => (j.id === job.id ? job : j)));
-      void probeNode(selectedNode.id);
+      refreshActiveNodeMetrics(activeTargetId);
     } catch (err) {
       setJobError(err instanceof Error ? err.message : String(err));
     }
   };
 
   const handleDeleteJob = async (jobId: string) => {
-    if (!selectedNode || deletingJobId) return;
+    if (!activeTargetId || deletingJobId) return;
     setDeletingJobId(jobId);
     setJobError(null);
     try {
-      await daemonApi.deleteComputeJob(selectedNode.id, jobId);
+      await daemonApi.deleteComputeJob(activeTargetId, jobId);
       setJobs((prev) => {
         const next = prev.filter((j) => j.id !== jobId);
         if (activeLogJobId === jobId) {
@@ -546,7 +624,7 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
         }
         return next;
       });
-      void probeNode(selectedNode.id, true);
+      refreshActiveNodeMetrics(activeTargetId, true);
     } catch (err) {
       setJobError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -555,11 +633,11 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
   };
 
   const handleCleanupJobs = async (statuses: Array<'failed' | 'killed' | 'completed'>) => {
-    if (!selectedNode || cleaningJobs) return;
+    if (!activeTargetId || cleaningJobs) return;
     setCleaningJobs(true);
     setJobError(null);
     try {
-      const res = await daemonApi.cleanupComputeJobs(selectedNode.id, { statuses });
+      const res = await daemonApi.cleanupComputeJobs(activeTargetId, { statuses });
       const deletedSet = new Set(res.deletedIds);
       if (deletedSet.size > 0) {
         setJobs((prev) => {
@@ -572,7 +650,7 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
           return next;
         });
       }
-      void probeNode(selectedNode.id, true);
+      refreshActiveNodeMetrics(activeTargetId, true);
     } catch (err) {
       setJobError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -758,11 +836,15 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
             /* Left Device List (Desktop) */
             <aside className="flex w-72 shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/70 p-3">
             <div className="mb-2 px-1 text-[11px] font-medium text-[var(--text-muted)]">本机设备</div>
-            <button
+              <button
               type="button"
               onClick={() => {
                 setEditingForm(null);
                 setSelectedId('local');
+                if (detailTab === 'deploy') setDetailTab('status');
+                setActiveLogJobId(null);
+                setLogContent('');
+                setLogOffset(0);
               }}
               className={`mb-3 flex w-full flex-col rounded-xl border p-3 text-left transition ${
                 !editingForm && selectedId === 'local'
@@ -775,10 +857,17 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                   <Laptop className="h-4 w-4 text-[var(--accent)]" />
                   <span className="text-xs font-semibold text-[var(--text-primary)]">本机设备</span>
                 </div>
-                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-400">
-                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                  LOCAL
-                </span>
+                <div className="flex items-center gap-1">
+                  {localMetrics?.activeJobsCount ? (
+                    <span className="rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                      {localMetrics.activeJobsCount} 运行中
+                    </span>
+                  ) : null}
+                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-400">
+                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                    LOCAL
+                  </span>
+                </div>
               </div>
               <div className="mt-1.5 truncate text-[11px] text-[var(--text-muted)]">
                 {localMetrics
@@ -1138,15 +1227,318 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
               </form>
             ) : selectedId === 'local' ? (
               <div className="space-y-4">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] pb-3">
                   <div>
-                    <h3 className="text-base font-semibold text-[var(--text-primary)]">本机设备（默认本地执行）</h3>
+                    <div className="flex items-center gap-2">
+                      <h3 className="text-base font-semibold text-[var(--text-primary)]">
+                        本机设备（免审批统一后台算力）
+                      </h3>
+                      {localMetrics?.activeJobsCount ? (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/20 px-2 py-0.5 text-[11px] font-medium text-amber-300">
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                          {localMetrics.activeJobsCount} 个任务运行中
+                        </span>
+                      ) : null}
+                    </div>
                     <p className="mt-0.5 text-xs text-[var(--text-muted)]">
-                      日常改代码、文档预览、轻量脚本直接在本机执行；重型 MATLAB/Python 算力任务可随时调度到右侧已连接的远程算力机。
+                      确定走本机时免审批直提后台：≤ {localPrefs.syncWaitSeconds} 秒原地快返不中断对话，超 {localPrefs.syncWaitSeconds} 秒自动转入零 Token 后台看门狗并可在此实时盯日志与终止。
                     </p>
                   </div>
                 </div>
-                {renderMetricsCards(localMetrics)}
+
+                {/* Local Sub-Tabs: Status & Settings vs Background Jobs */}
+                <div className="flex items-center gap-1 overflow-x-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/60 p-1">
+                  {(
+                    [
+                      { id: 'status', label: '硬件状态与策略', shortLabel: '硬件与策略', icon: Activity },
+                      {
+                        id: 'jobs',
+                        label: `本机试跑与后台任务${localMetrics?.activeJobsCount ? ` (${localMetrics.activeJobsCount})` : ''}`,
+                        shortLabel: `后台任务${localMetrics?.activeJobsCount ? ` (${localMetrics.activeJobsCount})` : ''}`,
+                        icon: Terminal,
+                      },
+                    ] as const
+                  ).map((t) => {
+                    const Icon = t.icon;
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => setDetailTab(t.id)}
+                        className={`flex flex-1 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-medium transition sm:px-3 ${
+                          (detailTab === 'deploy' ? 'status' : detailTab) === t.id
+                            ? 'bg-[var(--bg-active)] text-[var(--text-primary)] shadow-sm'
+                            : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        <Icon className="h-3.5 w-3.5" />
+                        <span>{isCompact ? t.shortLabel : t.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {detailTab === 'jobs' ? (
+                  <div className="space-y-4">
+                    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/70 p-3.5">
+                      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-[var(--text-primary)]">
+                          快捷下发本机后台任务（脱离对话运行，不超时、随时看日志与强杀进程树）
+                        </span>
+                        <div className="flex items-center gap-1.5 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setJobKind('matlab');
+                              setJobCmd('disp(gpuDevice)');
+                              setJobLabel('本机 MATLAB GPU 检测');
+                            }}
+                            className="rounded-md border border-[var(--border-subtle)] px-2 py-0.5 text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--text-primary)]"
+                          >
+                            测 MATLAB GPU
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setJobKind('python');
+                              setJobCmd('import platform, os; print(platform.node(), os.cpu_count())');
+                              setJobLabel('本机 Python 环境检测');
+                            }}
+                            className="rounded-md border border-[var(--border-subtle)] px-2 py-0.5 text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--text-primary)]"
+                          >
+                            测 Python
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap gap-2">
+                        <select
+                          value={jobKind}
+                          onChange={(e) => setJobKind(e.target.value as ComputeJobKind)}
+                          className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-2 text-xs text-[var(--text-primary)] outline-none"
+                        >
+                          <option value="matlab">MATLAB (-batch)</option>
+                          <option value="python">Python</option>
+                          <option value="shell">PowerShell / Shell</option>
+                        </select>
+                        <input
+                          value={jobCmd}
+                          onChange={(e) => setJobCmd(e.target.value)}
+                          placeholder={
+                            jobKind === 'matlab'
+                              ? 'MATLAB 表达式，如 disp(gpuDevice) 或 run("main.m")'
+                              : jobKind === 'python'
+                                ? 'Python 代码或脚本，如 train.py --epochs 10'
+                                : 'Shell 命令'
+                          }
+                          className="min-w-0 flex-1 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                        />
+                        <button
+                          type="button"
+                          disabled={startingJob || !jobCmd.trim()}
+                          onClick={() => void handleRunJob()}
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent-solid)] px-3.5 py-2 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-45"
+                        >
+                          {startingJob ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Play className="h-3.5 w-3.5" />
+                          )}
+                          <span>本机后台跑</span>
+                        </button>
+                      </div>
+
+                      {jobError && (
+                        <div className="mt-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-300">
+                          {jobError}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Local Jobs List + Live Log */}
+                    {(() => {
+                      const failedOrKilledCount = jobs.filter(
+                        (j) => j.status === 'failed' || j.status === 'killed',
+                      ).length;
+                      return (
+                        <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+                          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/60 p-3">
+                            <div className="mb-2 flex items-center justify-between gap-2">
+                              <span className="text-xs font-semibold text-[var(--text-primary)]">
+                                本机作业记录 ({jobs.length})
+                              </span>
+                              <div className="flex items-center gap-2.5">
+                                {failedOrKilledCount > 0 && (
+                                  <button
+                                    type="button"
+                                    disabled={cleaningJobs}
+                                    onClick={() => void handleCleanupJobs(['failed', 'killed'])}
+                                    title="一键清理所有失败与已终止的本机作业记录"
+                                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-rose-300/85 transition hover:bg-rose-500/15 hover:text-rose-200 disabled:opacity-50"
+                                  >
+                                    {cleaningJobs ? (
+                                      <Loader2 className="h-3 w-3 animate-spin" />
+                                    ) : (
+                                      <Trash2 className="h-3 w-3" />
+                                    )}
+                                    清理失败 ({failedOrKilledCount})
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => void refreshJobs('local')}
+                                  className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                                >
+                                  <RefreshCw className={`h-3 w-3 ${loadingJobs ? 'animate-spin' : ''}`} />
+                                  刷新
+                                </button>
+                              </div>
+                            </div>
+                            <div
+                              onScroll={() => {
+                                if (jobContextMenu) setJobContextMenu(null);
+                              }}
+                              className="max-h-64 space-y-1.5 overflow-y-auto"
+                            >
+                              {jobs.length === 0 ? (
+                                <div className="py-8 text-center text-[11px] text-[var(--text-muted)]">
+                                  暂无本机后台作业记录
+                                </div>
+                              ) : (
+                                jobs.map((job) => (
+                                  <div
+                                    key={job.id}
+                                    title="左键查看日志 · 右键删除或管理记录"
+                                    onClick={() => {
+                                      setActiveLogJobId(job.id);
+                                      setLogContent('');
+                                      setLogOffset(0);
+                                    }}
+                                    onContextMenu={(e) => {
+                                      e.preventDefault();
+                                      e.stopPropagation();
+                                      setJobContextMenu({
+                                        x: Math.max(8, Math.min(e.clientX, window.innerWidth - 228)),
+                                        y: Math.max(8, Math.min(e.clientY, window.innerHeight - 200)),
+                                        job,
+                                      });
+                                    }}
+                                    className={`cursor-pointer rounded-lg border p-2.5 transition ${
+                                      deletingJobId === job.id ? 'pointer-events-none opacity-45' : ''
+                                    } ${
+                                      activeLogJobId === job.id
+                                        ? 'border-[var(--accent)]/60 bg-[var(--bg-active)]'
+                                        : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 hover:bg-[var(--bg-hover)]'
+                                    }`}
+                                  >
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className="truncate text-xs font-medium text-[var(--text-primary)]">
+                                        {job.label}
+                                      </span>
+                                      <span
+                                        className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                                          job.status === 'running'
+                                            ? 'bg-amber-500/20 text-amber-300'
+                                            : job.status === 'completed'
+                                              ? 'bg-emerald-500/15 text-emerald-400'
+                                              : 'bg-rose-500/15 text-rose-300'
+                                        }`}
+                                      >
+                                        {job.status === 'running'
+                                          ? '运行中'
+                                          : job.status === 'completed'
+                                            ? '已完成'
+                                            : job.status === 'killed'
+                                              ? '已终止'
+                                              : `失败 (${job.exitCode ?? '?'})`}
+                                      </span>
+                                    </div>
+                                    <div className="mt-1 flex items-center justify-between text-[10px] text-[var(--text-muted)]">
+                                      <span className="font-mono uppercase">
+                                        {job.kind} · {formatTimeShort(job.startedAt)}
+                                      </span>
+                                      {job.status === 'running' && (
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            void handleKillJob(job.id);
+                                          }}
+                                          className="inline-flex items-center gap-0.5 rounded bg-rose-500/15 px-1.5 py-0.5 text-rose-300 hover:bg-rose-500/25"
+                                        >
+                                          <Square className="h-2.5 w-2.5 fill-current" />
+                                          终止
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                ))
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex flex-col rounded-xl border border-[var(--border-subtle)] bg-black/45 p-3">
+                            <div className="mb-1.5 flex items-center justify-between text-[11px] text-zinc-400">
+                              <span>实时输出日志 {activeLogJobId ? `(#${activeLogJobId})` : ''}</span>
+                            </div>
+                            <pre
+                              ref={logBoxRef}
+                              className="h-64 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-zinc-200"
+                            >
+                              {activeLogJobId
+                                ? logContent || '等待本机输出...'
+                                : '点击左侧任意任务查看实时日志'}
+                            </pre>
+                          </div>
+                        </div>
+                      );
+                    })()}
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                    {/* Local Background Default Behavior Switch */}
+                    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/70 p-4">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                          <div className="text-xs font-semibold text-[var(--text-primary)]">
+                            本机后台作业完成后默认行为
+                          </div>
+                          <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                            作业超过 {localPrefs.syncWaitSeconds} 秒自动转入后台时按此默认执行；转入后台瞬间右上角提示卡也支持现场切换。
+                          </p>
+                        </div>
+                        <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 text-[11px]">
+                          <button
+                            type="button"
+                            disabled={savingLocalPrefs}
+                            onClick={() => void handleChangeLocalNotifyMode('notify')}
+                            className={`rounded-md px-2.5 py-1.5 font-medium transition ${
+                              localPrefs.defaultNotifyMode === 'notify'
+                                ? 'bg-[var(--accent-solid)] text-white shadow-sm'
+                                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                            }`}
+                          >
+                            桌面/界面通知（默认）
+                          </button>
+                          <button
+                            type="button"
+                            disabled={savingLocalPrefs}
+                            onClick={() => void handleChangeLocalNotifyMode('wake-ai')}
+                            className={`rounded-md px-2.5 py-1.5 font-medium transition ${
+                              localPrefs.defaultNotifyMode === 'wake-ai'
+                                ? 'bg-gradient-to-r from-[#3186FF] to-[#9B72CB] text-white shadow-sm'
+                                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                            }`}
+                          >
+                            自动唤醒原对话继续
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    {renderMetricsCards(localMetrics)}
+                  </div>
+                )}
               </div>
             ) : selectedNode ? (
               <div className="space-y-4">

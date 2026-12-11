@@ -1,5 +1,5 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -444,11 +444,352 @@ export class ComputeManager {
   private readonly tunnels = new Map<string, ActiveForwardTunnel>();
   private readonly tunnelOpenLocks = new Map<string, Promise<ActiveForwardTunnel>>();
   private readonly metricsCache = new Map<string, { ts: number; metrics: ComputeNodeMetrics }>();
+  private readonly localJobProcs = new Map<string, ChildProcess>();
+  private readonly localJobLogStreams = new Map<string, fs.WriteStream>();
+  private readonly localJobExitListeners = new Set<(jobId: string) => void>();
   private localRuntimesCache: { ts: number; runtimes: ComputeNodeMetrics['runtimes'] } | null = null;
   private lastLocalCpuSample: { idle: number; total: number } | null = null;
 
   constructor(store: HarnessStore) {
     this.store = store;
+  }
+
+  onLocalJobExit(listener: (jobId: string) => void): () => void {
+    this.localJobExitListeners.add(listener);
+    return () => {
+      this.localJobExitListeners.delete(listener);
+    };
+  }
+
+  private getLocalJobsDir(): string {
+    const dir = path.join(this.store.dataDir, 'local-jobs');
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
+  private getLocalJobDir(jobId: string): string {
+    if (!/^[a-zA-Z0-9_-]{4,64}$/.test(jobId)) {
+      throw new Error(`Invalid local jobId: ${jobId}`);
+    }
+    return path.join(this.getLocalJobsDir(), jobId);
+  }
+
+  private isPidAlive(pid?: number): boolean {
+    if (!pid || pid <= 0) return false;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      return code === 'EPERM';
+    }
+  }
+
+  private writeLocalJobMeta(job: ComputeJobRecord): void {
+    const dir = this.getLocalJobDir(job.id);
+    fs.mkdirSync(dir, { recursive: true });
+    const metaPath = path.join(dir, 'meta.json');
+    const tmpPath = `${metaPath}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(job, null, 2), 'utf8');
+    fs.renameSync(tmpPath, metaPath);
+  }
+
+  private readLocalJobMeta(jobId: string): ComputeJobRecord | null {
+    try {
+      const metaPath = path.join(this.getLocalJobDir(jobId), 'meta.json');
+      if (!fs.existsSync(metaPath)) return null;
+      const job = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as ComputeJobRecord;
+      if (job.status === 'running' && !this.localJobProcs.has(job.id)) {
+        if (!this.isPidAlive(job.pid)) {
+          const reconciled: ComputeJobRecord = {
+            ...job,
+            status: 'failed',
+            exitCode: job.exitCode ?? -1,
+            finishedAt: job.finishedAt ?? new Date().toISOString(),
+          };
+          try {
+            this.writeLocalJobMeta(reconciled);
+          } catch {
+            // ignore write error
+          }
+          return reconciled;
+        }
+      }
+      return { ...job, nodeId: 'local' };
+    } catch {
+      return null;
+    }
+  }
+
+  private listLocalJobsSync(): ComputeJobRecord[] {
+    const dir = this.getLocalJobsDir();
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+    const jobs: ComputeJobRecord[] = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const meta = this.readLocalJobMeta(entry.name);
+      if (meta) jobs.push(meta);
+    }
+    jobs.sort((a, b) => (b.startedAt || '').localeCompare(a.startedAt || ''));
+    return jobs.slice(0, 120);
+  }
+
+  private countActiveLocalJobs(): number {
+    return this.listLocalJobsSync().filter((j) => j.status === 'running').length;
+  }
+
+  private buildLocalSpawnSpec(kind: RunComputeJobInput['kind'], cmdText: string): { bin: string; args: string[] } {
+    if (kind === 'matlab') {
+      return {
+        bin: process.platform === 'win32' ? 'matlab.exe' : 'matlab',
+        args: ['-batch', cmdText],
+      };
+    }
+    if (kind === 'python') {
+      const bin = process.platform === 'win32' ? 'python' : 'python3';
+      if (cmdText.endsWith('.py') || cmdText.includes('.py ')) {
+        const parts = cmdText.split(/\s+/).filter(Boolean);
+        if (['python', 'python3', 'py', 'python.exe'].includes(parts[0]?.toLowerCase() ?? '')) {
+          parts.shift();
+        }
+        return { bin, args: ['-u', ...parts] };
+      }
+      return { bin, args: ['-u', '-c', cmdText] };
+    }
+    if (process.platform === 'win32') {
+      return {
+        bin: 'powershell.exe',
+        args: [
+          '-NoProfile',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-Command',
+          `[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; ${cmdText}`,
+        ],
+      };
+    }
+    return { bin: '/bin/bash', args: ['-lc', cmdText] };
+  }
+
+  private startLocalBackgroundJob(input: RunComputeJobInput): ComputeJobRecord {
+    const cmdText = input.command.trim();
+    if (!cmdText) throw new Error('command 不能为空');
+    const jobId = `loc-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`;
+    const jobDir = this.getLocalJobDir(jobId);
+    fs.mkdirSync(jobDir, { recursive: true });
+    const logPath = path.join(jobDir, 'output.log');
+
+    let cwd = os.homedir();
+    if (input.subdir?.trim()) {
+      const candidate = path.resolve(input.subdir.trim());
+      try {
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+          cwd = candidate;
+        }
+      } catch {
+        // fallback to homedir
+      }
+    }
+
+    const { bin, args } = this.buildLocalSpawnSpec(input.kind, cmdText);
+    const startedAt = new Date().toISOString();
+    const record: ComputeJobRecord = {
+      id: jobId,
+      nodeId: 'local',
+      kind: input.kind,
+      command: cmdText,
+      label: (input.label?.trim() || cmdText).slice(0, 80),
+      cwd,
+      status: 'running',
+      startedAt,
+      exitCode: null,
+    };
+
+    const logStream = fs.createWriteStream(logPath, { flags: 'a' });
+    this.localJobLogStreams.set(jobId, logStream);
+
+    const child = spawn(bin, args, {
+      cwd,
+      env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+      detached: process.platform !== 'win32',
+    });
+    if (process.platform !== 'win32') {
+      child.unref();
+    }
+
+    record.pid = child.pid;
+    this.localJobProcs.set(jobId, child);
+    this.writeLocalJobMeta(record);
+
+    const appendChunk = (chunk: Buffer) => {
+      try {
+        const text = decodeMixedBuffer(chunk);
+        if (text) logStream.write(text, 'utf8');
+      } catch {
+        // ignore stream write failure
+      }
+    };
+    child.stdout?.on('data', appendChunk);
+    child.stderr?.on('data', appendChunk);
+
+    let finalized = false;
+    const finalize = (code: number | null, errMsg?: string) => {
+      if (finalized) return;
+      finalized = true;
+      this.localJobProcs.delete(jobId);
+      if (errMsg) {
+        try {
+          logStream.write(`\n[Local Compute Error] ${errMsg}\n`, 'utf8');
+        } catch {
+          // ignore
+        }
+      }
+      const stream = this.localJobLogStreams.get(jobId);
+      this.localJobLogStreams.delete(jobId);
+      try {
+        stream?.end();
+      } catch {
+        // ignore
+      }
+      const cur = this.readLocalJobMeta(jobId) ?? record;
+      const nextStatus: ComputeJobRecord['status'] =
+        cur.status === 'killed' ? 'killed' : code === 0 ? 'completed' : 'failed';
+      const updated: ComputeJobRecord = {
+        ...cur,
+        status: nextStatus,
+        exitCode: cur.status === 'killed' ? (cur.exitCode ?? 137) : (code ?? 1),
+        finishedAt: cur.finishedAt ?? new Date().toISOString(),
+      };
+      try {
+        this.writeLocalJobMeta(updated);
+      } catch {
+        // ignore
+      }
+      for (const listener of this.localJobExitListeners) {
+        try {
+          listener(jobId);
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    child.on('error', (err) => finalize(1, err.message));
+    child.on('close', (code) => finalize(code));
+    return record;
+  }
+
+  private getLocalJobLogsSync(jobId: string, offset = 0): ComputeJobLogsResult {
+    const job = this.readLocalJobMeta(jobId);
+    if (!job) throw new Error(`未找到本机作业 #${jobId}`);
+    const logPath = path.join(this.getLocalJobDir(jobId), 'output.log');
+    const safeOffset = Math.max(0, Math.floor(offset));
+    const maxChunk = 128 * 1024;
+    if (!fs.existsSync(logPath)) {
+      return { job, offset: safeOffset, nextOffset: safeOffset, content: '', truncated: false };
+    }
+    const stat = fs.statSync(logPath);
+    const total = stat.size;
+    if (safeOffset >= total) {
+      return { job, offset: safeOffset, nextOffset: total, content: '', truncated: false };
+    }
+    const readLen = Math.min(maxChunk, total - safeOffset);
+    const buf = Buffer.allocUnsafe(readLen);
+    const fd = fs.openSync(logPath, 'r');
+    try {
+      fs.readSync(fd, buf, 0, readLen, safeOffset);
+    } finally {
+      fs.closeSync(fd);
+    }
+    const nextOffset = safeOffset + readLen;
+    return {
+      job,
+      offset: safeOffset,
+      nextOffset,
+      content: buf.toString('utf8'),
+      truncated: nextOffset < total,
+    };
+  }
+
+  private async killLocalJob(jobId: string): Promise<ComputeJobRecord> {
+    const job = this.readLocalJobMeta(jobId);
+    if (!job) throw new Error(`未找到本机作业 #${jobId}`);
+    const nowIso = new Date().toISOString();
+    const killed: ComputeJobRecord = {
+      ...job,
+      status: 'killed',
+      exitCode: job.exitCode ?? 137,
+      finishedAt: job.finishedAt ?? nowIso,
+    };
+    this.writeLocalJobMeta(killed);
+
+    const child = this.localJobProcs.get(jobId);
+    if (child) {
+      killProcessTree(child);
+    } else if (job.pid && this.isPidAlive(job.pid)) {
+      if (process.platform === 'win32') {
+        await execFileAsync('taskkill', ['/PID', String(job.pid), '/T', '/F'], {
+          timeout: 5000,
+          windowsHide: true,
+        }).catch(() => {});
+      } else {
+        try {
+          process.kill(-job.pid, 'SIGTERM');
+        } catch {
+          try {
+            process.kill(job.pid, 'SIGTERM');
+          } catch {
+            // already exited
+          }
+        }
+      }
+    }
+    for (const listener of this.localJobExitListeners) {
+      try {
+        listener(jobId);
+      } catch {
+        // ignore
+      }
+    }
+    return killed;
+  }
+
+  private deleteLocalJob(jobId: string): { ok: boolean; deletedJobId: string } {
+    const job = this.readLocalJobMeta(jobId);
+    if (!job) throw new Error(`未找到本机作业 #${jobId}`);
+    if (job.status === 'running') {
+      throw new Error('作业正在运行中，请先点击终止后再删除记录。');
+    }
+    fs.rmSync(this.getLocalJobDir(jobId), { recursive: true, force: true });
+    return { ok: true, deletedJobId: jobId };
+  }
+
+  private cleanupLocalJobs(opts?: {
+    statuses?: Array<'failed' | 'killed' | 'completed'>;
+    jobIds?: string[];
+  }): { ok: boolean; deletedIds: string[]; deletedCount: number } {
+    const jobs = this.listLocalJobsSync();
+    const allowedStatuses = new Set(opts?.statuses ?? ['failed', 'killed']);
+    const idFilter = opts?.jobIds?.length ? new Set(opts.jobIds) : null;
+    const deletedIds: string[] = [];
+    for (const j of jobs) {
+      if (j.status === 'running') continue;
+      if (idFilter ? !idFilter.has(j.id) : !allowedStatuses.has(j.status)) continue;
+      try {
+        fs.rmSync(this.getLocalJobDir(j.id), { recursive: true, force: true });
+        deletedIds.push(j.id);
+      } catch {
+        // ignore
+      }
+    }
+    return { ok: true, deletedIds, deletedCount: deletedIds.length };
   }
 
   closeNodeTunnel(nodeId: string): void {
@@ -516,7 +857,7 @@ export class ComputeManager {
       memoryTotalMB: totalMemMB,
       gpus,
       runtimes: this.localRuntimesCache.runtimes,
-      activeJobsCount: 0,
+      activeJobsCount: this.countActiveLocalJobs(),
       checkedAt: new Date().toISOString(),
     };
   }
@@ -1068,10 +1409,8 @@ export class ComputeManager {
     runId?: string;
     workspaceId?: string;
   }): Promise<string | null> {
-    if (params.policy === 'local-only') return null;
-    const nodes = this.store.listComputeNodes();
-    if (nodes.length === 0) return null;
-
+    const nodes = params.policy === 'local-only' ? [] : this.store.listComputeNodes();
+    const localPrefs = this.store.getLocalComputePreferences();
     const local = await this.getLocalMetrics();
     const localGpuStr =
       local.gpus.length > 0
@@ -1124,20 +1463,23 @@ export class ComputeManager {
       }
     }
 
+    const syncWait = localPrefs.syncWaitSeconds ?? 60;
     const policyDesc =
-      params.policy === 'prefer-remote'
-        ? 'prefer-remote (auto-dispatch compute_run to preferred remote compute node)'
-        : 'ask (when calling compute_run, the user sees a Local vs Remote confirmation card with live CPU/RAM/GPU usage and chooses where to run)';
+      params.policy === 'local-only' || nodes.length === 0
+        ? `local-only (compute_run dispatches directly to the local background queue with ZERO approval prompt; returns inline if finished within ${syncWait}s, otherwise hands off cleanly to the background watchdog)`
+        : params.policy === 'prefer-remote'
+          ? `prefer-remote (auto-dispatch compute_run to preferred remote compute node; pass nodeId="local" to run directly on local without prompt)`
+          : `ask (when calling compute_run, the user sees a Local vs Remote confirmation card with live CPU/RAM/GPU usage and chooses where to run; local jobs also run via the unified detached background queue with ${syncWait}s quick-return + zero-token watchdog)`;
 
     const lines = [
       '<compute_nodes>',
       `Routing policy: ${policyDesc}.`,
-      `- Local workstation: ${local.cpuCores ?? '?'} CPU cores (${local.cpuPercent ?? '?'}% busy), ${local.memoryTotalMB && local.memoryUsedMB !== undefined ? `${((local.memoryTotalMB - local.memoryUsedMB) / 1024).toFixed(1)}/${(local.memoryTotalMB / 1024).toFixed(0)}GB RAM free` : ''}, GPU: ${localGpuStr}${localRuntimes ? `, runtimes: ${localRuntimes}` : ''}.`,
+      `- nodeId="local" name="本机设备": ${local.cpuCores ?? '?'} CPU cores (${local.cpuPercent ?? '?'}% busy), ${local.memoryTotalMB && local.memoryUsedMB !== undefined ? `${((local.memoryTotalMB - local.memoryUsedMB) / 1024).toFixed(1)}/${(local.memoryTotalMB / 1024).toFixed(0)}GB RAM free` : ''}, GPU: ${localGpuStr}${localRuntimes ? `, runtimes: ${localRuntimes}` : ''}, activeJobs=${local.activeJobsCount}.`,
       ...remoteLines,
       'Guidelines:',
-      '1. Keep code editing, reading, git, and tiny quick checks in /workspace (local workstation).',
-      '2. For heavy/long-running MATLAB (-batch), Python training, simulations, or sweeps, use compute_run (it automatically syncs changed source scripts to the remote workspace and exposes large remote datasets via env THETEAM_DATASETS_DIR; never copy large datasets back to local).',
-      '3. For multi-minute/hour jobs, compute_run runs detached in the background and returns a jobId; use compute_job_logs to inspect progress and compute_sync_pull to bring small result plots/CSVs/summaries back into /workspace so the user can preview them.',
+      '1. Keep code editing, reading, git, and quick 1–5s dev checks in workspace_shell.',
+      `2. For heavy or potentially multi-minute MATLAB (-batch), Python simulations, training, or parameter sweeps, ALWAYS use compute_run (works uniformly on both local and remote nodes). Jobs finishing within ${syncWait}s return full output inline; longer jobs detach automatically to the persistent zero-token ComputeWatchdog without timing out.`,
+      '3. Always supply a clear `label`, a concise `onCompletePrompt` continuation note (what to inspect/analyze next if the job transitions to background), and `pullPaths` for expected result plots/CSVs so they auto-register into Artifacts upon completion.',
     ];
 
     if (params.provider === 'claude-vps') {
@@ -1147,7 +1489,7 @@ export class ComputeManager {
     } else {
       const apiBase = `http://127.0.0.1:${params.daemonPort ?? 47821}`;
       lines.push(
-        `4. To dispatch or monitor remote compute jobs from this local session (triggering the same Local vs Remote approval card for the user), POST JSON to ${apiBase}/api/compute/ai-dispatch with { "runId": "${params.runId ?? ''}", "workspaceId": "${params.workspaceId ?? ''}", "nodeId": "<nodeId>", "kind": "matlab"|"python"|"shell", "command": "...", "label": "...", "syncWorkspace": true, "waitSeconds": 15 }, or poll GET ${apiBase}/api/compute/nodes/<nodeId>/jobs/<jobId>/logs.`,
+        `4. To dispatch or monitor local/remote compute jobs from this local session, POST JSON to ${apiBase}/api/compute/ai-dispatch with { "runId": "${params.runId ?? ''}", "workspaceId": "${params.workspaceId ?? ''}", "nodeId": "${nodes.length > 0 ? '<nodeId or local>' : 'local'}", "kind": "matlab"|"python"|"shell", "command": "...", "label": "...", "onCompletePrompt": "...", "syncWorkspace": true, "waitSeconds": ${syncWait} }, or poll GET ${apiBase}/api/compute/nodes/<nodeId>/jobs/<jobId>/logs.`,
       );
     }
 
@@ -1409,6 +1751,9 @@ export class ComputeManager {
   }
 
   async listNodeJobs(nodeId: string): Promise<ComputeJobRecord[]> {
+    if (nodeId === 'local') {
+      return this.listLocalJobsSync();
+    }
     const res = await this.callNode<{ jobs: Array<Omit<ComputeJobRecord, 'nodeId'>> }>(
       nodeId,
       'GET',
@@ -1420,6 +1765,9 @@ export class ComputeManager {
   }
 
   async runNodeJob(nodeId: string, input: RunComputeJobInput): Promise<ComputeJobRecord> {
+    if (nodeId === 'local') {
+      return this.startLocalBackgroundJob(input);
+    }
     const res = await this.callNode<{ job: Omit<ComputeJobRecord, 'nodeId'> }>(
       nodeId,
       'POST',
@@ -1431,6 +1779,9 @@ export class ComputeManager {
   }
 
   async getNodeJobLogs(nodeId: string, jobId: string, offset = 0): Promise<ComputeJobLogsResult> {
+    if (nodeId === 'local') {
+      return this.getLocalJobLogsSync(jobId, offset);
+    }
     const safeOffset = Math.max(0, Math.floor(offset));
     const res = await this.callNode<{
       job: Omit<ComputeJobRecord, 'nodeId'>;
@@ -1449,6 +1800,9 @@ export class ComputeManager {
   }
 
   async killNodeJob(nodeId: string, jobId: string): Promise<ComputeJobRecord> {
+    if (nodeId === 'local') {
+      return this.killLocalJob(jobId);
+    }
     const res = await this.callNode<{ job: Omit<ComputeJobRecord, 'nodeId'> }>(
       nodeId,
       'POST',
@@ -1460,6 +1814,9 @@ export class ComputeManager {
   }
 
   async deleteNodeJob(nodeId: string, jobId: string): Promise<{ ok: boolean; deletedJobId: string }> {
+    if (nodeId === 'local') {
+      return this.deleteLocalJob(jobId);
+    }
     try {
       const res = await this.callNode<{ ok: boolean; deletedJobId: string }>(
         nodeId,
@@ -1484,6 +1841,9 @@ export class ComputeManager {
     nodeId: string,
     opts?: { statuses?: Array<'failed' | 'killed' | 'completed'>; jobIds?: string[] },
   ): Promise<{ ok: boolean; deletedIds: string[]; deletedCount: number }> {
+    if (nodeId === 'local') {
+      return this.cleanupLocalJobs(opts);
+    }
     try {
       const res = await this.callNode<{ ok: boolean; deletedIds: string[]; deletedCount: number }>(
         nodeId,

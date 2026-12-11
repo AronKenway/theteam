@@ -13,11 +13,13 @@ import type {
   ComputeNode,
   ComputeNodeMetrics,
   ComputeRelayProvisionResult,
+  ComputeWatchNotifyMode,
   ComputeWatchRecord,
   ComputeWatchUpdatedEvent,
   ConsumeResetCreditOutcome,
   ContextItem,
   ContextPack,
+  LocalComputePreferences,
   CreateResearchNodeInput,
   CreateTaskInput,
   CreateWorkspaceInput,
@@ -812,6 +814,13 @@ export const daemonApi = {
   // Compute Nodes (Local + Remote GPU / Lab Workstations)
   getLocalComputeMetrics: () =>
     apiFetch<{ metrics: ComputeNodeMetrics }>('/api/compute/local-metrics'),
+  getLocalComputePrefs: () =>
+    apiFetch<{ prefs: LocalComputePreferences }>('/api/compute/local-prefs'),
+  updateLocalComputePrefs: (patch: Partial<LocalComputePreferences>) =>
+    apiFetch<{ prefs: LocalComputePreferences }>('/api/compute/local-prefs', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
   listComputeNodes: () => apiFetch<{ nodes: ComputeNode[] }>('/api/compute/nodes'),
   saveComputeNode: (input: SaveComputeNodeInput) =>
     apiFetch<{ node: ComputeNode }>('/api/compute/nodes', {
@@ -880,6 +889,11 @@ export const daemonApi = {
     apiFetch<{ ok: boolean; watch?: ComputeWatchRecord }>(
       `/api/compute/watches/${encodeURIComponent(watchId)}/dismiss`,
       { method: 'POST', body: JSON.stringify({}) },
+    ),
+  updateComputeWatchNotifyMode: (watchId: string, notifyMode: ComputeWatchNotifyMode) =>
+    apiFetch<{ ok: boolean; watch?: ComputeWatchRecord }>(
+      `/api/compute/watches/${encodeURIComponent(watchId)}/notify-mode`,
+      { method: 'PATCH', body: JSON.stringify({ notifyMode }) },
     ),
 
   // Local CLI 1-Click Install / Update (agy / codex)

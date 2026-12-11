@@ -1418,6 +1418,8 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
           label?: string;
           syncWorkspace?: boolean;
           waitSeconds?: number;
+          pullPaths?: string[];
+          onCompletePrompt?: string;
         }>(req);
         const resultText = await orchestrator.handleAiComputeDispatch({
           runId: body.runId,
@@ -1428,8 +1430,21 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
           label: body.label,
           syncWorkspace: body.syncWorkspace,
           waitSeconds: body.waitSeconds,
+          pullPaths: Array.isArray(body.pullPaths) ? body.pullPaths.map(String) : undefined,
+          onCompletePrompt: typeof body.onCompletePrompt === 'string' ? body.onCompletePrompt : undefined,
         });
         return sendJson(res, 200, { ok: true, output: resultText });
+      }
+      if (method === 'GET' && pathname === '/api/compute/local-prefs') {
+        return sendJson(res, 200, { prefs: orchestrator.store.getLocalComputePreferences() });
+      }
+      if (method === 'PATCH' && pathname === '/api/compute/local-prefs') {
+        const body = await readJsonBody<{
+          defaultNotifyMode?: 'notify' | 'wake-ai';
+          syncWaitSeconds?: number;
+        }>(req);
+        const prefs = orchestrator.store.setLocalComputePreferences(body);
+        return sendJson(res, 200, { prefs });
       }
       if (method === 'GET' && pathname === '/api/compute/local-metrics') {
         const metrics = await computeManager.getLocalMetrics();
@@ -1534,6 +1549,14 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
       if (method === 'POST' && computeWatchDismissMatch) {
         const id = decodeURIComponent(computeWatchDismissMatch[1]);
         const watch = orchestrator.computeWatchdog.dismissWatch(id);
+        return sendJson(res, watch ? 200 : 404, { ok: Boolean(watch), watch });
+      }
+      const computeWatchNotifyMatch = pathname.match(/^\/api\/compute\/watches\/([^/]+)\/notify-mode$/);
+      if (method === 'PATCH' && computeWatchNotifyMatch) {
+        const id = decodeURIComponent(computeWatchNotifyMatch[1]);
+        const body = await readJsonBody<{ notifyMode?: 'notify' | 'wake-ai' }>(req);
+        const mode = body.notifyMode === 'wake-ai' ? 'wake-ai' : 'notify';
+        const watch = orchestrator.computeWatchdog.updateWatchNotifyMode(id, mode);
         return sendJson(res, watch ? 200 : 404, { ok: Boolean(watch), watch });
       }
 

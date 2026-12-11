@@ -2,9 +2,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { ComputeJobLogsResult, ComputeWatchUpdatedEvent } from '@theteam/shared';
-import type { ComputeManager } from '../src/bridge/compute-manager.js';
+import type {
+  ComputeJobLogsResult,
+  ComputeWatchUpdatedEvent,
+  NormalizedEvent,
+  ProviderHealth,
+  RunRequest,
+} from '@theteam/shared';
+import type { RunExecutionContext, WorkerAdapter, WorkerRunResult } from '../src/adapters/types.js';
+import { ComputeManager } from '../src/bridge/compute-manager.js';
 import { ComputeWatchdog } from '../src/bridge/compute-watchdog.js';
+import { HarnessOrchestrator } from '../src/runtime/orchestrator.js';
 import { HarnessStore } from '../src/storage/workspace-store.js';
 
 describe('ComputeWatchdog (Single-Timer Auto-Stopping Background Monitor)', () => {
@@ -147,4 +155,207 @@ describe('ComputeWatchdog (Single-Timer Auto-Stopping Background Monitor)', () =
       store.close();
     }
   });
+
+  it('runs detached local background jobs, supports live notifyMode toggling, registers local Artifacts, and resumes original conversation seamlessly', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'theteam-local-compute-'));
+    const wsDir = path.join(dataDir, 'ws');
+    fs.mkdirSync(wsDir, { recursive: true });
+    tempDirs.push(dataDir);
+
+    const store = new HarnessStore(dataDir);
+    const compute = new ComputeManager(store);
+    const ws = store.createWorkspace({ name: 'LocalDemo', rootPath: wsDir });
+    const task = store.createTask(ws.id, 'Local Sweep');
+
+    // 1) Local compute preferences default to notify + 60s sync threshold and persist cleanly
+    expect(store.getLocalComputePreferences()).toEqual({ defaultNotifyMode: 'notify', syncWaitSeconds: 60 });
+    expect(store.setLocalComputePreferences({ defaultNotifyMode: 'wake-ai' })).toEqual({
+      defaultNotifyMode: 'wake-ai',
+      syncWaitSeconds: 60,
+    });
+    expect(store.setLocalComputePreferences({ defaultNotifyMode: 'notify' }).defaultNotifyMode).toBe('notify');
+
+    const pulledArtifacts: string[] = [];
+    const wokenWatches: string[] = [];
+    const watchdog = new ComputeWatchdog(
+      store,
+      compute,
+      {
+        onFilesPulled: (_w, hostPaths) => pulledArtifacts.push(...hostPaths),
+        onAutoWakeAi: async (w) => {
+          wokenWatches.push(w.id);
+        },
+      },
+      60_000,
+    );
+
+    try {
+      // 2) Start a real local detached background job that writes a local result file after a short delay
+      const scriptPath = path.join(wsDir, 'job.mjs');
+      fs.writeFileSync(
+        scriptPath,
+        [
+          'import fs from "node:fs";',
+          'console.log("LOCAL_JOB_START");',
+          'setTimeout(() => {',
+          '  fs.writeFileSync("result_plot.png", Buffer.from([0x89, 0x50, 0x4e, 0x47]));',
+          '  console.log("LOCAL_JOB_DONE ssim=0.91");',
+          '}, 450);',
+        ].join('\n'),
+        'utf8',
+      );
+      const job = await compute.runNodeJob('local', {
+        kind: 'shell',
+        command: `node "${scriptPath}"`,
+        label: 'Local Node Sim',
+        subdir: wsDir,
+      });
+      expect(job.nodeId).toBe('local');
+      expect(job.id.startsWith('loc-')).toBe(true);
+
+      const watch = store.createComputeWatch({
+        nodeId: 'local',
+        nodeName: '本机设备',
+        jobId: job.id,
+        workspaceId: ws.id,
+        taskId: task.id,
+        provider: 'claude-vps',
+        label: 'Local Node Sim',
+        kind: 'shell',
+        remoteSubdir: '',
+        pullPaths: ['result_plot.png'],
+        notifyMode: 'notify',
+        onCompletePrompt: '检查 ssim 是否超过 0.9 并汇报',
+        permission: 'full-auto',
+        computePolicy: 'local-only',
+      });
+      watchdog.notifyWatchAdded(watch);
+
+      // 3) Live mid-run toggle from 'notify' -> 'wake-ai' (same as clicking the top-right toast radio!)
+      const toggled = watchdog.updateWatchNotifyMode(watch.id, 'wake-ai');
+      expect(toggled?.notifyMode).toBe('wake-ai');
+
+      // 4) Zero-latency exit listener should automatically finalize the watch & trigger wake-ai!
+      const deadline = Date.now() + 8000;
+      while (store.getComputeWatch(watch.id)?.status === 'watching' && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 60));
+      }
+      const doneWatch = store.getComputeWatch(watch.id)!;
+      expect(doneWatch.status).toBe('completed');
+      expect(doneWatch.exitCode).toBe(0);
+      expect(doneWatch.logTail).toContain('LOCAL_JOB_DONE ssim=0.91');
+      expect(doneWatch.pulledFiles).toEqual(['/workspace/result_plot.png']);
+      expect(pulledArtifacts.some((p) => p.endsWith('result_plot.png'))).toBe(true);
+      expect(wokenWatches).toEqual([watch.id]);
+
+      // 5) Verify list / delete / cleanup work cleanly for 'local'
+      const listed = await compute.listNodeJobs('local');
+      expect(listed.some((j) => j.id === job.id && j.status === 'completed')).toBe(true);
+      const delRes = await compute.deleteNodeJob('local', job.id);
+      expect(delRes.ok).toBe(true);
+      expect((await compute.listNodeJobs('local')).some((j) => j.id === job.id)).toBe(false);
+    } finally {
+      watchdog.close();
+      compute.closeAll();
+      store.close();
+    }
+  }, 15_000);
+
+  it('dispatches local compute_run with zero approval prompt, hands off after waitSeconds, and preserves permission/policy on resume', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'theteam-orch-local-compute-'));
+    const wsDir = path.join(dataDir, 'ws');
+    fs.mkdirSync(wsDir, { recursive: true });
+    tempDirs.push(dataDir);
+
+    const store = new HarnessStore(dataDir);
+    const approvalsRequested: string[] = [];
+    const seenRequests: RunRequest[] = [];
+
+    const mockClaude: WorkerAdapter = {
+      id: 'claude-vps',
+      async checkHealth(): Promise<ProviderHealth> {
+        return { provider: 'claude-vps', available: true };
+      },
+      async run(request: RunRequest, ctx: RunExecutionContext): Promise<WorkerRunResult> {
+        seenRequests.push(request);
+        if (seenRequests.length === 1) {
+          // Verify computeBridge is ALWAYS attached even with 0 remote nodes and local-only policy!
+          expect(ctx.computeBridge).toBeDefined();
+          const resText = await ctx.computeBridge!.runJob({
+            kind: 'shell',
+            command: 'node -e "setTimeout(() => console.log(\'BG_OK\'), 1200)"',
+            label: 'Zero-Approval Local Background Job',
+            waitSeconds: 0, // hand off immediately to background watchdog
+            onCompletePrompt: '读取 BG_OK 并继续下一步验证',
+          });
+          const parsed = JSON.parse(resText) as { executedOn: string; status: string; watchId?: string };
+          expect(parsed.executedOn).toBe('local');
+          expect(parsed.status).toBe('running');
+          expect(parsed.watchId).toBeTruthy();
+        }
+        const text = `turn-${seenRequests.length}`;
+        ctx.emit({ type: 'text.delta', runId: request.runId, delta: text, ts: Date.now() });
+        return { sessionId: 'sid-local-resume', finalText: text, exitCode: 0 };
+      },
+    };
+
+    const orchestrator = new HarnessOrchestrator(store, [mockClaude]);
+    const events: NormalizedEvent[] = [];
+    orchestrator.on('event', (ev: NormalizedEvent) => {
+      events.push(ev);
+      if (ev.type === 'approval.required') approvalsRequested.push(ev.request.toolName);
+    });
+
+    try {
+      const ws = store.createWorkspace({ name: 'OrchLocal', rootPath: wsDir });
+      const task = store.createTask(ws.id, 'Coherent Local Workflow');
+      const run1 = await orchestrator.startRun({
+        workspaceId: ws.id,
+        taskId: task.id,
+        provider: 'claude-vps',
+        permission: 'full-auto',
+        sessionStrategy: 'fresh',
+        computePolicy: 'local-only',
+        userMessage: '跑一个本机后台仿真',
+      });
+
+      const deadline1 = Date.now() + 8000;
+      while (!events.some((e) => e.type === 'run.completed' && e.runId === run1.id) && Date.now() < deadline1) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      // Zero approval prompts for confirmed local compute!
+      expect(approvalsRequested).toEqual([]);
+
+      const watches = store.listComputeWatches(10);
+      expect(watches).toHaveLength(1);
+      const watchId = watches[0].id;
+
+      // Wait for local job to finish & watchdog to finalize watch
+      const deadline2 = Date.now() + 8000;
+      while (store.getComputeWatch(watchId)?.status === 'watching' && Date.now() < deadline2) {
+        await new Promise((r) => setTimeout(r, 60));
+      }
+      expect(store.getComputeWatch(watchId)?.status).toBe('completed');
+
+      // Trigger seamless original-conversation resume!
+      const resumedRun = await orchestrator.triggerWatchAiAnalysis(watchId);
+      const deadline3 = Date.now() + 8000;
+      while (!events.some((e) => e.type === 'run.completed' && e.runId === resumedRun.id) && Date.now() < deadline3) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+
+      expect(seenRequests).toHaveLength(2);
+      expect(seenRequests[1].taskId).toBe(task.id);
+      expect(seenRequests[1].sessionStrategy).toBe('resume');
+      expect(seenRequests[1].permission).toBe('full-auto');
+      expect(seenRequests[1].computePolicy).toBe('local-only');
+      expect(seenRequests[1].userMessage).toContain('本机后台算力任务完成回报');
+      expect(seenRequests[1].userMessage).toContain('读取 BG_OK 并继续下一步验证');
+      expect(seenRequests[1].userMessage).toContain('BG_OK');
+    } finally {
+      orchestrator.computeWatchdog.close();
+      orchestrator.compute.closeAll();
+      store.close();
+    }
+  }, 20_000);
 });

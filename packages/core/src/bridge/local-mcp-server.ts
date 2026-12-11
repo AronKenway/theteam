@@ -315,7 +315,7 @@ const ALL_TOOLS: McpToolDef[] = [
   {
     name: 'compute_run',
     description:
-      'Run a heavy or long-running MATLAB (-batch), Python, or Shell compute job. In "ask" policy, displays an interactive Local vs Remote Compute confirmation card to the user with live CPU/RAM/GPU metrics. Automatically syncs modified source scripts from /workspace to the remote node before starting detached background execution. For multi-minute/hour/day jobs, automatically registers a persistent zero-token background watchdog and returns immediately with a jobId/watchId — DO NOT poll in a loop; end your turn so the user can keep chatting and be notified automatically when it finishes.',
+      'Run a heavy or potentially long-running MATLAB (-batch), Python, or Shell compute job uniformly on the local workstation or a remote compute node. When routed to local ("local-only", no remote node, or nodeId="local"), dispatches directly to the local detached background queue with ZERO approval prompt. In "ask" policy with a remote node, shows an interactive Local vs Remote confirmation card with live CPU/RAM/GPU metrics. Jobs finishing within ~60s return full output inline seamlessly; longer jobs automatically transition to the persistent zero-token ComputeWatchdog and alert the user via a top-right toast card — DO NOT poll in a loop when status="running"; briefly inform the user and end your turn cleanly.',
     readOnly: false,
     inputSchema: {
       type: 'object',
@@ -331,7 +331,7 @@ const ALL_TOOLS: McpToolDef[] = [
         },
         nodeId: {
           type: 'string',
-          description: 'Optional remote compute nodeId (defaults to preferred node).',
+          description: 'Optional compute nodeId ("local" for local background queue, or a remote nodeId; omit to follow routing policy).',
         },
         label: {
           type: 'string',
@@ -340,23 +340,23 @@ const ALL_TOOLS: McpToolDef[] = [
         syncWorkspace: {
           type: 'boolean',
           default: true,
-          description: 'Incrementally sync modified source files (<=5MB) from /workspace to the remote node before running.',
+          description: 'Incrementally sync modified source files (<=5MB) from /workspace to the remote node before running (ignored for local).',
         },
         waitSeconds: {
           type: 'integer',
           minimum: 0,
-          maximum: 30,
-          default: 10,
-          description: 'Brief seconds to wait for very short jobs before handing off to the persistent background watchdog.',
+          maximum: 90,
+          default: 60,
+          description: 'Seconds to wait inline before handing off to the persistent background watchdog (default 60s).',
         },
         pullPaths: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Optional relative output file paths (e.g. ["results/plot.png", "metrics.csv"]) for the background watchdog to auto-pull into /workspace/compute_outputs upon completion.',
+          description: 'Optional relative output file paths (e.g. ["results/plot.png", "metrics.csv"]) to auto-register into Artifacts (and auto-pull from remote) upon completion.',
         },
         onCompletePrompt: {
           type: 'string',
-          description: 'Optional short analysis note reminding what to check when the job completes.',
+          description: 'Concise continuation note reminding what to inspect/analyze next if the job transitions to background and resumes later.',
         },
       },
       required: ['kind', 'command'],
@@ -364,12 +364,12 @@ const ALL_TOOLS: McpToolDef[] = [
   },
   {
     name: 'compute_job_logs',
-    description: 'Fetch status and incremental stdout/stderr logs for a remote compute job.',
+    description: 'Fetch status and incremental stdout/stderr logs for a local or remote background compute job.',
     readOnly: true,
     inputSchema: {
       type: 'object',
       properties: {
-        nodeId: { type: 'string', description: 'Optional compute nodeId (defaults to preferred node).' },
+        nodeId: { type: 'string', description: 'Compute nodeId ("local" for local background jobs, or remote nodeId).' },
         jobId: { type: 'string', description: 'Job ID returned by compute_run.' },
         offset: { type: 'integer', minimum: 0, default: 0, description: 'Byte offset for incremental tailing.' },
       },
@@ -378,12 +378,12 @@ const ALL_TOOLS: McpToolDef[] = [
   },
   {
     name: 'compute_kill_job',
-    description: 'Terminate a running remote compute job and its full process tree cleanly.',
+    description: 'Terminate a running local or remote compute job and its full process tree cleanly.',
     readOnly: false,
     inputSchema: {
       type: 'object',
       properties: {
-        nodeId: { type: 'string', description: 'Optional compute nodeId (defaults to preferred node).' },
+        nodeId: { type: 'string', description: 'Compute nodeId ("local" for local background jobs, or remote nodeId).' },
         jobId: { type: 'string', description: 'Job ID to terminate.' },
       },
       required: ['jobId'],
@@ -460,7 +460,7 @@ export class LocalMcpBridgeHandler {
     if (!this.ctx.dispatchPeer || !this.ctx.getPeerRunStatus) {
       tools = tools.filter((t) => t.name !== 'peer_dispatch' && t.name !== 'peer_dispatch_status');
     }
-    if (!this.ctx.computeBridge || this.ctx.computeBridge.policy === 'local-only') {
+    if (!this.ctx.computeBridge) {
       tools = tools.filter((t) => !t.name.startsWith('compute_'));
     }
     return tools;
@@ -692,7 +692,7 @@ export class LocalMcpBridgeHandler {
             nodeId: typeof args.nodeId === 'string' && args.nodeId.trim() ? args.nodeId.trim() : undefined,
             label: typeof args.label === 'string' && args.label.trim() ? args.label.trim() : undefined,
             syncWorkspace: args.syncWorkspace !== false,
-            waitSeconds: typeof args.waitSeconds === 'number' ? args.waitSeconds : 10,
+            waitSeconds: typeof args.waitSeconds === 'number' ? args.waitSeconds : undefined,
             pullPaths: Array.isArray(args.pullPaths) ? args.pullPaths.map((x) => String(x)) : undefined,
             onCompletePrompt:
               typeof args.onCompletePrompt === 'string' && args.onCompletePrompt.trim()

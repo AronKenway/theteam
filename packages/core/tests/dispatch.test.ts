@@ -572,10 +572,39 @@ describe('peer_dispatch end to end', () => {
       runtimes: {},
       collectedAt: new Date().toISOString(),
     });
-    orchestrator.compute.runLocalComputeJob = async () => {
-      localExecCount += 1;
-      return { ok: true, exitCode: 0, durationMs: 5, stdout: 'ok', stderr: '' };
+    orchestrator.compute.runNodeJob = async (nodeId, input) => {
+      if (nodeId === 'local') localExecCount += 1;
+      const nowIso = new Date().toISOString();
+      return {
+        id: `loc-mock-${localExecCount}`,
+        nodeId,
+        kind: input.kind,
+        command: input.command,
+        label: input.label || input.command,
+        cwd: input.subdir || repoDir,
+        status: 'completed',
+        exitCode: 0,
+        startedAt: nowIso,
+        finishedAt: nowIso,
+      };
     };
+    orchestrator.compute.getNodeJobLogs = async (nodeId, jobId) => ({
+      job: {
+        id: jobId,
+        nodeId,
+        kind: 'shell',
+        command: 'echo ok',
+        label: 'mock',
+        cwd: repoDir,
+        status: 'completed',
+        exitCode: 0,
+        startedAt: new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+      },
+      offset: 0,
+      nextOffset: 2,
+      content: 'ok',
+    });
 
     orchestrator.on('event', (ev: NormalizedEvent) => {
       events.push(ev);

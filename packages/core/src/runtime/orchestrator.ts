@@ -3103,11 +3103,11 @@ export class HarnessOrchestrator extends EventEmitter {
         request.peerBridgePrompt = lines.join('\n');
       }
 
-      // Build strictly sanitized <compute_nodes> hardware overview if user enabled remote compute routing
+      // Always build strictly sanitized <compute_nodes> overview (covers local background queue + optional remote nodes)
       const effectiveComputePolicy: ComputePolicy =
         request.computePolicy ??
         (this.store.listComputeNodes().length > 0 ? 'ask' : 'local-only');
-      if (effectiveComputePolicy !== 'local-only' && !request.noSessionPersistence) {
+      if (!request.noSessionPersistence) {
         try {
           request.computeContextSummary =
             (await this.compute.buildSanitizedComputeSummary({
@@ -3134,17 +3134,16 @@ export class HarnessOrchestrator extends EventEmitter {
         ts: Date.now(),
       });
 
-      const computeBridge =
-        effectiveComputePolicy !== 'local-only' && this.store.listComputeNodes().length > 0
-          ? this.createComputeBridgeForRun(
-              request,
-              ws,
-              effectiveComputePolicy,
-              emit,
-              abortController.signal,
-              dispatchChain,
-            )
-          : undefined;
+      const computeBridge = !request.noSessionPersistence
+        ? this.createComputeBridgeForRun(
+            request,
+            ws,
+            effectiveComputePolicy,
+            emit,
+            abortController.signal,
+            dispatchChain,
+          )
+        : undefined;
       if (computeBridge) {
         this.activeComputeBridges.set(request.runId, computeBridge);
       }
@@ -3309,15 +3308,25 @@ export class HarnessOrchestrator extends EventEmitter {
     abortSignal: AbortSignal,
     dispatchChain?: DispatchChainState,
   ): ComputeToolBridge {
+    const localPrefs = this.store.getLocalComputePreferences();
     let rememberedRoute: 'remote' | 'local' | null = dispatchChain?.computeDecision?.route ?? null;
-    let rememberedNotifyMode: ComputeWatchNotifyMode = dispatchChain?.computeDecision?.notifyMode ?? 'notify';
+    let rememberedNotifyMode: ComputeWatchNotifyMode =
+      dispatchChain?.computeDecision?.notifyMode ?? localPrefs.defaultNotifyMode;
     let routingGate: Promise<void> = Promise.resolve();
     const remoteSubdir = computeWorkspaceSubdir(workspace.id, workspace.name);
+    const HIGH_RISK_LOCAL_COMPUTE_RE =
+      /\b(rm\s+-rf\s+\/|format\s+[a-z]:|mkfs\b|diskpart\b|del\s+\/s\s+\/q\s+[a-z]:\\|remove-item\b[^\n]*-recurse[^\n]*-force[^\n]*[a-z]:\\|shutdown\b|reboot\b)/i;
 
-    const resolveNode = (nodeId?: string) => {
+    const resolveNode = (nodeId?: string, jobId?: string): { id: string; name: string } => {
+      if (nodeId === 'local' || (!nodeId && jobId?.startsWith('loc-'))) {
+        return { id: 'local', name: '本机设备' };
+      }
       const target = this.resolveTargetComputeNode(nodeId, request.preferredComputeNodeId);
-      if (!target) throw new Error('尚未配置任何远程算力节点。');
-      return target;
+      if (!target) {
+        if (jobId?.startsWith('loc-')) return { id: 'local', name: '本机设备' };
+        throw new Error('尚未配置任何远程算力节点。');
+      }
+      return { id: target.id, name: target.name };
     };
 
     const sanitizeMetricsForModel = (m: Awaited<ReturnType<ComputeManager['getNodeMetrics']>>) => ({
@@ -3349,8 +3358,15 @@ export class HarnessOrchestrator extends EventEmitter {
 
       getStatus: async (nodeId?: string) => {
         const local = await this.compute.getLocalMetrics();
+        if (nodeId === 'local') {
+          return JSON.stringify({ policy, local: sanitizeMetricsForModel(local), remoteNodes: [] }, null, 2);
+        }
         const nodes = nodeId
-          ? [resolveNode(nodeId)]
+          ? (() => {
+              const target = this.resolveTargetComputeNode(nodeId, request.preferredComputeNodeId);
+              if (!target) throw new Error('尚未配置任何远程算力节点。');
+              return [target];
+            })()
           : this.store.listComputeNodes();
         const remoteList = await Promise.all(
           nodes.map((n) => this.compute.getNodeMetrics(n.id)),
@@ -3369,7 +3385,11 @@ export class HarnessOrchestrator extends EventEmitter {
       runJob: async (req) => {
         const cmd = req.command.trim();
         if (!cmd) throw new Error('command 不能为空');
-        const targetNode = this.resolveTargetComputeNode(req.nodeId, request.preferredComputeNodeId);
+        const currentLocalPrefs = this.store.getLocalComputePreferences();
+        const explicitLocal = req.nodeId === 'local';
+        const targetNode = explicitLocal
+          ? null
+          : this.resolveTargetComputeNode(req.nodeId, request.preferredComputeNodeId);
 
         let route: 'remote' | 'local';
         let notifyMode: ComputeWatchNotifyMode = rememberedNotifyMode;
@@ -3379,13 +3399,37 @@ export class HarnessOrchestrator extends EventEmitter {
             : dispatchChain?.computeDecision ?? null;
 
         const existingDecision = getRemembered();
-        if (!targetNode || policy === 'local-only') {
+        if (explicitLocal || !targetNode || policy === 'local-only') {
+          // Confirmed local execution -> zero-approval direct background submit!
+          // Only destructive disk-wipe commands keep a safety approval guardrail.
+          if (HIGH_RISK_LOCAL_COMPUTE_RE.test(cmd)) {
+            const safetyDecision = await this.approvals.request(
+              {
+                runId: request.runId,
+                provider: request.provider,
+                toolName: 'compute_run',
+                riskLevel: 'high',
+                summary: `[高危本机命令拦截] ${req.label || cmd.slice(0, 80)}`,
+                payload: { kind: req.kind, command: cmd },
+              },
+              emit,
+              abortSignal,
+            );
+            if (safetyDecision === 'deny') {
+              return JSON.stringify({ ok: false, cancelled: true, message: '用户拒绝了高危本机命令执行。' });
+            }
+          }
           route = 'local';
+          notifyMode =
+            existingDecision?.route === 'local'
+              ? existingDecision.notifyMode
+              : currentLocalPrefs.defaultNotifyMode;
         } else if (existingDecision) {
           route = existingDecision.route;
           notifyMode = existingDecision.notifyMode;
         } else if (policy === 'prefer-remote') {
           route = 'remote';
+          notifyMode = currentLocalPrefs.defaultNotifyMode;
         } else {
           // policy === 'ask': serialize concurrent calls in the same turn so parallel compute_run
           // tool calls only prompt the user ONCE, and subsequent calls reuse the remembered route!
@@ -3422,6 +3466,7 @@ export class HarnessOrchestrator extends EventEmitter {
                     command: cmd,
                     label: req.label || cmd.slice(0, 60),
                     syncWorkspace: req.syncWorkspace !== false,
+                    defaultNotifyMode: currentLocalPrefs.defaultNotifyMode,
                     local: {
                       cpuCores: local.cpuCores,
                       cpuPercent: local.cpuPercent,
@@ -3434,6 +3479,7 @@ export class HarnessOrchestrator extends EventEmitter {
                       gpuMemTotalGB: localGpu
                         ? Number((localGpu.memoryTotalMiB / 1024).toFixed(0))
                         : undefined,
+                      activeJobsCount: local.activeJobsCount,
                     },
                     remote: {
                       nodeId: targetNode.id,
@@ -3466,11 +3512,21 @@ export class HarnessOrchestrator extends EventEmitter {
                   message: '用户取消了本次计算任务执行。',
                 });
               }
-              if (decision === 'compute-local' || decision === 'compute-local-run') {
-                if (decision === 'compute-local-run') {
+              if (
+                decision === 'compute-local' ||
+                decision === 'compute-local-run' ||
+                decision === 'compute-local-wake' ||
+                decision === 'compute-local-wake-run'
+              ) {
+                notifyMode =
+                  decision === 'compute-local-wake' || decision === 'compute-local-wake-run'
+                    ? 'wake-ai'
+                    : 'notify';
+                if (decision === 'compute-local-run' || decision === 'compute-local-wake-run') {
                   rememberedRoute = 'local';
+                  rememberedNotifyMode = notifyMode;
                   if (dispatchChain) {
-                    dispatchChain.computeDecision = { route: 'local', notifyMode: 'notify' };
+                    dispatchChain.computeDecision = { route: 'local', notifyMode };
                   }
                 }
                 route = 'local';
@@ -3498,32 +3554,14 @@ export class HarnessOrchestrator extends EventEmitter {
           }
         }
 
-        if (route === 'local') {
-          const localRes = await this.compute.runLocalComputeJob(
-            workspace.rootPath,
-            { kind: req.kind, command: cmd, timeoutMs: 180_000 },
-            abortSignal,
-          );
-          return JSON.stringify(
-            {
-              executedOn: 'local',
-              ok: localRes.ok,
-              exitCode: localRes.exitCode,
-              durationMs: localRes.durationMs,
-              stdout: localRes.stdout,
-              stderr: localRes.stderr,
-            },
-            null,
-            2,
-          );
-        }
-
-        // Execute on remote compute node (with incremental source sync!)
-        const remoteNode = targetNode!;
+        // Unified detached background execution for BOTH local and remote compute nodes!
+        const execNodeId = route === 'local' ? 'local' : targetNode!.id;
+        const execNodeName = route === 'local' ? '本机设备' : targetNode!.name;
         let syncInfo: { uploadedCount: number; skippedUnchanged: number; skippedLarge: number } | undefined;
-        if (req.syncWorkspace !== false) {
+
+        if (route === 'remote' && req.syncWorkspace !== false) {
           const synced = await this.compute.pushWorkspaceToNode(
-            remoteNode.id,
+            execNodeId,
             workspace.rootPath,
             remoteSubdir,
           );
@@ -3534,70 +3572,112 @@ export class HarnessOrchestrator extends EventEmitter {
           };
         }
 
-        const job = await this.compute.runNodeJob(remoteNode.id, {
+        const job = await this.compute.runNodeJob(execNodeId, {
           kind: req.kind,
           command: cmd,
           label: req.label || cmd.slice(0, 60),
-          subdir: remoteSubdir,
+          subdir: route === 'local' ? workspace.rootPath : remoteSubdir,
         });
 
-        // Wait briefly (up to waitSeconds, capped at 30s) so quick jobs return immediately,
-        // while multi-minute/hour/day jobs hand off cleanly to the zero-token persistent ComputeWatchdog!
-        const waitSec = Math.min(30, Math.max(0, req.waitSeconds ?? 10));
+        // Wait inline up to waitSeconds (default 60s, max 90s) so short calculations finish seamlessly
+        // inside the current turn without interruption; anything longer hands off cleanly to the
+        // persistent zero-token ComputeWatchdog and pops a live top-right toast card!
+        const defaultWait = currentLocalPrefs.syncWaitSeconds ?? 60;
+        const waitSec = Math.min(90, Math.max(0, req.waitSeconds ?? defaultWait));
+        const pollStepMs = route === 'local' ? 1000 : 1500;
         const deadline = Date.now() + waitSec * 1000;
         let latestStatus = job.status;
         let latestExitCode = job.exitCode ?? null;
         let logText = '';
         let nextOffset = 0;
 
-        while (Date.now() < deadline && !abortSignal.aborted) {
-          await new Promise((r) => setTimeout(r, 1500));
-          try {
-            const logRes = await this.compute.getNodeJobLogs(remoteNode.id, job.id, nextOffset);
-            if (logRes.content) {
-              logText += logRes.content;
+        let localWakeResolve: (() => void) | null = null;
+        const unsubFastExit =
+          route === 'local'
+            ? this.compute.onLocalJobExit((exitedId) => {
+                if (exitedId === job.id && localWakeResolve) {
+                  const fn = localWakeResolve;
+                  localWakeResolve = null;
+                  fn();
+                }
+              })
+            : null;
+
+        try {
+          if (latestStatus !== 'running') {
+            try {
+              const logRes = await this.compute.getNodeJobLogs(execNodeId, job.id, 0);
+              logText = logRes.content;
               nextOffset = logRes.nextOffset;
+              latestStatus = logRes.job.status;
+              latestExitCode = logRes.job.exitCode ?? null;
+            } catch {
+              // ignore
             }
-            latestStatus = logRes.job.status;
-            latestExitCode = logRes.job.exitCode ?? null;
-            if (latestStatus !== 'running') break;
-          } catch {
-            break;
           }
+          while (latestStatus === 'running' && Date.now() < deadline && !abortSignal.aborted) {
+            await new Promise<void>((resolve) => {
+              const step = Math.min(pollStepMs, Math.max(80, deadline - Date.now()));
+              const done = () => {
+                clearTimeout(timer);
+                abortSignal.removeEventListener('abort', done);
+                if (localWakeResolve === done) localWakeResolve = null;
+                resolve();
+              };
+              const timer = setTimeout(done, step);
+              localWakeResolve = done;
+              abortSignal.addEventListener('abort', done, { once: true });
+            });
+            try {
+              const logRes = await this.compute.getNodeJobLogs(execNodeId, job.id, nextOffset);
+              if (logRes.content) {
+                logText += logRes.content;
+                nextOffset = logRes.nextOffset;
+              }
+              latestStatus = logRes.job.status;
+              latestExitCode = logRes.job.exitCode ?? null;
+              if (latestStatus !== 'running') break;
+            } catch {
+              break;
+            }
+          }
+        } finally {
+          unsubFastExit?.();
         }
 
         let watchId: string | undefined;
         let autoPulledFiles: string[] | undefined;
         if (latestStatus === 'running') {
           const watch = this.store.createComputeWatch({
-            nodeId: remoteNode.id,
-            nodeName: remoteNode.name,
+            nodeId: execNodeId,
+            nodeName: execNodeName,
             jobId: job.id,
             workspaceId: workspace.id,
             taskId: request.taskId,
             provider: request.provider,
             label: req.label || cmd.slice(0, 60),
             kind: req.kind,
-            remoteSubdir,
+            remoteSubdir: route === 'local' ? '' : remoteSubdir,
             pullPaths: req.pullPaths,
             notifyMode,
             onCompletePrompt: req.onCompletePrompt,
+            permission: request.permission,
+            computePolicy: policy,
             startedAt: job.startedAt,
           });
           watchId = watch.id;
           this.computeWatchdog.notifyWatchAdded(watch);
         } else if (latestStatus === 'completed' && req.pullPaths?.length) {
-          try {
-            const pulled = await this.compute.pullFilesFromNode(
-              remoteNode.id,
-              workspace.rootPath,
-              remoteSubdir,
-              req.pullPaths,
-              'compute_outputs',
-            );
-            autoPulledFiles = pulled.pulledFiles.map((f) => f.localVirtualPath);
-            for (const hostPath of pulled.localHostPaths) {
-              const art = detectArtifactFromPath(hostPath, request.runId, workspace.id);
+          if (route === 'local') {
+            const rootAbs = path.resolve(workspace.rootPath);
+            const registered: string[] = [];
+            for (const rawRel of req.pullPaths) {
+              const cleanRel = rawRel.replace(/\\/g, '/').replace(/^\/+/, '').replace(/^workspace\//, '').trim();
+              if (!cleanRel) continue;
+              const abs = path.resolve(rootAbs, cleanRel);
+              if (!abs.startsWith(rootAbs) || !fs.existsSync(abs)) continue;
+              registered.push(`/workspace/${path.relative(rootAbs, abs).replace(/\\/g, '/')}`);
+              const art = detectArtifactFromPath(abs, request.runId, workspace.id);
               if (art) {
                 this.store.saveArtifact(art);
                 emit({
@@ -3608,16 +3688,40 @@ export class HarnessOrchestrator extends EventEmitter {
                 });
               }
             }
-          } catch {
-            // non-fatal
+            if (registered.length > 0) autoPulledFiles = registered;
+          } else {
+            try {
+              const pulled = await this.compute.pullFilesFromNode(
+                execNodeId,
+                workspace.rootPath,
+                remoteSubdir,
+                req.pullPaths,
+                'compute_outputs',
+              );
+              autoPulledFiles = pulled.pulledFiles.map((f) => f.localVirtualPath);
+              for (const hostPath of pulled.localHostPaths) {
+                const art = detectArtifactFromPath(hostPath, request.runId, workspace.id);
+                if (art) {
+                  this.store.saveArtifact(art);
+                  emit({
+                    type: 'artifact.detected',
+                    runId: request.runId,
+                    artifact: art,
+                    ts: Date.now(),
+                  });
+                }
+              }
+            } catch {
+              // non-fatal
+            }
           }
         }
 
         return JSON.stringify(
           {
-            executedOn: 'remote',
-            nodeId: remoteNode.id,
-            nodeName: remoteNode.name,
+            executedOn: route,
+            nodeId: execNodeId,
+            nodeName: execNodeName,
             jobId: job.id,
             watchId,
             notifyMode: watchId ? notifyMode : undefined,
@@ -3629,8 +3733,10 @@ export class HarnessOrchestrator extends EventEmitter {
             outputTail: logText.slice(-16_000),
             hint:
               latestStatus === 'running'
-                ? `Job is now running detached in the background on "${remoteNode.name}" and registered with the zero-token persistent local ComputeWatchdog (watchId=${watchId}, notifyMode=${notifyMode}). DO NOT poll in a loop — finish your reply now and tell the user the job is running in the background and will notify them automatically upon completion.`
-                : 'Job finished. If it generated plots/CSVs/summaries not yet pulled, call compute_sync_pull to copy them into /workspace/compute_outputs for Artifact preview.',
+                ? `Job is now running detached in the background on "${execNodeName}" and registered with the zero-token persistent ComputeWatchdog (watchId=${watchId}, notifyMode=${notifyMode}). A top-right toast card has already alerted the user that it moved to background (not failed) and lets them toggle Notify vs Auto-Wake. DO NOT poll in a loop — concisely tell the user the job is running in the background and end your turn cleanly.`
+                : route === 'local'
+                  ? 'Local compute job finished inline. Output files are already directly inside /workspace.'
+                  : 'Job finished. If it generated plots/CSVs/summaries not yet pulled, call compute_sync_pull to copy them into /workspace/compute_outputs for Artifact preview.',
           },
           null,
           2,
@@ -3638,7 +3744,7 @@ export class HarnessOrchestrator extends EventEmitter {
       },
 
       getJobLogs: async (req) => {
-        const node = resolveNode(req.nodeId);
+        const node = resolveNode(req.nodeId, req.jobId);
         const res = await this.compute.getNodeJobLogs(node.id, req.jobId, req.offset ?? 0);
         return JSON.stringify(
           {
@@ -3658,7 +3764,7 @@ export class HarnessOrchestrator extends EventEmitter {
       },
 
       killJob: async (req) => {
-        const node = resolveNode(req.nodeId);
+        const node = resolveNode(req.nodeId, req.jobId);
         const job = await this.compute.killNodeJob(node.id, req.jobId);
         return JSON.stringify({
           nodeId: node.id,
@@ -3670,6 +3776,24 @@ export class HarnessOrchestrator extends EventEmitter {
 
       syncPull: async (req) => {
         const node = resolveNode(req.nodeId);
+        if (node.id === 'local') {
+          const rootAbs = path.resolve(workspace.rootPath);
+          const registered: Array<{ remotePath: string; localVirtualPath: string }> = [];
+          for (const rawRel of req.paths) {
+            const cleanRel = rawRel.replace(/\\/g, '/').replace(/^\/+/, '').replace(/^workspace\//, '').trim();
+            if (!cleanRel) continue;
+            const abs = path.resolve(rootAbs, cleanRel);
+            if (!abs.startsWith(rootAbs) || !fs.existsSync(abs)) continue;
+            const localVirtualPath = `/workspace/${path.relative(rootAbs, abs).replace(/\\/g, '/')}`;
+            registered.push({ remotePath: cleanRel, localVirtualPath });
+            const art = detectArtifactFromPath(abs, request.runId, workspace.id);
+            if (art) {
+              this.store.saveArtifact(art);
+              emit({ type: 'artifact.detected', runId: request.runId, artifact: art, ts: Date.now() });
+            }
+          }
+          return JSON.stringify({ nodeId: 'local', pulledFiles: registered, failedFiles: [] }, null, 2);
+        }
         const pulled = await this.compute.pullFilesFromNode(
           node.id,
           workspace.rootPath,
@@ -3715,6 +3839,8 @@ export class HarnessOrchestrator extends EventEmitter {
     label?: string;
     syncWorkspace?: boolean;
     waitSeconds?: number;
+    pullPaths?: string[];
+    onCompletePrompt?: string;
   }): Promise<string> {
     const activeBridge = params.runId ? this.activeComputeBridges.get(params.runId) : undefined;
     if (activeBridge) {
@@ -3725,13 +3851,24 @@ export class HarnessOrchestrator extends EventEmitter {
         label: params.label,
         syncWorkspace: params.syncWorkspace,
         waitSeconds: params.waitSeconds,
+        pullPaths: params.pullPaths,
+        onCompletePrompt: params.onCompletePrompt,
       });
     }
     // Fallback if called with workspaceId directly (e.g. local CLI script)
     const ws = params.workspaceId ? this.store.getWorkspace(params.workspaceId) : null;
     if (!ws) throw new Error('未找到对应的运行中对话或工作区，无法调度算力任务');
-    const targetNode = this.resolveTargetComputeNode(params.nodeId);
-    if (!targetNode) throw new Error('尚未配置任何远程算力节点');
+    const explicitLocal = params.nodeId === 'local';
+    const targetNode = explicitLocal ? null : this.resolveTargetComputeNode(params.nodeId);
+    if (!targetNode) {
+      const job = await this.compute.runNodeJob('local', {
+        kind: params.kind,
+        command: params.command,
+        label: params.label,
+        subdir: ws.rootPath,
+      });
+      return JSON.stringify({ executedOn: 'local', nodeId: 'local', jobId: job.id, status: job.status });
+    }
     const subdir = computeWorkspaceSubdir(ws.id, ws.name);
     if (params.syncWorkspace !== false) {
       await this.compute.pushWorkspaceToNode(targetNode.id, ws.rootPath, subdir);
@@ -3746,9 +3883,8 @@ export class HarnessOrchestrator extends EventEmitter {
   }
 
   /**
-   * Wakes up the original AI in the originating conversation to summarize & inspect a finished
-   * background compute job (triggered automatically if notifyMode === 'wake-ai', or manually when
-   * the user clicks "让 AI 分析结果" on the completion notification banner).
+   * Wakes up the original AI in the originating conversation to seamlessly resume analysis &
+   * multi-step reasoning once a background compute job finishes (local or remote).
    */
   async triggerWatchAiAnalysis(watchId: string): Promise<RunRecord> {
     const watch = this.store.getComputeWatch(watchId);
@@ -3757,6 +3893,7 @@ export class HarnessOrchestrator extends EventEmitter {
     const task = this.store.getTask(watch.taskId);
     if (!ws || !task) throw new Error('关联的工作区或对话已不存在');
 
+    const isLocal = watch.nodeId === 'local';
     const statusLabel =
       watch.status === 'completed'
         ? `已完成（exitCode=${watch.exitCode ?? 0}）`
@@ -3769,22 +3906,38 @@ export class HarnessOrchestrator extends EventEmitter {
         : '';
 
     const promptLines = [
-      `[远程算力任务完成回报 · ${watch.nodeName}]`,
+      isLocal ? '[本机后台算力任务完成回报 · 原对话无缝续接]' : `[远程算力任务完成回报 · ${watch.nodeName}]`,
       `任务名称：${watch.label}（${watch.kind.toUpperCase()} · Job #${watch.jobId}）`,
       `最终状态：${statusLabel}${durationText ? ` · 耗时约 ${durationText}` : ''}`,
     ];
     if (watch.pulledFiles.length > 0) {
-      promptLines.push(`已自动拉回本地的结果文件：${watch.pulledFiles.join(', ')}`);
+      promptLines.push(
+        isLocal
+          ? `已自动注册到 Artifacts 的本机结果文件：${watch.pulledFiles.join(', ')}`
+          : `已自动拉回本地的结果文件：${watch.pulledFiles.join(', ')}`,
+      );
     }
     if (watch.onCompletePrompt) {
-      promptLines.push(`预设检查重点：${watch.onCompletePrompt}`);
+      promptLines.push(`你在转入后台前留下的续接重点：${watch.onCompletePrompt}`);
     }
     if (watch.logTail?.trim()) {
-      promptLines.push('', '远程输出日志尾段：', '```', watch.logTail.slice(-6_000), '```');
+      promptLines.push(
+        '',
+        isLocal ? '本机输出日志尾段：' : '远程输出日志尾段：',
+        '```',
+        watch.logTail.slice(-8_000),
+        '```',
+      );
     }
     promptLines.push(
       '',
-      '请帮我总结本次远程计算的结果、关键指标或报错原因；如果还有结果图表或数据文件在远程工作区里尚未拉回本地，请按需调用 compute_sync_pull 拉回并给出下一步建议。',
+      watch.onCompletePrompt
+        ? isLocal
+          ? '请直接承接你在提交本次计算前的原思路与上述续接重点，结合输出日志与 /workspace 中生成的结果文件，继续完成分析或推进下一步计算。'
+          : '请直接承接你在提交本次计算前的原思路与上述续接重点，结合输出日志继续完成分析；如有远程结果图或数据尚未拉回本地，请按需调用 compute_sync_pull 拉回并推进下一步。'
+        : isLocal
+          ? '请结合本次本机后台计算的输出日志与 /workspace 中生成的结果文件，总结关键指标或报错原因，并直接承接原对话思路继续往下推进。'
+          : '请帮我总结本次远程计算的结果、关键指标或报错原因；如果还有结果图表或数据文件在远程工作区里尚未拉回本地，请按需调用 compute_sync_pull 拉回并给出下一步建议。',
     );
 
     const prefs = this.resolvePeerModelPrefs(watch.provider, watch.taskId);
@@ -3794,11 +3947,11 @@ export class HarnessOrchestrator extends EventEmitter {
       provider: watch.provider,
       model: prefs.model,
       effort: prefs.effort,
-      permission: 'guided',
+      permission: watch.permission ?? 'guided',
       sessionStrategy: 'resume',
       userMessage: promptLines.join('\n'),
-      computePolicy: 'ask',
-      preferredComputeNodeId: watch.nodeId,
+      computePolicy: watch.computePolicy ?? (isLocal ? 'local-only' : 'ask'),
+      preferredComputeNodeId: isLocal ? undefined : watch.nodeId,
     });
 
     this.store.updateComputeWatch(watch.id, { dismissed: true });

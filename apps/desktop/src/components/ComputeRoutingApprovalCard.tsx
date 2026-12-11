@@ -36,7 +36,9 @@ export const ComputeRoutingApprovalCard: React.FC<ComputeRoutingApprovalCardProp
   onResolve,
 }) => {
   const [rememberForRun, setRememberForRun] = useState(true);
-  const [autoWakeOnComplete, setAutoWakeOnComplete] = useState(false);
+  const [autoWakeOnComplete, setAutoWakeOnComplete] = useState(
+    () => request.payload?.defaultNotifyMode === 'wake-ai',
+  );
   const [submitting, setSubmitting] = useState(false);
 
   const payload = request.payload ?? {};
@@ -64,16 +66,20 @@ export const ComputeRoutingApprovalCard: React.FC<ComputeRoutingApprovalCardProp
       decision === 'deny'
         ? '已取消'
         : decision === 'compute-local'
-          ? '已在本机执行'
+          ? '已在本机后台执行（算完弹窗通知）'
           : decision === 'compute-local-run'
-            ? '已在本机执行（本轮记住）'
-            : decision === 'compute-remote-wake'
-              ? `已发往「${remoteName}」（算完自动唤 AI）`
-              : decision === 'compute-remote-wake-run'
-                ? `已发往「${remoteName}」（算完唤 AI · 本轮记住）`
-                : decision === 'compute-remote-run' || decision === 'allow-run'
-                  ? `已发往「${remoteName}」（算完弹窗通知 · 本轮记住）`
-                  : `已发往「${remoteName}」（算完弹窗通知）`;
+            ? '已在本机后台执行（算完通知 · 本轮记住）'
+            : decision === 'compute-local-wake'
+              ? '已在本机后台执行（算完自动唤 AI）'
+              : decision === 'compute-local-wake-run'
+                ? '已在本机后台执行（算完唤 AI · 本轮记住）'
+                : decision === 'compute-remote-wake'
+                  ? `已发往「${remoteName}」（算完自动唤 AI）`
+                  : decision === 'compute-remote-wake-run'
+                    ? `已发往「${remoteName}」（算完唤 AI · 本轮记住）`
+                    : decision === 'compute-remote-run' || decision === 'allow-run'
+                      ? `已发往「${remoteName}」（算完弹窗通知 · 本轮记住）`
+                      : `已发往「${remoteName}」（算完弹窗通知）`;
     return (
       <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 px-3 py-2 text-xs">
         <div className="flex items-center justify-between gap-2">
@@ -193,32 +199,30 @@ export const ComputeRoutingApprovalCard: React.FC<ComputeRoutingApprovalCardProp
         </div>
       </div>
 
-      {/* Post-completion behavior for long-running remote jobs */}
-      {remoteOnline && (
-        <div className="mt-2.5 flex flex-wrap items-center gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/45 px-2.5 py-1.5 text-[11px]">
-          <span className="text-[var(--text-muted)]">长任务算完后：</span>
-          <label className="inline-flex cursor-pointer items-center gap-1.5 text-[var(--text-primary)]">
-            <input
-              type="radio"
-              name={`notify-${request.approvalId}`}
-              checked={!autoWakeOnComplete}
-              onChange={() => setAutoWakeOnComplete(false)}
-              className="h-3 w-3 accent-[#5CC6FC]"
-            />
-            <span>先弹窗通知我（默认 · 省额度）</span>
-          </label>
-          <label className="inline-flex cursor-pointer items-center gap-1.5 text-[var(--text-secondary)]">
-            <input
-              type="radio"
-              name={`notify-${request.approvalId}`}
-              checked={autoWakeOnComplete}
-              onChange={() => setAutoWakeOnComplete(true)}
-              className="h-3 w-3 accent-[#9B72CB]"
-            />
-            <span>自动唤醒 AI 总结结果</span>
-          </label>
-        </div>
-      )}
+      {/* Post-completion behavior for long-running jobs (both local & remote!) */}
+      <div className="mt-2.5 flex flex-wrap items-center gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/45 px-2.5 py-1.5 text-[11px]">
+        <span className="text-[var(--text-muted)]">超 60 秒转后台算完后：</span>
+        <label className="inline-flex cursor-pointer items-center gap-1.5 text-[var(--text-primary)]">
+          <input
+            type="radio"
+            name={`notify-${request.approvalId}`}
+            checked={!autoWakeOnComplete}
+            onChange={() => setAutoWakeOnComplete(false)}
+            className="h-3 w-3 accent-[#5CC6FC]"
+          />
+          <span>先弹窗通知我（默认 · 不打扰对话）</span>
+        </label>
+        <label className="inline-flex cursor-pointer items-center gap-1.5 text-[var(--text-secondary)]">
+          <input
+            type="radio"
+            name={`notify-${request.approvalId}`}
+            checked={autoWakeOnComplete}
+            onChange={() => setAutoWakeOnComplete(true)}
+            className="h-3 w-3 accent-[#9B72CB]"
+          />
+          <span>自动唤醒原对话继续分析</span>
+        </label>
+      </div>
 
       {/* Action Buttons */}
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
@@ -257,12 +261,20 @@ export const ComputeRoutingApprovalCard: React.FC<ComputeRoutingApprovalCardProp
             type="button"
             disabled={submitting}
             onClick={() =>
-              void resolveWith(rememberForRun ? 'compute-local-run' : 'compute-local')
+              void resolveWith(
+                autoWakeOnComplete
+                  ? rememberForRun
+                    ? 'compute-local-wake-run'
+                    : 'compute-local-wake'
+                  : rememberForRun
+                    ? 'compute-local-run'
+                    : 'compute-local',
+              )
             }
             className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-card)] px-2.5 py-1.5 font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)] disabled:opacity-45"
           >
             <Laptop className="h-3.5 w-3.5" />
-            <span>仅在本机跑</span>
+            <span>在本机后台跑</span>
           </button>
           <button
             type="button"

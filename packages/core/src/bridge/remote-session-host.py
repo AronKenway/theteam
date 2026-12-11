@@ -370,8 +370,10 @@ def run_daemon(tmp_dir: str) -> int:
 
     proc_env = os.environ.copy()
     # Prevent Claude Code CLI from truncating or spilling large peer_consult / workspace_read
-    # MCP tool responses to a VPS /tmp file (VPS built-in Read is intentionally disabled).
+    # MCP tool responses to a VPS /tmp file (VPS built-in Read is intentionally disabled),
+    # and raise MCP tool call timeout so 60s inline compute_run waits never time out prematurely.
     proc_env.setdefault("MAX_MCP_OUTPUT_TOKENS", "100000")
+    proc_env.setdefault("MCP_TOOL_TIMEOUT", "180000")
 
     popen_kwargs: dict = {
         "stdout": subprocess.PIPE,

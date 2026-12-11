@@ -305,7 +305,9 @@ export type ApprovalDecision =
   | 'compute-remote-wake'
   | 'compute-remote-wake-run'
   | 'compute-local'
-  | 'compute-local-run';
+  | 'compute-local-run'
+  | 'compute-local-wake'
+  | 'compute-local-wake-run';
 
 export type ArtifactKind =
   | 'html'
@@ -564,6 +566,13 @@ export type ComputePolicy = 'local-only' | 'ask' | 'prefer-remote';
 export type ComputeWatchNotifyMode = 'notify' | 'wake-ai';
 export type ComputeWatchStatus = 'watching' | 'completed' | 'failed' | 'killed' | 'dismissed';
 
+export const LOCAL_COMPUTE_NODE_ID = 'local';
+
+export interface LocalComputePreferences {
+  defaultNotifyMode: ComputeWatchNotifyMode;
+  syncWaitSeconds: number;
+}
+
 export interface ComputeWatchRecord {
   id: string;
   nodeId: string;
@@ -578,6 +587,8 @@ export interface ComputeWatchRecord {
   pullPaths: string[];
   notifyMode: ComputeWatchNotifyMode;
   onCompletePrompt?: string;
+  permission?: PermissionTier;
+  computePolicy?: ComputePolicy;
   status: ComputeWatchStatus;
   exitCode?: number | null;
   logTail?: string;

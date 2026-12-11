@@ -813,8 +813,8 @@ export class VpsClaudeAdapter implements WorkerAdapter {
       request.attachments?.length
         ? 'The user attached local files/screenshots/videos in <attached_files>. For image or video attachments, call `mcp__myharness__workspace_read_attachment` with the given filename to inspect images or auto-extracted video metadata + keyframes directly (works even in read-only mode).'
         : '',
-      ctx.computeBridge && ctx.computeBridge.policy !== 'local-only'
-        ? 'Remote compute node tools (`mcp__myharness__compute_status`, `compute_run`, `compute_job_logs`, `compute_kill_job`, `compute_sync_pull`) are available per <compute_nodes>. Use `compute_run` for heavy MATLAB/Python calculations so the user can route them to their compute server.'
+      ctx.computeBridge
+        ? 'Unified local + remote compute tools (`mcp__myharness__compute_status`, `compute_run`, `compute_job_logs`, `compute_kill_job`, `compute_sync_pull`) are available per <compute_nodes>. Use `compute_run` for MATLAB/Python/heavy simulations so short runs return inline (~60s) and longer runs automatically detach to the zero-token background watchdog without timing out.'
         : '',
     ]
       .filter(Boolean)

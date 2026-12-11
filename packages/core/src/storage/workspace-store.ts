@@ -11,6 +11,7 @@ import type {
   ComputeJobKind,
   ComputeNode,
   ComputeOsHint,
+  ComputePolicy,
   ComputeWatchNotifyMode,
   ComputeWatchRecord,
   ComputeWatchStatus,
@@ -18,7 +19,9 @@ import type {
   DailyActivityOverview,
   DailyDigestRecord,
   DailyDigestStats,
+  LocalComputePreferences,
   NormalizedEvent,
+  PermissionTier,
   ProviderId,
   ProviderQuota,
   ReasoningEffort,
@@ -332,6 +335,13 @@ export class HarnessStore {
     if (!researchNodeCols.some((c) => c.name === 'summary')) {
       this.db.exec("ALTER TABLE research_nodes ADD COLUMN summary TEXT NOT NULL DEFAULT ''");
     }
+    const watchCols = this.db.prepare('PRAGMA table_info(compute_watches)').all() as Array<{ name: string }>;
+    if (!watchCols.some((c) => c.name === 'permission')) {
+      this.db.exec('ALTER TABLE compute_watches ADD COLUMN permission TEXT');
+    }
+    if (!watchCols.some((c) => c.name === 'compute_policy')) {
+      this.db.exec('ALTER TABLE compute_watches ADD COLUMN compute_policy TEXT');
+    }
   }
 
   // ---- VPS Profiles ----
@@ -614,6 +624,8 @@ export class HarnessStore {
     pullPaths?: string[];
     notifyMode?: ComputeWatchNotifyMode;
     onCompletePrompt?: string;
+    permission?: PermissionTier;
+    computePolicy?: ComputePolicy;
     startedAt?: string;
   }): ComputeWatchRecord {
     const id = randomUUID();
@@ -624,8 +636,8 @@ export class HarnessStore {
         `INSERT INTO compute_watches (
            id, node_id, node_name, job_id, workspace_id, task_id, provider,
            label, kind, remote_subdir, pull_paths_json, notify_mode, on_complete_prompt,
-           status, started_at, dismissed
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'watching', ?, 0)`,
+           permission, compute_policy, status, started_at, dismissed
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'watching', ?, 0)`,
       )
       .run(
         id,
@@ -641,6 +653,8 @@ export class HarnessStore {
         JSON.stringify(input.pullPaths ?? []),
         notifyMode,
         input.onCompletePrompt ?? null,
+        input.permission ?? null,
+        input.computePolicy ?? null,
         startedAt,
       );
     return this.getComputeWatch(id)!;
@@ -671,6 +685,7 @@ export class HarnessStore {
     id: string,
     patch: {
       status?: ComputeWatchStatus;
+      notifyMode?: ComputeWatchNotifyMode;
       exitCode?: number | null;
       logTail?: string;
       pulledFiles?: string[];
@@ -683,6 +698,8 @@ export class HarnessStore {
     const existing = this.getComputeWatch(id);
     if (!existing) return null;
     const nextStatus = patch.status ?? existing.status;
+    const nextNotifyMode: ComputeWatchNotifyMode =
+      patch.notifyMode === 'wake-ai' || patch.notifyMode === 'notify' ? patch.notifyMode : existing.notifyMode;
     const nextExitCode = patch.exitCode !== undefined ? patch.exitCode : existing.exitCode ?? null;
     const nextLogTail = patch.logTail !== undefined ? patch.logTail : existing.logTail ?? null;
     const nextPulled = patch.pulledFiles ?? existing.pulledFiles;
@@ -694,12 +711,13 @@ export class HarnessStore {
     this.db
       .prepare(
         `UPDATE compute_watches
-         SET status = ?, exit_code = ?, log_tail = ?, pulled_files_json = ?,
+         SET status = ?, notify_mode = ?, exit_code = ?, log_tail = ?, pulled_files_json = ?,
              last_checked_at = ?, last_error = ?, finished_at = ?, dismissed = ?
          WHERE id = ?`,
       )
       .run(
         nextStatus,
+        nextNotifyMode,
         nextExitCode,
         nextLogTail,
         JSON.stringify(nextPulled),
@@ -710,6 +728,49 @@ export class HarnessStore {
         id,
       );
     return this.getComputeWatch(id);
+  }
+
+  getLocalComputePreferences(): LocalComputePreferences {
+    const row = this.db
+      .prepare('SELECT value_json FROM app_settings WHERE key = ?')
+      .get('local_compute_prefs') as { value_json: string } | undefined;
+    if (!row) {
+      return { defaultNotifyMode: 'notify', syncWaitSeconds: 60 };
+    }
+    try {
+      const parsed = JSON.parse(row.value_json) as Partial<LocalComputePreferences>;
+      const defaultNotifyMode: ComputeWatchNotifyMode =
+        parsed.defaultNotifyMode === 'wake-ai' ? 'wake-ai' : 'notify';
+      const rawWait = Number(parsed.syncWaitSeconds);
+      const syncWaitSeconds = Number.isFinite(rawWait) ? Math.min(120, Math.max(5, Math.round(rawWait))) : 60;
+      return { defaultNotifyMode, syncWaitSeconds };
+    } catch {
+      return { defaultNotifyMode: 'notify', syncWaitSeconds: 60 };
+    }
+  }
+
+  setLocalComputePreferences(patch: Partial<LocalComputePreferences>): LocalComputePreferences {
+    const cur = this.getLocalComputePreferences();
+    const next: LocalComputePreferences = {
+      defaultNotifyMode:
+        patch.defaultNotifyMode === 'wake-ai' || patch.defaultNotifyMode === 'notify'
+          ? patch.defaultNotifyMode
+          : cur.defaultNotifyMode,
+      syncWaitSeconds:
+        patch.syncWaitSeconds !== undefined && Number.isFinite(Number(patch.syncWaitSeconds))
+          ? Math.min(120, Math.max(5, Math.round(Number(patch.syncWaitSeconds))))
+          : cur.syncWaitSeconds,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO app_settings (key, value_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           value_json = excluded.value_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run('local_compute_prefs', JSON.stringify(next), new Date().toISOString());
+    return next;
   }
 
   // ---- Workspaces ----
@@ -3251,6 +3312,8 @@ function parseJsonStringArray(raw: unknown): string[] {
 function rowToComputeWatch(row: Record<string, unknown>): ComputeWatchRecord {
   const kindRaw = String(row.kind ?? 'shell');
   const statusRaw = String(row.status ?? 'watching');
+  const permRaw = row.permission ? String(row.permission) : '';
+  const policyRaw = row.compute_policy ? String(row.compute_policy) : '';
   return {
     id: String(row.id),
     nodeId: String(row.node_id),
@@ -3265,6 +3328,12 @@ function rowToComputeWatch(row: Record<string, unknown>): ComputeWatchRecord {
     pullPaths: parseJsonStringArray(row.pull_paths_json),
     notifyMode: String(row.notify_mode) === 'wake-ai' ? 'wake-ai' : 'notify',
     onCompletePrompt: row.on_complete_prompt ? String(row.on_complete_prompt) : undefined,
+    permission: (permRaw === 'read-only' || permRaw === 'guided' || permRaw === 'full-auto'
+      ? permRaw
+      : undefined) as PermissionTier | undefined,
+    computePolicy: (policyRaw === 'local-only' || policyRaw === 'ask' || policyRaw === 'prefer-remote'
+      ? policyRaw
+      : undefined) as ComputePolicy | undefined,
     status: (['watching', 'completed', 'failed', 'killed', 'dismissed'].includes(statusRaw)
       ? statusRaw
       : 'watching') as ComputeWatchStatus,
