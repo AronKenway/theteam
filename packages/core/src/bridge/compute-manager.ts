@@ -1666,10 +1666,10 @@ export class ComputeManager {
     const syncWait = localPrefs.syncWaitSeconds ?? 60;
     const policyDesc =
       params.policy === 'local-only' || nodes.length === 0
-        ? `local-only (compute_run dispatches directly to the local background queue with ZERO approval prompt; returns inline if finished within ${syncWait}s, otherwise hands off cleanly to the background watchdog)`
+        ? `local-only (local jobs estimated < 30 min run quietly in the background with ZERO card/popup; local jobs estimated >= 30 min show a card recommending local with 40s auto-confirm)`
         : params.policy === 'prefer-remote'
-          ? `prefer-remote (auto-dispatch compute_run to preferred remote compute node; pass nodeId="local" to run directly on local without prompt)`
-          : `ask (when calling compute_run, the user sees a Local vs Remote confirmation card with live CPU/RAM/GPU usage and chooses where to run; local jobs also run via the unified detached background queue with ${syncWait}s quick-return + zero-token watchdog)`;
+          ? `prefer-remote (auto-dispatch compute_run to preferred remote compute node; pass recommendedTarget="local" with estimatedMinutes < 30 to run quietly on local)`
+          : `ask (local jobs estimated < 30 min with recommendedTarget="local" run quietly with ZERO card/popup; jobs estimated >= 30 min or targeting remote show an inline Compute Routing Card highlighting your recommendedTarget with a 40s auto-confirm countdown)`;
 
     const lines = [
       '<compute_nodes>',
@@ -1678,8 +1678,10 @@ export class ComputeManager {
       ...remoteLines,
       'Guidelines:',
       '1. Keep code editing, reading, git, and quick 1–5s dev checks in workspace_shell.',
-      `2. For heavy or potentially multi-minute MATLAB (-batch), Python simulations, training, or parameter sweeps, ALWAYS use compute_run (works uniformly on both local and remote nodes). Jobs finishing within ${syncWait}s return full output inline; longer jobs detach automatically to the persistent zero-token ComputeWatchdog without timing out.`,
-      '3. Always supply a clear `label`, a concise `onCompletePrompt` continuation note (what to inspect/analyze next if the job transitions to background), and `pullPaths` for expected result plots/CSVs so they auto-register into Artifacts upon completion.',
+      '2. For MATLAB (-batch), Python simulations, training, or parameter sweeps, use compute_run and ALWAYS set `estimatedMinutes` and `recommendedTarget` ("local" or "remote") honestly:',
+      '   - Local tasks < 30 min (`recommendedTarget="local"`, `estimatedMinutes < 30`): run silently with zero approval card or popup.',
+      '   - Heavy tasks >= 30 min (local or remote) or remote compute jobs: pop the Compute Routing Card with your recommended device highlighted and 40s auto-confirm.',
+      '3. Supply a concise `label`, optional `recommendationReason`, `onCompletePrompt` for long jobs, and `pullPaths` for expected plots/CSVs.',
     ];
 
     if (params.provider === 'claude-vps') {

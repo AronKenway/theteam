@@ -1501,7 +1501,7 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                   <div>
                     <div className="flex items-center gap-2">
                       <h3 className="text-base font-semibold text-[var(--text-primary)]">
-                        本机设备（免审批统一后台算力）
+                        本机设备
                       </h3>
                       {localMetrics?.activeJobsCount ? (
                         <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/20 px-2 py-0.5 text-[11px] font-medium text-amber-300">
@@ -1511,7 +1511,7 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                       ) : null}
                     </div>
                     <p className="mt-0.5 text-xs text-[var(--text-muted)]">
-                      确定走本机时免审批直提后台：≤ {localPrefs.syncWaitSeconds} 秒原地快返不中断对话，超 {localPrefs.syncWaitSeconds} 秒自动转入零 Token 后台看门狗并可在此实时盯日志与终止。
+                      低于 30 分钟的本机任务静默执行不打扰；预计 ≥ 30 分钟的长任务弹出调度卡片，40 秒未选择自动按推荐设备执行。
                     </p>
                   </div>
                 </div>
@@ -1778,10 +1778,10 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                       <div className="flex flex-wrap items-center justify-between gap-3">
                         <div>
                           <div className="text-xs font-semibold text-[var(--text-primary)]">
-                            本机后台作业完成后默认行为
+                            长耗时后台任务完成后默认行为
                           </div>
                           <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
-                            作业超过 {localPrefs.syncWaitSeconds} 秒自动转入后台时按此默认执行；转入后台瞬间右上角提示卡也支持现场切换。
+                            适用于 ≥ 30 分钟或经卡片确认的后台长任务，调度卡片上也可单次切换。
                           </p>
                         </div>
                         <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 text-[11px]">

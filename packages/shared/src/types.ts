@@ -293,6 +293,14 @@ export interface ApprovalRequest {
   riskLevel: 'medium' | 'high';
   summary: string;
   payload: Record<string, unknown>;
+  /** Optional backend-enforced auto-resolve timeout (ms), e.g. 40_000 for compute cards. */
+  autoResolveAfterMs?: number;
+  /** Default decision applied automatically when autoResolveDeadlineTs expires. */
+  autoResolveDecision?: ApprovalDecision;
+  /** Epoch ms deadline when auto-resolve will trigger (cleared if paused). */
+  autoResolveDeadlineTs?: number;
+  /** True after user explicitly pauses the countdown on this card. */
+  autoResolvePaused?: boolean;
   createdAt: string;
 }
 
@@ -430,6 +438,7 @@ export type NormalizedEvent =
   | { type: 'tool.started'; runId: string; callId: string; toolName: string; inputSummary: string; ts: number }
   | { type: 'tool.finished'; runId: string; callId: string; ok: boolean; outputSummary: string; durationMs: number; ts: number }
   | { type: 'approval.required'; runId: string; request: ApprovalRequest; ts: number }
+  | { type: 'approval.updated'; runId: string; request: ApprovalRequest; ts: number }
   | { type: 'approval.resolved'; runId: string; approvalId: string; decision: ApprovalDecision; ts: number }
   | { type: 'artifact.detected'; runId: string; artifact: ArtifactItem; ts: number }
   | { type: 'handoff.extracted'; runId: string; markdown: string; ts: number }
@@ -598,6 +607,8 @@ export interface ComputeWatchRecord {
   startedAt: string;
   finishedAt?: string;
   dismissed?: boolean;
+  /** True for quiet local <30m jobs that run silently without floating outside toasts. */
+  silent?: boolean;
 }
 
 export interface ComputeWatchUpdatedEvent {

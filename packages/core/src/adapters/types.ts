@@ -67,6 +67,9 @@ export interface ComputeToolBridge {
     waitSeconds?: number;
     pullPaths?: string[];
     onCompletePrompt?: string;
+    estimatedMinutes?: number;
+    recommendedTarget?: 'local' | 'remote';
+    recommendationReason?: string;
   }) => Promise<string>;
   getJobLogs: (req: { nodeId?: string; jobId: string; offset?: number }) => Promise<string>;
   killJob: (req: { nodeId?: string; jobId: string }) => Promise<string>;

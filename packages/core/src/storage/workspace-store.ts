@@ -342,6 +342,9 @@ export class HarnessStore {
     if (!watchCols.some((c) => c.name === 'compute_policy')) {
       this.db.exec('ALTER TABLE compute_watches ADD COLUMN compute_policy TEXT');
     }
+    if (!watchCols.some((c) => c.name === 'silent')) {
+      this.db.exec('ALTER TABLE compute_watches ADD COLUMN silent INTEGER NOT NULL DEFAULT 0');
+    }
     const computeNodeCols = this.db.prepare('PRAGMA table_info(compute_nodes)').all() as Array<{ name: string }>;
     if (!computeNodeCols.some((c) => c.name === 'role')) {
       this.db.exec("ALTER TABLE compute_nodes ADD COLUMN role TEXT NOT NULL DEFAULT 'admin'");
@@ -728,6 +731,7 @@ export class HarnessStore {
     permission?: PermissionTier;
     computePolicy?: ComputePolicy;
     startedAt?: string;
+    silent?: boolean;
   }): ComputeWatchRecord {
     const id = randomUUID();
     const startedAt = input.startedAt ?? new Date().toISOString();
@@ -737,8 +741,8 @@ export class HarnessStore {
         `INSERT INTO compute_watches (
            id, node_id, node_name, job_id, workspace_id, task_id, provider,
            label, kind, remote_subdir, pull_paths_json, notify_mode, on_complete_prompt,
-           permission, compute_policy, status, started_at, dismissed
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'watching', ?, 0)`,
+           permission, compute_policy, status, started_at, dismissed, silent
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'watching', ?, 0, ?)`,
       )
       .run(
         id,
@@ -757,6 +761,7 @@ export class HarnessStore {
         input.permission ?? null,
         input.computePolicy ?? null,
         startedAt,
+        input.silent ? 1 : 0,
       );
     return this.getComputeWatch(id)!;
   }
@@ -3478,5 +3483,6 @@ function rowToComputeWatch(row: Record<string, unknown>): ComputeWatchRecord {
     startedAt: String(row.started_at),
     finishedAt: row.finished_at ? String(row.finished_at) : undefined,
     dismissed: Boolean(row.dismissed),
+    silent: Boolean(row.silent),
   };
 }

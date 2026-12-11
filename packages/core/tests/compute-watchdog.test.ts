@@ -434,4 +434,122 @@ describe('ComputeWatchdog (Single-Timer Auto-Stopping Background Monitor)', () =
       store.close();
     }
   }, 15_000);
+
+  it('keeps <30m local jobs silent with zero card, shows card with auto-confirm for >=30m jobs, and supports pauseAutoResolve', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'theteam-30m-40s-'));
+    const wsDir = path.join(dataDir, 'ws');
+    fs.mkdirSync(wsDir, { recursive: true });
+    tempDirs.push(dataDir);
+
+    const prevEnv = process.env.THETEAM_COMPUTE_AUTO_RESOLVE_MS;
+    process.env.THETEAM_COMPUTE_AUTO_RESOLVE_MS = '1200';
+
+    const store = new HarnessStore(dataDir);
+    const events: NormalizedEvent[] = [];
+    let callIdx = 0;
+
+    const mockClaude: WorkerAdapter = {
+      id: 'claude-vps',
+      async checkHealth(): Promise<ProviderHealth> {
+        return { provider: 'claude-vps', available: true };
+      },
+      async run(request: RunRequest, ctx: RunExecutionContext): Promise<WorkerRunResult> {
+        callIdx += 1;
+        if (callIdx === 1) {
+          // 1) Short local job (< 30 min): zero card, watch.silent === true!
+          const shortRes = JSON.parse(
+            await ctx.computeBridge!.runJob({
+              kind: 'shell',
+              command: 'node -e "setTimeout(() => console.log(\'SHORT_LOCAL_OK\'), 250)"',
+              label: 'Short 5m local analysis',
+              estimatedMinutes: 5,
+              recommendedTarget: 'local',
+              waitSeconds: 0,
+            }),
+          ) as { executedOn: string; watchId?: string };
+          expect(shortRes.executedOn).toBe('local');
+          expect(store.getComputeWatch(shortRes.watchId!)?.silent).toBe(true);
+
+          // 2) Long local job (>= 30 min): pops compute-routing card recommending local & auto-resolves!
+          const longRes = JSON.parse(
+            await ctx.computeBridge!.runJob({
+              kind: 'shell',
+              command: 'node -e "console.log(\'LONG_AUTO_RESOLVED_OK\')"',
+              label: 'Long 45m local sweep',
+              estimatedMinutes: 45,
+              recommendedTarget: 'local',
+              recommendationReason: '本机 RTX 5070 空闲',
+              waitSeconds: 10,
+            }),
+          ) as { executedOn: string; status: string; outputTail: string };
+          expect(longRes.executedOn).toBe('local');
+          expect(longRes.status).toBe('completed');
+          expect(longRes.outputTail).toContain('LONG_AUTO_RESOLVED_OK');
+        }
+        return { sessionId: 'sid-30m-card', finalText: 'all-good', exitCode: 0 };
+      },
+    };
+
+    const orchestrator = new HarnessOrchestrator(store, [mockClaude]);
+    orchestrator.on('event', (ev: NormalizedEvent) => events.push(ev));
+
+    try {
+      const ws = store.createWorkspace({ name: 'TieredCompute', rootPath: wsDir });
+      const task = store.createTask(ws.id, '30m Threshold Test');
+      const run1 = await orchestrator.startRun({
+        workspaceId: ws.id,
+        taskId: task.id,
+        provider: 'claude-vps',
+        permission: 'full-auto',
+        sessionStrategy: 'fresh',
+        computePolicy: 'local-only',
+        userMessage: '先跑 5 分钟小任务再跑 45 分钟大任务',
+      });
+
+      const deadline = Date.now() + 10_000;
+      while (!events.some((e) => e.type === 'run.completed' && e.runId === run1.id) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 60));
+      }
+
+      // Exactly ONE approval card (for the 45-min job ONLY — NOT for the 5-min job!)
+      const approvalReqs = events.filter((e) => e.type === 'approval.required');
+      expect(approvalReqs).toHaveLength(1);
+      const req = approvalReqs[0].type === 'approval.required' ? approvalReqs[0].request : null;
+      expect(req?.payload.recommendedTarget).toBe('local');
+      expect(req?.payload.estimatedMinutes).toBe(45);
+      expect(req?.autoResolveDecision).toBe('compute-local');
+      expect(req?.autoResolveDeadlineTs).toBeTruthy();
+
+      // And verify pauseAutoResolve cancels backend timer & emits approval.updated
+      const pauseEvents: NormalizedEvent[] = [];
+      const pausedPromise = orchestrator.approvals.request(
+        {
+          runId: 'pause-test-run',
+          provider: 'claude-vps',
+          toolName: 'compute_run',
+          riskLevel: 'medium',
+          summary: 'Pause test',
+          payload: { kind: 'compute-routing', recommendedTarget: 'local' },
+          autoResolveAfterMs: 120,
+          autoResolveDecision: 'compute-local',
+        },
+        (ev) => pauseEvents.push(ev),
+      );
+      const pendingId = orchestrator.approvals.listPending()[0].approvalId;
+      const paused = orchestrator.pauseApprovalAutoResolve(pendingId);
+      expect(paused?.autoResolvePaused).toBe(true);
+      expect(pauseEvents.some((e) => e.type === 'approval.updated')).toBe(true);
+      // Wait longer than 120ms: must STILL be pending because countdown was paused!
+      await new Promise((r) => setTimeout(r, 220));
+      expect(orchestrator.approvals.listPending().some((p) => p.approvalId === pendingId)).toBe(true);
+      orchestrator.resolveApproval(pendingId, 'deny');
+      expect(await pausedPromise).toBe('deny');
+    } finally {
+      if (prevEnv === undefined) delete process.env.THETEAM_COMPUTE_AUTO_RESOLVE_MS;
+      else process.env.THETEAM_COMPUTE_AUTO_RESOLVE_MS = prevEnv;
+      orchestrator.computeWatchdog.close();
+      orchestrator.compute.closeAll();
+      store.close();
+    }
+  }, 15_000);
 });

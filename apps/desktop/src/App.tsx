@@ -199,6 +199,11 @@ function hydrateRunFromEvents(record: RunRecord, events: NormalizedEvent[]): Liv
       case 'approval.required':
         view.approvals.push({ request: ev.request });
         break;
+      case 'approval.updated':
+        view.approvals = view.approvals.map((a) =>
+          a.request.approvalId === ev.request.approvalId ? { ...a, request: ev.request } : a,
+        );
+        break;
       case 'approval.resolved':
         view.approvals = view.approvals.map((a) =>
           a.request.approvalId === ev.approvalId ? { ...a, decision: ev.decision } : a,
@@ -577,32 +582,6 @@ export function App() {
   }>({ total: 0, onlineCount: 0, runningJobs: 0 });
   const [computeWatches, setComputeWatches] = useState<ComputeWatchRecord[]>([]);
   const [analyzingWatchId, setAnalyzingWatchId] = useState<string | null>(null);
-  const [hiddenWatchingToastIds, setHiddenWatchingToastIds] = useState<Set<string>>(() => {
-    try {
-      const raw = localStorage.getItem('theteam.hiddenWatchingToastIds');
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) return new Set(parsed.map(String));
-      }
-    } catch {
-      // ignore
-    }
-    return new Set();
-  });
-  const hideWatchingToast = useCallback((watchId: string) => {
-    setHiddenWatchingToastIds((prev) => {
-      if (prev.has(watchId)) return prev;
-      const next = new Set(prev);
-      next.add(watchId);
-      try {
-        localStorage.setItem('theteam.hiddenWatchingToastIds', JSON.stringify(Array.from(next).slice(-50)));
-      } catch {
-        // ignore
-      }
-      return next;
-    });
-  }, []);
-  const [updatingWatchNotifyId, setUpdatingWatchNotifyId] = useState<string | null>(null);
   const [computeModalTarget, setComputeModalTarget] = useState<{
     nodeId?: 'local' | string;
     tab?: 'status' | 'deploy' | 'jobs';
@@ -1382,6 +1361,13 @@ export function App() {
                   ...item,
                   approvals: [...item.approvals, { request: ev.request }],
                 };
+              case 'approval.updated':
+                return {
+                  ...item,
+                  approvals: item.approvals.map((a) =>
+                    a.request.approvalId === ev.request.approvalId ? { ...a, request: ev.request } : a,
+                  ),
+                };
               case 'approval.resolved':
                 return {
                   ...item,
@@ -1460,13 +1446,8 @@ export function App() {
             : [ev.watch, ...prev];
         });
         if (ev.watch.status === 'completed' || ev.watch.status === 'failed' || ev.watch.status === 'killed') {
-          setHiddenWatchingToastIds((prev) => {
-            if (!prev.has(ev.watch.id)) return prev;
-            const next = new Set(prev);
-            next.delete(ev.watch.id);
-            return next;
-          });
           if (
+            !ev.watch.silent &&
             !ev.watch.dismissed &&
             typeof document !== 'undefined' &&
             document.hidden &&
@@ -4457,115 +4438,18 @@ export function App() {
         );
       })()}
 
-      {/* Floating Toast Stack for Local Background-Handoff & Finished Local/Remote Compute Jobs */}
+      {/* Floating Toast Stack for Finished Long / Remote Compute Jobs (quiet <30m local jobs stay silent) */}
       {(() => {
-        // Only show the "moved to background" handoff toast for LOCAL jobs (remote jobs were
-        // already explicitly dispatched via the Local vs Remote card and often run for hours/days).
-        const watchingToasts = computeWatches.filter(
-          (w) =>
-            !w.dismissed &&
-            w.status === 'watching' &&
-            w.nodeId === 'local' &&
-            !hiddenWatchingToastIds.has(w.id),
-        );
         const finishedWatches = computeWatches.filter(
-          (w) => !w.dismissed && (w.status === 'completed' || w.status === 'failed' || w.status === 'killed'),
+          (w) =>
+            !w.silent &&
+            !w.dismissed &&
+            (w.status === 'completed' || w.status === 'failed' || w.status === 'killed'),
         );
-        if (watchingToasts.length === 0 && finishedWatches.length === 0) return null;
-
-        const handleLiveToggleNotify = async (watchId: string, mode: ComputeWatchNotifyMode) => {
-          if (updatingWatchNotifyId === watchId) return;
-          setUpdatingWatchNotifyId(watchId);
-          try {
-            const res = await daemonApi.updateComputeWatchNotifyMode(watchId, mode);
-            if (res.watch) {
-              setComputeWatches((prev) => prev.map((item) => (item.id === watchId ? res.watch! : item)));
-            }
-          } catch {
-            // ignore transient failure
-          } finally {
-            setUpdatingWatchNotifyId(null);
-          }
-        };
+        if (finishedWatches.length === 0) return null;
 
         return (
           <div className="fixed right-5 top-[calc(3.5rem+env(safe-area-inset-top))] z-50 flex w-[25rem] max-w-[92vw] flex-col gap-2.5">
-            {/* Active Background-Handoff Notification Cards */}
-            {watchingToasts.slice(0, 2).map((w) => {
-              const isLocal = w.nodeId === 'local';
-              const updating = updatingWatchNotifyId === w.id;
-              return (
-                <div
-                  key={`watch-${w.id}`}
-                  className="rounded-2xl border border-[#5CC6FC]/45 bg-[var(--bg-popover)]/95 p-3.5 shadow-2xl backdrop-blur-md animate-prism-pop"
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
-                        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#5CC6FC]" />
-                        {isLocal ? (
-                          <Laptop className="h-3.5 w-3.5 shrink-0 text-[#5CC6FC]" />
-                        ) : (
-                          <Server className="h-3.5 w-3.5 shrink-0 text-[#5CC6FC]" />
-                        )}
-                        <span className="truncate">已自动转入后台计算 · {w.nodeName}</span>
-                      </div>
-                      <div className="mt-0.5 text-[10.5px] text-sky-300/90">
-                        后台运行中，可继续对话或随时查看日志
-                      </div>
-                      <div className="mt-1 truncate text-[11px] text-[var(--text-secondary)]">
-                        {w.label}（{w.kind.toUpperCase()} · #{w.jobId}）
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Live Notify vs Auto-Wake Toggle */}
-                  <div className="mt-2.5 flex flex-wrap items-center gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 px-2.5 py-1.5 text-[11px]">
-                    <span className="text-[var(--text-muted)]">完成后：</span>
-                    <label className="inline-flex cursor-pointer items-center gap-1 text-[var(--text-primary)]">
-                      <input
-                        type="radio"
-                        name={`live-notify-${w.id}`}
-                        disabled={updating}
-                        checked={w.notifyMode !== 'wake-ai'}
-                        onChange={() => void handleLiveToggleNotify(w.id, 'notify')}
-                        className="h-3 w-3 accent-[#5CC6FC]"
-                      />
-                      <span>仅通知我</span>
-                    </label>
-                    <label className="inline-flex cursor-pointer items-center gap-1 text-[var(--text-secondary)]">
-                      <input
-                        type="radio"
-                        name={`live-notify-${w.id}`}
-                        disabled={updating}
-                        checked={w.notifyMode === 'wake-ai'}
-                        onChange={() => void handleLiveToggleNotify(w.id, 'wake-ai')}
-                        className="h-3 w-3 accent-[#9B72CB]"
-                      />
-                      <span>自动唤醒原对话继续</span>
-                    </label>
-                  </div>
-
-                  <div className="mt-2.5 flex items-center gap-1.5 text-[11px]">
-                    <button
-                      type="button"
-                      onClick={() => openComputeJobLogs(w.nodeId, w.jobId)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-[#5CC6FC]/40 bg-[#5CC6FC]/12 px-2.5 py-1 font-medium text-[#7AD3FF] hover:bg-[#5CC6FC]/20"
-                    >
-                      查看实时日志
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => hideWatchingToast(w.id)}
-                      className="ml-auto rounded-lg px-2 py-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                    >
-                      收起提示
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-
             {/* Finished / Failed / Killed Notification Cards */}
             {finishedWatches.slice(0, 3).map((w) => {
               const ok = w.status === 'completed';

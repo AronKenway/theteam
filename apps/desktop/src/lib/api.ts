@@ -784,6 +784,11 @@ export const daemonApi = {
       method: 'POST',
       body: JSON.stringify({ decision }),
     }),
+  pauseApprovalAutoResolve: (approvalId: string) =>
+    apiFetch<{ ok: boolean; request?: ApprovalRequest }>(
+      `/api/approvals/${encodeURIComponent(approvalId)}/pause`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
 
   // App Version & Updater
   getAppVersion: () => apiFetch<{ version: string }>('/api/app/version'),

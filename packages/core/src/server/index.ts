@@ -1359,6 +1359,11 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         const ok = orchestrator.resolveApproval(decodeURIComponent(approvalResolveMatch[1]), body.decision);
         return sendJson(res, ok ? 200 : 404, { ok });
       }
+      const approvalPauseMatch = pathname.match(/^\/api\/approvals\/([^/]+)\/pause$/);
+      if (method === 'POST' && approvalPauseMatch) {
+        const request = orchestrator.pauseApprovalAutoResolve(decodeURIComponent(approvalPauseMatch[1]));
+        return sendJson(res, request ? 200 : 404, { ok: Boolean(request), request });
+      }
 
       // Raw Workspace File Streaming (for inline Markdown images / HTML / SVG / PDF inside chat bubbles)
       const wsFileRawMatch = pathname.match(/^\/api\/workspaces\/([^/]+)\/file-raw$/);
@@ -1420,6 +1425,9 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
           waitSeconds?: number;
           pullPaths?: string[];
           onCompletePrompt?: string;
+          estimatedMinutes?: number;
+          recommendedTarget?: 'local' | 'remote';
+          recommendationReason?: string;
         }>(req);
         const resultText = await orchestrator.handleAiComputeDispatch({
           runId: body.runId,
@@ -1432,6 +1440,12 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
           waitSeconds: body.waitSeconds,
           pullPaths: Array.isArray(body.pullPaths) ? body.pullPaths.map(String) : undefined,
           onCompletePrompt: typeof body.onCompletePrompt === 'string' ? body.onCompletePrompt : undefined,
+          estimatedMinutes: typeof body.estimatedMinutes === 'number' ? body.estimatedMinutes : undefined,
+          recommendedTarget:
+            body.recommendedTarget === 'local' || body.recommendedTarget === 'remote'
+              ? body.recommendedTarget
+              : undefined,
+          recommendationReason: typeof body.recommendationReason === 'string' ? body.recommendationReason : undefined,
         });
         return sendJson(res, 200, { ok: true, output: resultText });
       }

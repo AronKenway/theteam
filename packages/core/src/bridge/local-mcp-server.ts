@@ -315,7 +315,7 @@ const ALL_TOOLS: McpToolDef[] = [
   {
     name: 'compute_run',
     description:
-      'Run a heavy or potentially long-running MATLAB (-batch), Python, or Shell compute job uniformly on the local workstation or a remote compute node. When routed to local ("local-only", no remote node, or nodeId="local"), dispatches directly to the local detached background queue with ZERO approval prompt. In "ask" policy with a remote node, shows an interactive Local vs Remote confirmation card with live CPU/RAM/GPU metrics. Jobs finishing within ~60s return full output inline seamlessly; longer jobs automatically transition to the persistent zero-token ComputeWatchdog and alert the user via a top-right toast card — DO NOT poll in a loop when status="running"; briefly inform the user and end your turn cleanly.',
+      'Run a MATLAB (-batch), Python, or Shell compute job on the local workstation or a remote compute node. Always provide an honest estimatedMinutes and recommendedTarget ("local" or "remote"): local jobs estimated under 30 minutes run quietly in the background with ZERO approval card or UI popup; heavy jobs estimated >= 30 minutes (local or remote) or remote lab jobs show an inline Compute Routing Card highlighting your recommendedTarget with a 40-second auto-confirm countdown.',
     readOnly: false,
     inputSchema: {
       type: 'object',
@@ -331,7 +331,21 @@ const ALL_TOOLS: McpToolDef[] = [
         },
         nodeId: {
           type: 'string',
-          description: 'Optional compute nodeId ("local" for local background queue, or a remote nodeId; omit to follow routing policy).',
+          description: 'Optional compute nodeId ("local" or a specific remote nodeId; omit to follow routing policy).',
+        },
+        estimatedMinutes: {
+          type: 'number',
+          minimum: 0,
+          description: 'Your honest estimated runtime in minutes (e.g., 5 for quick local analysis, 45 for long sweep). Local jobs < 30 min run quietly with zero confirmation card; >= 30 min jobs pop a card with 40s auto-confirm.',
+        },
+        recommendedTarget: {
+          type: 'string',
+          enum: ['local', 'remote'],
+          description: 'Which device you recommend running this job on ("local" or "remote"). Highlighted as the default 40s auto-confirm option on the Compute Routing Card.',
+        },
+        recommendationReason: {
+          type: 'string',
+          description: 'Optional brief reason for your device recommendation (e.g. "预计约 45 分钟，本机 RTX 5070 空闲").',
         },
         label: {
           type: 'string',
@@ -697,6 +711,18 @@ export class LocalMcpBridgeHandler {
             onCompletePrompt:
               typeof args.onCompletePrompt === 'string' && args.onCompletePrompt.trim()
                 ? args.onCompletePrompt.trim()
+                : undefined,
+            estimatedMinutes:
+              typeof args.estimatedMinutes === 'number' && Number.isFinite(args.estimatedMinutes)
+                ? args.estimatedMinutes
+                : undefined,
+            recommendedTarget:
+              args.recommendedTarget === 'local' || args.recommendedTarget === 'remote'
+                ? args.recommendedTarget
+                : undefined,
+            recommendationReason:
+              typeof args.recommendationReason === 'string' && args.recommendationReason.trim()
+                ? args.recommendationReason.trim()
                 : undefined,
           });
           break;

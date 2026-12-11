@@ -6,6 +6,7 @@ import { EventEmitter } from 'node:events';
 import type {
   ActiveRunSummary,
   ApprovalDecision,
+  ApprovalRequest,
   BlindProposalInput,
   ComputeJobKind,
   ComputePolicy,
@@ -2244,6 +2245,10 @@ export class HarnessOrchestrator extends EventEmitter {
     return this.approvals.resolve(approvalId, decision);
   }
 
+  pauseApprovalAutoResolve(approvalId: string): ApprovalRequest | null {
+    return this.approvals.pauseAutoResolve(approvalId);
+  }
+
   private resolveVpsCredentials(workspaceId?: string, vpsProfileId?: string) {
     const ws = workspaceId ? this.store.getWorkspace(workspaceId) : null;
     const profileId = vpsProfileId || ws?.vpsProfileId;
@@ -3443,49 +3448,65 @@ export class HarnessOrchestrator extends EventEmitter {
         const targetNode = explicitLocal
           ? null
           : this.resolveTargetComputeNode(req.nodeId, request.preferredComputeNodeId);
+        const hasRemoteOption = Boolean(targetNode) && policy !== 'local-only';
+        const estMin =
+          typeof req.estimatedMinutes === 'number' && Number.isFinite(req.estimatedMinutes)
+            ? Math.max(0, Math.round(req.estimatedMinutes))
+            : undefined;
+        const isLongTask = estMin !== undefined && estMin >= 30;
+        const autoResolveMs = Math.max(
+          1000,
+          Number(process.env.THETEAM_COMPUTE_AUTO_RESOLVE_MS ?? 40_000) || 40_000,
+        );
 
         let route: 'remote' | 'local';
         let notifyMode: ComputeWatchNotifyMode = rememberedNotifyMode;
+        let silentWatch = false;
         const getRemembered = () =>
           rememberedRoute
             ? { route: rememberedRoute, notifyMode: rememberedNotifyMode }
             : dispatchChain?.computeDecision ?? null;
 
-        const existingDecision = getRemembered();
-        if (explicitLocal || !targetNode || policy === 'local-only') {
-          // Confirmed local execution -> zero-approval direct background submit!
-          // Only destructive disk-wipe commands keep a safety approval guardrail.
-          if (HIGH_RISK_LOCAL_COMPUTE_RE.test(cmd)) {
-            const safetyDecision = await this.approvals.request(
-              {
-                runId: request.runId,
-                provider: request.provider,
-                toolName: 'compute_run',
-                riskLevel: 'high',
-                summary: `[高危本机命令拦截] ${req.label || cmd.slice(0, 80)}`,
-                payload: { kind: req.kind, command: cmd },
-              },
-              emit,
-              abortSignal,
-            );
-            if (safetyDecision === 'deny') {
-              return JSON.stringify({ ok: false, cancelled: true, message: '用户拒绝了高危本机命令执行。' });
-            }
+        // Hard safety guardrail: destructive disk-wipe commands ALWAYS require manual approval (never auto-confirm).
+        if (HIGH_RISK_LOCAL_COMPUTE_RE.test(cmd)) {
+          const safetyDecision = await this.approvals.request(
+            {
+              runId: request.runId,
+              provider: request.provider,
+              toolName: 'compute_run',
+              riskLevel: 'high',
+              summary: `[高危命令拦截] ${req.label || cmd.slice(0, 80)}`,
+              payload: { kind: req.kind, command: cmd },
+            },
+            emit,
+            abortSignal,
+          );
+          if (safetyDecision === 'deny') {
+            return JSON.stringify({ ok: false, cancelled: true, message: '用户拒绝了高危命令执行。' });
           }
+        }
+
+        const existingDecision = getRemembered();
+        const isQuietShortLocal =
+          !isLongTask &&
+          (explicitLocal || !hasRemoteOption || req.recommendedTarget === 'local');
+
+        if (isQuietShortLocal) {
+          // < 30 min local compute: completely quiet — no routing card, no floating outside toast.
           route = 'local';
-          notifyMode =
-            existingDecision?.route === 'local'
-              ? existingDecision.notifyMode
-              : currentLocalPrefs.defaultNotifyMode;
+          notifyMode = 'notify';
+          silentWatch = true;
         } else if (existingDecision) {
           route = existingDecision.route;
           notifyMode = existingDecision.notifyMode;
-        } else if (policy === 'prefer-remote') {
+          silentWatch = route === 'local' && !isLongTask;
+        } else if (policy === 'prefer-remote' && hasRemoteOption && !explicitLocal && req.recommendedTarget !== 'local') {
           route = 'remote';
           notifyMode = currentLocalPrefs.defaultNotifyMode;
+          silentWatch = false;
         } else {
-          // policy === 'ask': serialize concurrent calls in the same turn so parallel compute_run
-          // tool calls only prompt the user ONCE, and subsequent calls reuse the remembered route!
+          // >= 30 min long task (local or remote) OR remote lab node under 'ask' policy:
+          // Show inline Compute Routing Card with AI-recommended default + 40s backend auto-confirm!
           let releaseGate!: () => void;
           const waitPrev = routingGate;
           routingGate = new Promise<void>((resolve) => {
@@ -3497,14 +3518,37 @@ export class HarnessOrchestrator extends EventEmitter {
             if (afterWait) {
               route = afterWait.route;
               notifyMode = afterWait.notifyMode;
+              silentWatch = route === 'local' && !isLongTask;
             } else {
-              // Fetch live sanitized hardware snapshot and ask user right in timeline!
               const [local, remote] = await Promise.all([
                 this.compute.getLocalMetrics(),
-                this.compute.getCachedOrFreshMetrics(targetNode.id, 20_000),
+                hasRemoteOption && targetNode
+                  ? this.compute.getCachedOrFreshMetrics(targetNode.id, 20_000)
+                  : Promise.resolve(null),
               ]);
               const localGpu = local.gpus[0];
-              const remoteGpu = remote.gpus[0];
+              const remoteGpu = remote?.gpus[0];
+
+              const recommendedTarget: 'local' | 'remote' = !hasRemoteOption
+                ? 'local'
+                : req.recommendedTarget === 'local' || explicitLocal
+                  ? 'local'
+                  : req.recommendedTarget === 'remote'
+                    ? remote?.online === false
+                      ? 'local'
+                      : 'remote'
+                    : remote?.online
+                      ? 'remote'
+                      : 'local';
+
+              const autoResolveDecision: ApprovalDecision =
+                recommendedTarget === 'local'
+                  ? currentLocalPrefs.defaultNotifyMode === 'wake-ai'
+                    ? 'compute-local-wake'
+                    : 'compute-local'
+                  : currentLocalPrefs.defaultNotifyMode === 'wake-ai'
+                    ? 'compute-remote-wake'
+                    : 'compute-remote';
 
               const decision = await this.approvals.request(
                 {
@@ -3513,6 +3557,8 @@ export class HarnessOrchestrator extends EventEmitter {
                   toolName: 'compute_run',
                   riskLevel: 'medium',
                   summary: `[${req.kind.toUpperCase()}] ${req.label || cmd.slice(0, 80)}`,
+                  autoResolveAfterMs: autoResolveMs,
+                  autoResolveDecision,
                   payload: {
                     kind: 'compute-routing',
                     jobKind: req.kind,
@@ -3520,6 +3566,10 @@ export class HarnessOrchestrator extends EventEmitter {
                     label: req.label || cmd.slice(0, 60),
                     syncWorkspace: req.syncWorkspace !== false,
                     defaultNotifyMode: currentLocalPrefs.defaultNotifyMode,
+                    hasRemote: hasRemoteOption,
+                    recommendedTarget,
+                    estimatedMinutes: estMin,
+                    recommendationReason: req.recommendationReason,
                     local: {
                       cpuCores: local.cpuCores,
                       cpuPercent: local.cpuPercent,
@@ -3534,24 +3584,28 @@ export class HarnessOrchestrator extends EventEmitter {
                         : undefined,
                       activeJobsCount: local.activeJobsCount,
                     },
-                    remote: {
-                      nodeId: targetNode.id,
-                      nodeName: targetNode.name,
-                      online: remote.online,
-                      cpuCores: remote.cpuCores,
-                      cpuPercent: remote.cpuPercent,
-                      memoryUsedMB: remote.memoryUsedMB,
-                      memoryTotalMB: remote.memoryTotalMB,
-                      gpuName: remoteGpu?.name,
-                      gpuMemFreeGB: remoteGpu
-                        ? Number(((remoteGpu.memoryTotalMiB - remoteGpu.memoryUsedMiB) / 1024).toFixed(1))
-                        : undefined,
-                      gpuMemTotalGB: remoteGpu
-                        ? Number((remoteGpu.memoryTotalMiB / 1024).toFixed(0))
-                        : undefined,
-                      gpuUtilPct: remoteGpu?.utilizationPct,
-                      activeJobsCount: remote.activeJobsCount,
-                    },
+                    ...(hasRemoteOption && targetNode && remote
+                      ? {
+                          remote: {
+                            nodeId: targetNode.id,
+                            nodeName: targetNode.name,
+                            online: remote.online,
+                            cpuCores: remote.cpuCores,
+                            cpuPercent: remote.cpuPercent,
+                            memoryUsedMB: remote.memoryUsedMB,
+                            memoryTotalMB: remote.memoryTotalMB,
+                            gpuName: remoteGpu?.name,
+                            gpuMemFreeGB: remoteGpu
+                              ? Number(((remoteGpu.memoryTotalMiB - remoteGpu.memoryUsedMiB) / 1024).toFixed(1))
+                              : undefined,
+                            gpuMemTotalGB: remoteGpu
+                              ? Number((remoteGpu.memoryTotalMiB / 1024).toFixed(0))
+                              : undefined,
+                            gpuUtilPct: remoteGpu?.utilizationPct,
+                            activeJobsCount: remote.activeJobsCount,
+                          },
+                        }
+                      : {}),
                   },
                 },
                 emit,
@@ -3583,6 +3637,7 @@ export class HarnessOrchestrator extends EventEmitter {
                   }
                 }
                 route = 'local';
+                silentWatch = false;
               } else {
                 notifyMode =
                   decision === 'compute-remote-wake' || decision === 'compute-remote-wake-run'
@@ -3600,6 +3655,7 @@ export class HarnessOrchestrator extends EventEmitter {
                   }
                 }
                 route = 'remote';
+                silentWatch = false;
               }
             }
           } finally {
@@ -3717,6 +3773,7 @@ export class HarnessOrchestrator extends EventEmitter {
             permission: request.permission,
             computePolicy: policy,
             startedAt: job.startedAt,
+            silent: silentWatch,
           });
           watchId = watch.id;
           this.computeWatchdog.notifyWatchAdded(watch);
@@ -3786,7 +3843,9 @@ export class HarnessOrchestrator extends EventEmitter {
             outputTail: logText.slice(-16_000),
             hint:
               latestStatus === 'running'
-                ? `Job is now running detached in the background on "${execNodeName}" and registered with the zero-token persistent ComputeWatchdog (watchId=${watchId}, notifyMode=${notifyMode}). A top-right toast card has already alerted the user that it moved to background (not failed) and lets them toggle Notify vs Auto-Wake. DO NOT poll in a loop — concisely tell the user the job is running in the background and end your turn cleanly.`
+                ? silentWatch
+                  ? `Local job is running quietly in the background on "${execNodeName}" (jobId=${job.id}). You may continue other work in this turn or check compute_job_logs later without busy-looping.`
+                  : `Job is running detached in the background on "${execNodeName}" (jobId=${job.id}, watchId=${watchId}, notifyMode=${notifyMode}). DO NOT poll in a busy loop — concisely inform the user and end your turn cleanly.`
                 : route === 'local'
                   ? 'Local compute job finished inline. Output files are already directly inside /workspace.'
                   : 'Job finished. If it generated plots/CSVs/summaries not yet pulled, call compute_sync_pull to copy them into /workspace/compute_outputs for Artifact preview.',
@@ -3897,6 +3956,9 @@ export class HarnessOrchestrator extends EventEmitter {
     waitSeconds?: number;
     pullPaths?: string[];
     onCompletePrompt?: string;
+    estimatedMinutes?: number;
+    recommendedTarget?: 'local' | 'remote';
+    recommendationReason?: string;
   }): Promise<string> {
     const activeBridge = params.runId ? this.activeComputeBridges.get(params.runId) : undefined;
     if (activeBridge) {
@@ -3909,6 +3971,9 @@ export class HarnessOrchestrator extends EventEmitter {
         waitSeconds: params.waitSeconds,
         pullPaths: params.pullPaths,
         onCompletePrompt: params.onCompletePrompt,
+        estimatedMinutes: params.estimatedMinutes,
+        recommendedTarget: params.recommendedTarget,
+        recommendationReason: params.recommendationReason,
       });
     }
     // Fallback if called with workspaceId directly (e.g. local CLI script)
