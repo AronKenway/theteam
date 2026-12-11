@@ -577,7 +577,31 @@ export function App() {
   }>({ total: 0, onlineCount: 0, runningJobs: 0 });
   const [computeWatches, setComputeWatches] = useState<ComputeWatchRecord[]>([]);
   const [analyzingWatchId, setAnalyzingWatchId] = useState<string | null>(null);
-  const [hiddenWatchingToastIds, setHiddenWatchingToastIds] = useState<Set<string>>(() => new Set());
+  const [hiddenWatchingToastIds, setHiddenWatchingToastIds] = useState<Set<string>>(() => {
+    try {
+      const raw = localStorage.getItem('theteam.hiddenWatchingToastIds');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return new Set(parsed.map(String));
+      }
+    } catch {
+      // ignore
+    }
+    return new Set();
+  });
+  const hideWatchingToast = useCallback((watchId: string) => {
+    setHiddenWatchingToastIds((prev) => {
+      if (prev.has(watchId)) return prev;
+      const next = new Set(prev);
+      next.add(watchId);
+      try {
+        localStorage.setItem('theteam.hiddenWatchingToastIds', JSON.stringify(Array.from(next).slice(-50)));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
   const [updatingWatchNotifyId, setUpdatingWatchNotifyId] = useState<string | null>(null);
   const [computeModalTarget, setComputeModalTarget] = useState<{
     nodeId?: 'local' | string;
@@ -4433,10 +4457,16 @@ export function App() {
         );
       })()}
 
-      {/* Floating Toast Stack for Background-Handoff & Finished Local/Remote Compute Jobs */}
+      {/* Floating Toast Stack for Local Background-Handoff & Finished Local/Remote Compute Jobs */}
       {(() => {
+        // Only show the "moved to background" handoff toast for LOCAL jobs (remote jobs were
+        // already explicitly dispatched via the Local vs Remote card and often run for hours/days).
         const watchingToasts = computeWatches.filter(
-          (w) => !w.dismissed && w.status === 'watching' && !hiddenWatchingToastIds.has(w.id),
+          (w) =>
+            !w.dismissed &&
+            w.status === 'watching' &&
+            w.nodeId === 'local' &&
+            !hiddenWatchingToastIds.has(w.id),
         );
         const finishedWatches = computeWatches.filter(
           (w) => !w.dismissed && (w.status === 'completed' || w.status === 'failed' || w.status === 'killed'),
@@ -4526,13 +4556,7 @@ export function App() {
                     </button>
                     <button
                       type="button"
-                      onClick={() =>
-                        setHiddenWatchingToastIds((prev) => {
-                          const next = new Set(prev);
-                          next.add(w.id);
-                          return next;
-                        })
-                      }
+                      onClick={() => hideWatchingToast(w.id)}
                       className="ml-auto rounded-lg px-2 py-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     >
                       收起提示
