@@ -342,6 +342,28 @@ export class HarnessStore {
     if (!watchCols.some((c) => c.name === 'compute_policy')) {
       this.db.exec('ALTER TABLE compute_watches ADD COLUMN compute_policy TEXT');
     }
+    const computeNodeCols = this.db.prepare('PRAGMA table_info(compute_nodes)').all() as Array<{ name: string }>;
+    if (!computeNodeCols.some((c) => c.name === 'role')) {
+      this.db.exec("ALTER TABLE compute_nodes ADD COLUMN role TEXT NOT NULL DEFAULT 'admin'");
+    }
+    if (!computeNodeCols.some((c) => c.name === 'member_user_id')) {
+      this.db.exec('ALTER TABLE compute_nodes ADD COLUMN member_user_id TEXT');
+    }
+    if (!computeNodeCols.some((c) => c.name === 'relay_host')) {
+      this.db.exec('ALTER TABLE compute_nodes ADD COLUMN relay_host TEXT');
+    }
+    if (!computeNodeCols.some((c) => c.name === 'relay_ssh_port')) {
+      this.db.exec('ALTER TABLE compute_nodes ADD COLUMN relay_ssh_port INTEGER');
+    }
+    if (!computeNodeCols.some((c) => c.name === 'encrypted_inline_relay_key')) {
+      this.db.exec('ALTER TABLE compute_nodes ADD COLUMN encrypted_inline_relay_key TEXT');
+    }
+    if (!computeNodeCols.some((c) => c.name === 'encrypted_client_relay_private_key')) {
+      this.db.exec('ALTER TABLE compute_nodes ADD COLUMN encrypted_client_relay_private_key TEXT');
+    }
+    if (!computeNodeCols.some((c) => c.name === 'client_relay_public_key')) {
+      this.db.exec('ALTER TABLE compute_nodes ADD COLUMN client_relay_public_key TEXT');
+    }
   }
 
   // ---- VPS Profiles ----
@@ -513,26 +535,66 @@ export class HarnessStore {
     const relayProvisionedAt = existingRow?.relay_provisioned_at
       ? String(existingRow.relay_provisioned_at)
       : null;
+    const role: 'admin' | 'member' =
+      input.role === 'member'
+        ? 'member'
+        : input.role === 'admin'
+          ? 'admin'
+          : existingRow?.role === 'member'
+            ? 'member'
+            : 'admin';
+    const memberUserId =
+      input.memberUserId !== undefined
+        ? input.memberUserId?.trim() || null
+        : existingRow?.member_user_id
+          ? String(existingRow.member_user_id)
+          : null;
+    const relayHost =
+      input.relayHost !== undefined
+        ? input.relayHost?.trim() || null
+        : existingRow?.relay_host
+          ? String(existingRow.relay_host)
+          : null;
+    const relaySshPort =
+      typeof input.relaySshPort === 'number' && input.relaySshPort >= 1 && input.relaySshPort <= 65535
+        ? Math.round(input.relaySshPort)
+        : existingRow?.relay_ssh_port
+          ? Number(existingRow.relay_ssh_port)
+          : null;
+    const encryptedInlineRelayKey =
+      input.inlineRelayPrivateKey !== undefined
+        ? input.inlineRelayPrivateKey.trim()
+          ? this.secrets.encrypt(input.inlineRelayPrivateKey)
+          : null
+        : existingRow?.encrypted_inline_relay_key
+          ? String(existingRow.encrypted_inline_relay_key)
+          : null;
 
     this.db
       .prepare(
         `INSERT INTO compute_nodes (
            id, name, connection_mode, vps_profile_id, relay_port, tunnel_user,
-           direct_host, agent_port, work_root, os_hint, encrypted_auth_token,
-           encrypted_tunnel_private_key, tunnel_public_key, relay_provisioned_at,
-           created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           relay_host, relay_ssh_port, direct_host, agent_port, work_root, os_hint,
+           role, member_user_id, encrypted_auth_token,
+           encrypted_tunnel_private_key, tunnel_public_key, encrypted_inline_relay_key,
+           relay_provisioned_at, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            name = excluded.name,
            connection_mode = excluded.connection_mode,
            vps_profile_id = excluded.vps_profile_id,
            relay_port = excluded.relay_port,
            tunnel_user = excluded.tunnel_user,
+           relay_host = excluded.relay_host,
+           relay_ssh_port = excluded.relay_ssh_port,
            direct_host = excluded.direct_host,
            agent_port = excluded.agent_port,
            work_root = excluded.work_root,
            os_hint = excluded.os_hint,
+           role = excluded.role,
+           member_user_id = excluded.member_user_id,
            encrypted_auth_token = excluded.encrypted_auth_token,
+           encrypted_inline_relay_key = excluded.encrypted_inline_relay_key,
            updated_at = excluded.updated_at`,
       )
       .run(
@@ -542,13 +604,18 @@ export class HarnessStore {
         vpsProfileId,
         relayPort,
         tunnelUser,
+        relayHost,
+        relaySshPort,
         directHost,
         agentPort,
         workRoot,
         osHint,
+        role,
+        memberUserId,
         encryptedAuthToken,
         encryptedTunnelKey,
         tunnelPublicKey,
+        encryptedInlineRelayKey,
         relayProvisionedAt,
         createdAt,
         now,
@@ -577,20 +644,47 @@ export class HarnessStore {
     return this.getComputeNode(id);
   }
 
+  saveComputeNodeClientRelayKeys(
+    id: string,
+    params: { privateKeyPem: string; publicKeyLine: string },
+  ): ComputeNode | null {
+    const existing = this.getComputeNode(id);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE compute_nodes
+         SET encrypted_client_relay_private_key = ?,
+             client_relay_public_key = ?,
+             updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(this.secrets.encrypt(params.privateKeyPem), params.publicKeyLine, now, id);
+    return this.getComputeNode(id);
+  }
+
   getComputeNodeSecrets(id: string): {
     authToken: string;
     tunnelPrivateKey: string | null;
     tunnelPublicKey: string | null;
+    inlineRelayPrivateKey: string | null;
+    clientRelayPrivateKey: string | null;
+    clientRelayPublicKey: string | null;
   } | null {
     const row = this.db
       .prepare(
-        'SELECT encrypted_auth_token, encrypted_tunnel_private_key, tunnel_public_key FROM compute_nodes WHERE id = ?',
+        `SELECT encrypted_auth_token, encrypted_tunnel_private_key, tunnel_public_key,
+                encrypted_inline_relay_key, encrypted_client_relay_private_key, client_relay_public_key
+         FROM compute_nodes WHERE id = ?`,
       )
       .get(id) as
       | {
           encrypted_auth_token: string;
           encrypted_tunnel_private_key: string | null;
           tunnel_public_key: string | null;
+          encrypted_inline_relay_key: string | null;
+          encrypted_client_relay_private_key: string | null;
+          client_relay_public_key: string | null;
         }
       | undefined;
     if (!row) return null;
@@ -602,6 +696,13 @@ export class HarnessStore {
         ? this.secrets.decrypt(row.encrypted_tunnel_private_key)
         : null,
       tunnelPublicKey: row.tunnel_public_key ?? null,
+      inlineRelayPrivateKey: row.encrypted_inline_relay_key
+        ? this.secrets.decrypt(row.encrypted_inline_relay_key)
+        : null,
+      clientRelayPrivateKey: row.encrypted_client_relay_private_key
+        ? this.secrets.decrypt(row.encrypted_client_relay_private_key)
+        : null,
+      clientRelayPublicKey: row.client_relay_public_key ?? null,
     };
   }
 
@@ -1822,6 +1923,32 @@ export class HarnessStore {
            updated_at = excluded.updated_at`,
       )
       .run(skillId, enabled ? 1 : 0, new Date().toISOString());
+  }
+
+  // ---- Generic App Settings ----
+
+  getAppSetting<T = unknown>(key: string): T | null {
+    const row = this.db
+      .prepare('SELECT value_json FROM app_settings WHERE key = ?')
+      .get(key) as { value_json: string } | undefined;
+    if (!row?.value_json) return null;
+    try {
+      return JSON.parse(row.value_json) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  setAppSetting(key: string, value: unknown): void {
+    this.db
+      .prepare(
+        `INSERT INTO app_settings (key, value_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           value_json = excluded.value_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(key, JSON.stringify(value), new Date().toISOString());
   }
 
   // ---- User Profile (shared across all 3 AI models & desktop UI) ----
@@ -3280,6 +3407,7 @@ function rowToArtifact(row: Record<string, unknown>): ArtifactItem {
 function rowToComputeNode(row: Record<string, unknown>): ComputeNode {
   const modeRaw = String(row.connection_mode ?? 'vps-relay');
   const osRaw = String(row.os_hint ?? 'windows');
+  const roleRaw = String(row.role ?? 'admin');
   return {
     id: String(row.id),
     name: String(row.name),
@@ -3287,12 +3415,17 @@ function rowToComputeNode(row: Record<string, unknown>): ComputeNode {
     vpsProfileId: row.vps_profile_id ? String(row.vps_profile_id) : null,
     relayPort: Number(row.relay_port ?? 17921),
     tunnelUser: String(row.tunnel_user ?? 'theteam-tunnel'),
+    relayHost: row.relay_host ? String(row.relay_host) : undefined,
+    relaySshPort: row.relay_ssh_port !== null && row.relay_ssh_port !== undefined ? Number(row.relay_ssh_port) : undefined,
     directHost: row.direct_host ? String(row.direct_host) : undefined,
     agentPort: Number(row.agent_port ?? 47921),
     workRoot: String(row.work_root ?? 'D:\\TheTeamCompute'),
     osHint: osRaw === 'linux' || osRaw === 'macos' ? osRaw : 'windows',
+    role: roleRaw === 'member' ? 'member' : 'admin',
+    memberUserId: row.member_user_id ? String(row.member_user_id) : undefined,
     hasAuthToken: Boolean(row.encrypted_auth_token),
     hasTunnelKey: Boolean(row.encrypted_tunnel_private_key),
+    hasInlineRelayKey: Boolean(row.encrypted_inline_relay_key),
     relayProvisionedAt: row.relay_provisioned_at ? String(row.relay_provisioned_at) : undefined,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),

@@ -12,8 +12,11 @@ import type {
   ComputeAgentUpgradeResult,
   ComputeDeployBundle,
   ComputeGpuMetric,
+  ComputeInvitePayload,
+  ComputeInviteResult,
   ComputeJobLogsResult,
   ComputeJobRecord,
+  ComputeMemberRecord,
   ComputeNode,
   ComputeNodeMetrics,
   ComputePolicy,
@@ -362,9 +365,137 @@ export function buildVpsRelayProvisionScript(params: {
   ].join('\n');
 }
 
+/**
+ * Provisions a restricted client-only SSH key for `tunnelUser` allowing ONLY
+ * `-L` local port forwarding (`permitopen="127.0.0.1:<relayPort>"`) — zero shell,
+ * zero PTY, zero `-R` listen hijack, zero access to admin/Claude accounts.
+ */
+export function buildVpsRelayClientKeyProvisionScript(params: {
+  tunnelUser: string;
+  relayPort: number;
+  nodeId: string;
+}): string {
+  const safeUser = params.tunnelUser.replace(/[^a-zA-Z0-9_-]/g, '') || 'theteam-tunnel';
+  const safeTag = params.nodeId.replace(/[^a-zA-Z0-9_-]/g, '') || 'node';
+  const marker = `theteam-compute-client:${safeTag}`;
+  const port = Math.round(params.relayPort);
+
+  return [
+    'set -e',
+    'KEY=$(cat)',
+    '[ -n "$KEY" ] || { echo "EMPTY_KEY" >&2; exit 2; }',
+    `TUSER="${safeUser}"`,
+    'THOME=$(getent passwd "$TUSER" | cut -d: -f6)',
+    '[ -n "$THOME" ] || THOME="/home/$TUSER"',
+    'mkdir -p "$THOME/.ssh"',
+    'chmod 700 "$THOME/.ssh"',
+    'AK="$THOME/.ssh/authorized_keys"',
+    'touch "$AK"',
+    'chmod 600 "$AK"',
+    `OPTS='no-pty,no-X11-forwarding,no-agent-forwarding,permitopen="127.0.0.1:${port}"'`,
+    `LINE="$OPTS $KEY"`,
+    `(grep -Fv "${marker}" "$AK" || true; printf '%s\\n' "$LINE") > "$AK.theteam.client.tmp"`,
+    'mv "$AK.theteam.client.tmp" "$AK"',
+    'chmod 600 "$AK"',
+    'chown -R "$TUSER:$TUSER" "$THOME/.ssh" 2>/dev/null || true',
+    'echo "CLIENT_RELAY_PROVISION_OK"',
+  ].join('\n');
+}
+
+const INVITE_PREFIX = 'theteam-compute://v1/';
+
+export function encodeComputeInviteCode(payload: ComputeInvitePayload): string {
+  const gz = zlib.gzipSync(Buffer.from(JSON.stringify(payload), 'utf8'));
+  return `${INVITE_PREFIX}${gz.toString('base64url')}`;
+}
+
+export function decodeComputeInviteCode(raw: string): ComputeInvitePayload {
+  const cleaned = (raw || '').trim().replace(/\s+/g, '');
+  if (!cleaned) {
+    throw new Error('请输入算力邀请码');
+  }
+  const encoded = cleaned.startsWith(INVITE_PREFIX)
+    ? cleaned.slice(INVITE_PREFIX.length)
+    : cleaned;
+  let jsonText: string;
+  try {
+    const buf = Buffer.from(encoded, 'base64url');
+    // Check gzip magic header 0x1f 0x8b
+    if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) {
+      jsonText = zlib.gunzipSync(buf).toString('utf8');
+    } else {
+      jsonText = buf.toString('utf8');
+    }
+  } catch {
+    throw new Error('邀请码格式无效或已截断，请完整复制整段邀请码（以 theteam-compute://v1/ 开头）');
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonText);
+  } catch {
+    throw new Error('邀请码内容解析失败，请向管理员重新获取');
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error('邀请码结构无效');
+  }
+  const obj = parsed as Record<string, unknown>;
+  const token = typeof obj.token === 'string' ? obj.token.trim() : '';
+  const userId = typeof obj.userId === 'string' ? obj.userId.trim() : '';
+  const nodeName = typeof obj.nodeName === 'string' ? obj.nodeName.trim() : '实验室算力机';
+  const connectionMode = obj.connectionMode === 'direct' ? 'direct' : 'vps-relay';
+  const osHint = obj.osHint === 'linux' || obj.osHint === 'macos' ? obj.osHint : 'windows';
+  const directHost = typeof obj.directHost === 'string' && obj.directHost.trim() ? obj.directHost.trim() : undefined;
+  const agentPort = typeof obj.agentPort === 'number' && obj.agentPort >= 1024 && obj.agentPort <= 65535
+    ? Math.round(obj.agentPort)
+    : 47921;
+  const label = typeof obj.label === 'string' && obj.label.trim() ? obj.label.trim() : userId || 'member';
+
+  if (!token || !userId) {
+    throw new Error('邀请码缺少成员身份或鉴权密钥');
+  }
+
+  let relay: ComputeInvitePayload['relay'];
+  if (obj.relay && typeof obj.relay === 'object') {
+    const r = obj.relay as Record<string, unknown>;
+    const host = typeof r.host === 'string' ? r.host.trim() : '';
+    const tunnelUser = typeof r.tunnelUser === 'string' ? r.tunnelUser.trim() : 'theteam-tunnel';
+    const clientPrivateKey = typeof r.clientPrivateKey === 'string' ? r.clientPrivateKey : '';
+    const sshPort = typeof r.sshPort === 'number' && r.sshPort >= 1 && r.sshPort <= 65535 ? Math.round(r.sshPort) : 22;
+    const relayPort =
+      typeof r.relayPort === 'number' && r.relayPort >= 1024 && r.relayPort <= 65535
+        ? Math.round(r.relayPort)
+        : 17921;
+    if (host && clientPrivateKey) {
+      relay = { host, sshPort, tunnelUser, relayPort, clientPrivateKey };
+    }
+  }
+
+  if (connectionMode === 'direct' && !directHost) {
+    throw new Error('直连邀请码缺少算力机 IP 或域名');
+  }
+  if (connectionMode === 'vps-relay' && !relay && !directHost) {
+    throw new Error('邀请码既无直连地址也无中继配置，无法建立连接');
+  }
+
+  return {
+    v: 1,
+    nodeName,
+    osHint,
+    connectionMode: relay ? 'vps-relay' : 'direct',
+    directHost,
+    agentPort,
+    userId,
+    label,
+    token,
+    relay,
+  };
+}
+
 interface ActiveForwardTunnel {
   nodeId: string;
   vpsProfileId: string;
+  relayKeySignature?: string;
   relayPort: number;
   localPort: number;
   child: ChildProcess;
@@ -1176,12 +1307,42 @@ export class ComputeManager {
     };
   }
 
+  private async ensureInlineRelayKeyFile(nodeId: string, privateKeyPem: string): Promise<string> {
+    const dir = path.join(this.store.dataDir, 'relay-keys');
+    fs.mkdirSync(dir, { recursive: true });
+    const safeTag = nodeId.replace(/[^a-zA-Z0-9_-]/g, '') || 'node';
+    const keyPath = path.join(dir, `${safeTag}_client_ed25519`);
+    const normalizedPem = privateKeyPem.endsWith('\n') ? privateKeyPem : `${privateKeyPem}\n`;
+    const existing = fs.existsSync(keyPath) ? fs.readFileSync(keyPath, 'utf8') : null;
+    if (existing !== normalizedPem) {
+      fs.writeFileSync(keyPath, normalizedPem, { encoding: 'utf8', mode: 0o600 });
+      if (process.platform === 'win32') {
+        const user = os.userInfo().username;
+        await execFileAsync(
+          'icacls',
+          [keyPath, '/inheritance:r', '/grant:r', `${user}:(R,W)`],
+          { timeout: 5_000, windowsHide: true },
+        ).catch(() => {});
+      } else {
+        try {
+          fs.chmodSync(keyPath, 0o600);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    return keyPath;
+  }
+
   private async ensureRelayTunnel(node: ComputeNode): Promise<ActiveForwardTunnel> {
+    const relaySig = node.vpsProfileId
+      ? `vps:${node.vpsProfileId}`
+      : `inline:${node.relayHost || ''}:${node.relaySshPort || 22}:${node.tunnelUser}`;
     const existing = this.tunnels.get(node.id);
     if (
       existing &&
       !existing.closed &&
-      existing.vpsProfileId === node.vpsProfileId &&
+      existing.relayKeySignature === relaySig &&
       existing.relayPort === node.relayPort &&
       existing.child.exitCode === null
     ) {
@@ -1195,31 +1356,65 @@ export class ComputeManager {
     if (pending) return pending;
 
     const promise = (async () => {
-      if (!node.vpsProfileId) {
-        throw new Error('算力节点未绑定 VPS 中继配置');
-      }
-      const vps = this.store.getVpsProfile(node.vpsProfileId);
-      if (!vps) {
-        throw new Error('关联的 VPS 配置不存在');
-      }
-      const password = this.store.getVpsProfilePassword(vps.id);
-      if (vps.authMethod === 'password' && !password) {
-        throw new Error('关联的 VPS 尚未保存密码');
-      }
-
       const localPort = await pickFreeLocalPort();
-      const baseArgs = buildSshBaseArgs(vps);
-      const dashDashIdx = baseArgs.lastIndexOf('--');
-      const tunnelArgs = [
-        ...baseArgs.slice(0, dashDashIdx),
-        '-N',
-        '-L',
-        `127.0.0.1:${localPort}:127.0.0.1:${node.relayPort}`,
-        ...baseArgs.slice(dashDashIdx),
-      ];
+      let tunnelArgs: string[];
+      let spawnEnv: NodeJS.ProcessEnv = process.env;
+      let vpsProfileIdUsed = node.vpsProfileId ?? '';
+
+      if (node.vpsProfileId) {
+        const vps = this.store.getVpsProfile(node.vpsProfileId);
+        if (!vps) {
+          throw new Error('关联的 VPS 配置不存在');
+        }
+        const password = this.store.getVpsProfilePassword(vps.id);
+        if (vps.authMethod === 'password' && !password) {
+          throw new Error('关联的 VPS 尚未保存密码');
+        }
+        const baseArgs = buildSshBaseArgs(vps);
+        const dashDashIdx = baseArgs.lastIndexOf('--');
+        tunnelArgs = [
+          ...baseArgs.slice(0, dashDashIdx),
+          '-N',
+          '-L',
+          `127.0.0.1:${localPort}:127.0.0.1:${node.relayPort}`,
+          ...baseArgs.slice(dashDashIdx),
+        ];
+        spawnEnv = buildSshEnv(vps, password);
+        vpsProfileIdUsed = vps.id;
+      } else {
+        const secrets = this.store.getComputeNodeSecrets(node.id);
+        if (!node.relayHost || !secrets?.inlineRelayPrivateKey) {
+          throw new Error('算力节点未绑定中继服务器配置或缺少受限转发密钥');
+        }
+        const keyPath = await this.ensureInlineRelayKeyFile(node.id, secrets.inlineRelayPrivateKey);
+        const sshPort = node.relaySshPort || 22;
+        tunnelArgs = [
+          '-N',
+          '-o',
+          'BatchMode=yes',
+          '-o',
+          'IdentitiesOnly=yes',
+          '-o',
+          'ExitOnForwardFailure=yes',
+          '-o',
+          'ServerAliveInterval=25',
+          '-o',
+          'ServerAliveCountMax=3',
+          '-o',
+          'StrictHostKeyChecking=accept-new',
+          '-i',
+          keyPath,
+          '-p',
+          String(sshPort),
+          '-L',
+          `127.0.0.1:${localPort}:127.0.0.1:${node.relayPort}`,
+          '--',
+          `${node.tunnelUser || 'theteam-tunnel'}@${node.relayHost}`,
+        ];
+      }
 
       const child = spawn('ssh', tunnelArgs, {
-        env: buildSshEnv(vps, password),
+        env: spawnEnv,
         stdio: ['ignore', 'ignore', 'pipe'],
         windowsHide: true,
       });
@@ -1231,7 +1426,8 @@ export class ComputeManager {
 
       const entry: ActiveForwardTunnel = {
         nodeId: node.id,
-        vpsProfileId: vps.id,
+        vpsProfileId: vpsProfileIdUsed,
+        relayKeySignature: relaySig,
         relayPort: node.relayPort,
         localPort,
         child,
@@ -1249,7 +1445,7 @@ export class ComputeManager {
         entry.closed = true;
         killProcessTree(child);
         throw new Error(
-          `建立 VPS 本地转发隧道失败${errs.length ? `：${errs.slice(-3).join(' ')}` : ''}`,
+          `建立加密转发隧道失败${errs.length ? `：${errs.slice(-3).join(' ')}` : ''}`,
         );
       }
       this.tunnels.set(node.id, entry);
@@ -1353,6 +1549,8 @@ export class ComputeManager {
         online: true,
         agentVersion: typeof res.data.agentVersion === 'string' ? res.data.agentVersion : undefined,
         bundledAgentVersion,
+        role: res.data.role === 'member' ? 'member' : res.data.role === 'admin' ? 'admin' : node.role,
+        userId: typeof res.data.userId === 'string' ? res.data.userId : node.memberUserId,
         route: res.route,
         latencyMs: res.latencyMs,
         hostname: res.data.hostname,
@@ -1367,6 +1565,8 @@ export class ComputeManager {
         gpus: Array.isArray(res.data.gpus) ? res.data.gpus : [],
         runtimes: res.data.runtimes ?? {},
         activeJobsCount: Number(res.data.activeJobsCount ?? 0),
+        myActiveJobsCount:
+          typeof res.data.myActiveJobsCount === 'number' ? res.data.myActiveJobsCount : undefined,
         checkedAt: res.data.checkedAt || new Date().toISOString(),
       };
       this.metricsCache.set(node.id, { ts: Date.now(), metrics });
@@ -2062,5 +2262,233 @@ export class ComputeManager {
         ? `热升级已触发，但当前探测版本仍为 v${currentVersion}（预期 v${bundledVersion}），请稍候点「刷新全部」或查看算力机日志。`
         : '热升级已触发，远程 Agent 正在重启恢复中，请稍等几秒后点「检测连接」确认。',
     };
+  }
+
+  // ---- Multi-User Member Management & Invite Codes (v1.2.0+) ----
+
+  async listNodeUsers(nodeId: string): Promise<ComputeMemberRecord[]> {
+    try {
+      const res = await this.callNode<{ users?: ComputeMemberRecord[] }>(nodeId, 'GET', '/users', undefined, 8_000);
+      return Array.isArray(res.data.users) ? res.data.users : [];
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/not found/i.test(msg)) {
+        throw new Error(
+          `远程算力机 Agent 版本较旧，暂不支持多人隔离与邀请码；请先点击上方「热升级 Agent」升级至 v${getBundledComputeAgentVersion()}。`,
+        );
+      }
+      throw err;
+    }
+  }
+
+  async revokeNodeUser(nodeId: string, userId: string): Promise<{ ok: boolean; revokedUserId: string }> {
+    const res = await this.callNode<{ ok: boolean; revokedUserId: string }>(
+      nodeId,
+      'POST',
+      `/users/${encodeURIComponent(userId)}/revoke`,
+      {},
+      8_000,
+    );
+    return { ok: Boolean(res.data.ok), revokedUserId: res.data.revokedUserId || userId };
+  }
+
+  private async ensureClientRelayKeyForInvite(node: ComputeNode): Promise<{
+    relay?: ComputeInvitePayload['relay'];
+    warning?: string;
+  }> {
+    if (node.connectionMode !== 'vps-relay' || !node.vpsProfileId) {
+      return {};
+    }
+    const vps = this.store.getVpsProfile(node.vpsProfileId);
+    if (!vps) {
+      return { warning: '未找到关联的中继服务器配置，邀请码仅包含直连地址。' };
+    }
+    const existingSecrets = this.store.getComputeNodeSecrets(node.id);
+    if (existingSecrets?.clientRelayPrivateKey) {
+      return {
+        relay: {
+          host: vps.host,
+          sshPort: vps.port || 22,
+          tunnelUser: node.tunnelUser || 'theteam-tunnel',
+          relayPort: node.relayPort,
+          clientPrivateKey: existingSecrets.clientRelayPrivateKey,
+        },
+      };
+    }
+
+    const vpsPassword = this.store.getVpsProfilePassword(vps.id);
+    if (vps.authMethod === 'password' && !vpsPassword) {
+      return { warning: '中继服务器尚未保存密码，无法自动下发受限客户端转发密钥。' };
+    }
+
+    const safeTag = node.id.replace(/[^a-zA-Z0-9_-]/g, '');
+    const generated = await generateEphemeralEd25519KeyPair(`theteam-compute-client:${safeTag}`);
+    const script = buildVpsRelayClientKeyProvisionScript({
+      tunnelUser: node.tunnelUser || 'theteam-tunnel',
+      relayPort: node.relayPort,
+      nodeId: node.id,
+    });
+    const scriptB64 = Buffer.from(script, 'utf8').toString('base64');
+    const execRes = await runSshWithStdin({
+      profile: vps,
+      password: vpsPassword,
+      remoteCommand: `sh -c 'S=$(printf "%s" "${scriptB64}" | base64 -d); eval "$S"'`,
+      stdinText: `${generated.publicKeyLine}\n`,
+      timeoutMs: 25_000,
+    });
+    if (execRes.exitCode !== 0 || !execRes.stdout.includes('CLIENT_RELAY_PROVISION_OK')) {
+      const detail = (execRes.stderr || execRes.stdout || `exit=${execRes.exitCode}`).trim().slice(0, 260);
+      return { warning: `配置受限中继客户端密钥失败：${detail}` };
+    }
+    this.store.saveComputeNodeClientRelayKeys(node.id, {
+      privateKeyPem: generated.privateKeyPem,
+      publicKeyLine: generated.publicKeyLine,
+    });
+    return {
+      relay: {
+        host: vps.host,
+        sshPort: vps.port || 22,
+        tunnelUser: node.tunnelUser || 'theteam-tunnel',
+        relayPort: node.relayPort,
+        clientPrivateKey: generated.privateKeyPem,
+      },
+    };
+  }
+
+  /**
+   * Creates (or rotates) a scoped member token on the compute agent and bundles ONLY the
+   * compute server endpoint + member token (+ optional permitopen-only relay client key)
+   * into a copy-pasteable invite code. NEVER contains any info about the admin's personal PC.
+   */
+  async createMemberInvite(
+    nodeId: string,
+    input: {
+      userId: string;
+      label?: string;
+      rotate?: boolean;
+      preferDirectOnly?: boolean;
+    },
+  ): Promise<ComputeInviteResult> {
+    const node = this.store.getComputeNode(nodeId);
+    if (!node) throw new Error('算力节点不存在');
+    if (node.role === 'member') {
+      throw new Error('只有算力机管理员才能签发成员邀请码');
+    }
+
+    let relay: ComputeInvitePayload['relay'];
+    let relayWarning: string | undefined;
+    if (node.connectionMode === 'vps-relay' && !input.preferDirectOnly) {
+      const relayRes = await this.ensureClientRelayKeyForInvite(node);
+      relay = relayRes.relay;
+      relayWarning = relayRes.warning;
+      if (!relay && !node.directHost) {
+        throw new Error(relayWarning || '无法为中继模式生成受限客户端密钥，请先确认中继服务器在线或填写直连 IP。');
+      }
+    } else if (input.preferDirectOnly && !node.directHost) {
+      throw new Error('该节点尚未配置直连 IP/域名，请先在编辑中填写算力机局域网 IP，或取消勾选「仅局域网直连」。');
+    }
+
+    let agentRes: {
+      data: {
+        ok: boolean;
+        user: { userId: string; label: string; createdAt: string };
+        token: string;
+        rotated?: boolean;
+      };
+    };
+    try {
+      agentRes = await this.callNode(
+        nodeId,
+        'POST',
+        '/users',
+        {
+          userId: input.userId,
+          label: input.label || input.userId,
+          rotate: Boolean(input.rotate),
+        },
+        10_000,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/not found/i.test(msg)) {
+        throw new Error(
+          `远程算力机 Agent 版本较旧，请先点击上方「热升级 Agent」升级至 v${getBundledComputeAgentVersion()} 再签发邀请码。`,
+        );
+      }
+      throw err;
+    }
+
+    const payload: ComputeInvitePayload = {
+      v: 1,
+      nodeName: node.name,
+      osHint: node.osHint,
+      connectionMode: relay ? 'vps-relay' : 'direct',
+      directHost: node.directHost || undefined,
+      agentPort: node.agentPort,
+      userId: agentRes.data.user.userId,
+      label: agentRes.data.user.label,
+      token: agentRes.data.token,
+      ...(relay ? { relay } : {}),
+    };
+
+    const inviteCode = encodeComputeInviteCode(payload);
+    const parts: string[] = [];
+    if (payload.directHost) parts.push(`直连 ${payload.directHost}:${payload.agentPort}`);
+    if (payload.relay) parts.push(`受限加密中继 ${payload.relay.host}:${payload.relay.relayPort}`);
+
+    return {
+      ok: true,
+      nodeId: node.id,
+      nodeName: node.name,
+      userId: payload.userId,
+      label: payload.label,
+      rotated: Boolean(agentRes.data.rotated),
+      inviteCode,
+      connectionSummary: parts.join(' + ') || '受限连接',
+      includesRelay: Boolean(payload.relay),
+      relayWarning,
+    };
+  }
+
+  /**
+   * Imports a member invite code into local SQLite and immediately probes the compute node.
+   * Works identically inside The Team desktop AND standalone The Team Compute client!
+   */
+  async importInviteCode(
+    code: string,
+    customName?: string,
+  ): Promise<{ node: ComputeNode; metrics: ComputeNodeMetrics }> {
+    const payload = decodeComputeInviteCode(code);
+    const existing = this.store.listComputeNodes().find(
+      (n) =>
+        n.role === 'member' &&
+        n.memberUserId === payload.userId &&
+        ((payload.directHost && n.directHost === payload.directHost && n.agentPort === payload.agentPort) ||
+          (payload.relay && n.relayHost === payload.relay.host && n.relayPort === payload.relay.relayPort)),
+    );
+
+    const saved = this.store.saveComputeNode({
+      id: existing?.id,
+      name: customName?.trim() || payload.nodeName,
+      connectionMode: payload.relay ? 'vps-relay' : 'direct',
+      vpsProfileId: null,
+      relayHost: payload.relay?.host,
+      relaySshPort: payload.relay?.sshPort,
+      tunnelUser: payload.relay?.tunnelUser || 'theteam-tunnel',
+      relayPort: payload.relay?.relayPort || 17921,
+      directHost: payload.directHost,
+      agentPort: payload.agentPort,
+      workRoot: payload.osHint === 'windows' ? `workspaces/u_${payload.userId}` : `workspaces/u_${payload.userId}`,
+      osHint: payload.osHint,
+      role: 'member',
+      memberUserId: payload.userId,
+      authToken: payload.token,
+      inlineRelayPrivateKey: payload.relay?.clientPrivateKey ?? '',
+    });
+
+    this.closeNodeTunnel(saved.id);
+    this.metricsCache.delete(saved.id);
+    const metrics = await this.getNodeMetrics(saved.id);
+    return { node: saved, metrics };
   }
 }

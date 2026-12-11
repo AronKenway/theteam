@@ -11,9 +11,12 @@
   "scripts": {
     "dev:core": "pnpm --filter @theteam/core dev",
     "dev:desktop": "pnpm --filter @theteam/desktop dev",
+    "dev:compute": "pnpm --filter @theteam/compute-client dev",
     "build": "pnpm -r build",
     "build:exe": "pnpm -r build && pnpm --filter @theteam/desktop tauri build --no-bundle",
     "build:installer": "pnpm -r build && pnpm --filter @theteam/desktop tauri build",
+    "build:compute-exe": "pnpm -r build && pnpm --filter @theteam/compute-client tauri build --no-bundle",
+    "build:compute-installer": "pnpm -r build && pnpm --filter @theteam/compute-client tauri build",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test"
   },

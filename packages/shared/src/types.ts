@@ -644,6 +644,10 @@ export interface ComputeNode {
   relayPort: number;
   /** Dedicated isolated nologin SSH user on VPS (never shares account with Claude CLI). */
   tunnelUser: string;
+  /** Optional standalone relay host (populated when imported via invite code without a VpsProfile). */
+  relayHost?: string;
+  /** Optional standalone relay SSH port (default 22). */
+  relaySshPort?: number;
   /** Optional direct LAN / Tailscale / public IP (auto-preferred when reachable). */
   directHost?: string;
   /** Port listened by compute-agent.py on the compute machine (default 47921). */
@@ -651,8 +655,13 @@ export interface ComputeNode {
   /** Sandboxed root directory on the compute machine (contains workspaces/ and datasets/). */
   workRoot: string;
   osHint: ComputeOsHint;
+  /** 'admin' for nodes deployed by this user, 'member' for nodes imported via an invite code. */
+  role?: 'admin' | 'member';
+  /** Scoped member userId granted by the compute server (for role === 'member'). */
+  memberUserId?: string;
   hasAuthToken: boolean;
   hasTunnelKey: boolean;
+  hasInlineRelayKey?: boolean;
   relayProvisionedAt?: string;
   createdAt: string;
   updatedAt: string;
@@ -665,12 +674,59 @@ export interface SaveComputeNodeInput {
   vpsProfileId?: string | null;
   relayPort?: number;
   tunnelUser?: string;
+  relayHost?: string;
+  relaySshPort?: number;
   directHost?: string;
   agentPort?: number;
   workRoot?: string;
   osHint?: ComputeOsHint;
+  role?: 'admin' | 'member';
+  memberUserId?: string;
   /** Optional custom bearer token; omitted = auto-generate 32-byte random hex (or keep existing on update). */
   authToken?: string;
+  /** Optional restricted permitopen-only SSH client key for standalone relay connections. */
+  inlineRelayPrivateKey?: string;
+}
+
+export interface ComputeMemberRecord {
+  userId: string;
+  label: string;
+  createdAt: string;
+  tokenPreview: string;
+  activeJobsCount: number;
+  totalJobsCount: number;
+}
+
+export interface ComputeInvitePayload {
+  v: 1;
+  nodeName: string;
+  osHint: ComputeOsHint;
+  connectionMode: ComputeConnectionMode;
+  directHost?: string;
+  agentPort: number;
+  userId: string;
+  label: string;
+  token: string;
+  relay?: {
+    host: string;
+    sshPort: number;
+    tunnelUser: string;
+    relayPort: number;
+    clientPrivateKey: string;
+  };
+}
+
+export interface ComputeInviteResult {
+  ok: boolean;
+  nodeId: string;
+  nodeName: string;
+  userId: string;
+  label: string;
+  rotated: boolean;
+  inviteCode: string;
+  connectionSummary: string;
+  includesRelay: boolean;
+  relayWarning?: string;
 }
 
 export interface ComputeGpuMetric {
@@ -689,6 +745,8 @@ export interface ComputeNodeMetrics {
   online: boolean;
   agentVersion?: string;
   bundledAgentVersion?: string;
+  role?: 'admin' | 'member';
+  userId?: string;
   route: 'local' | 'direct' | 'vps-relay' | 'offline';
   latencyMs?: number;
   hostname?: string;
@@ -707,6 +765,7 @@ export interface ComputeNodeMetrics {
     node?: string;
   };
   activeJobsCount: number;
+  myActiveJobsCount?: number;
   error?: string;
   checkedAt: string;
 }
@@ -727,6 +786,8 @@ export interface ComputeJobRecord {
   kind: ComputeJobKind;
   command: string;
   cwd: string;
+  owner?: string;
+  ownerLabel?: string;
   status: 'running' | 'completed' | 'failed' | 'killed';
   pid?: number;
   exitCode?: number | null;

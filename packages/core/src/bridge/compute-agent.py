@@ -22,6 +22,7 @@ import json
 import os
 import platform
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -37,7 +38,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-AGENT_VERSION = "1.1.2"
+AGENT_VERSION = "1.2.0"
+USER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
+ADMIN_IDENTITY: Dict[str, str] = {"userId": "admin", "role": "admin", "label": "管理员"}
 IS_WINDOWS = os.name == "nt"
 CREATE_NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
 CREATE_NEW_PROCESS_GROUP = 0x00000200 if IS_WINDOWS else 0
@@ -270,18 +273,190 @@ class ComputeAgentState:
         self.workspaces_dir = self.work_root / "workspaces"
         self.datasets_dir = self.work_root / "datasets"
         self.jobs_dir = self.work_root / "jobs"
+        self.users_path = self.work_root / "users.json"
         for d in (self.work_root, self.workspaces_dir, self.datasets_dir, self.jobs_dir):
             d.mkdir(parents=True, exist_ok=True)
 
         self.auth_token = auth_token
         self.cpu_sampler = CpuSampler()
         self._runtimes_cache: Tuple[float, Dict[str, str]] = (0.0, {})
+        self._users_lock = threading.Lock()
+        self._users: Dict[str, Dict[str, Any]] = {}
         self._jobs_lock = threading.Lock()
         self._jobs: Dict[str, Dict[str, Any]] = {}
         self._procs: Dict[str, subprocess.Popen[bytes]] = {}
         self._last_reconcile_ts: float = 0.0
         self._server: Optional[ThreadingHTTPServer] = None
+        self._load_users()
         self._load_persisted_jobs()
+
+    def _load_users(self) -> None:
+        if not self.users_path.is_file():
+            return
+        try:
+            raw = json.loads(self.users_path.read_text(encoding="utf-8"))
+            items = raw.get("users", []) if isinstance(raw, dict) else []
+            loaded: Dict[str, Dict[str, Any]] = {}
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                uid = str(item.get("userId") or "").strip().lower()
+                tok = str(item.get("token") or "").strip()
+                if not uid or not tok or uid == "admin" or not USER_ID_RE.match(uid):
+                    continue
+                loaded[uid] = {
+                    "userId": uid,
+                    "label": str(item.get("label") or uid).strip()[:64] or uid,
+                    "token": tok,
+                    "createdAt": str(item.get("createdAt") or utc_now_iso()),
+                }
+            with self._users_lock:
+                self._users = loaded
+        except Exception:
+            pass
+
+    def _persist_users_locked(self) -> None:
+        payload = {"version": 1, "users": list(self._users.values())}
+        tmp = self.users_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        if not IS_WINDOWS:
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+        os.replace(tmp, self.users_path)
+
+    def authenticate_token(self, provided: str) -> Optional[Dict[str, str]]:
+        tok = (provided or "").strip()
+        if not tok:
+            return None
+        if hmac.compare_digest(tok, self.auth_token):
+            return dict(ADMIN_IDENTITY)
+        with self._users_lock:
+            candidates = list(self._users.values())
+        for user in candidates:
+            if hmac.compare_digest(tok, str(user.get("token") or "")):
+                return {
+                    "userId": str(user["userId"]),
+                    "role": "member",
+                    "label": str(user.get("label") or user["userId"]),
+                }
+        return None
+
+    def list_users(self) -> List[Dict[str, Any]]:
+        self._reconcile_adopted_jobs()
+        with self._jobs_lock:
+            running_by_owner: Dict[str, int] = {}
+            total_by_owner: Dict[str, int] = {}
+            for meta in self._jobs.values():
+                owner = str(meta.get("owner") or "admin")
+                total_by_owner[owner] = total_by_owner.get(owner, 0) + 1
+                if meta.get("status") == "running":
+                    running_by_owner[owner] = running_by_owner.get(owner, 0) + 1
+        with self._users_lock:
+            items = list(self._users.values())
+        out: List[Dict[str, Any]] = []
+        for u in items:
+            uid = str(u["userId"])
+            tok = str(u.get("token") or "")
+            out.append(
+                {
+                    "userId": uid,
+                    "label": str(u.get("label") or uid),
+                    "createdAt": str(u.get("createdAt") or ""),
+                    "tokenPreview": f"{tok[:6]}...{tok[-4:]}" if len(tok) >= 12 else "******",
+                    "activeJobsCount": running_by_owner.get(uid, 0),
+                    "totalJobsCount": total_by_owner.get(uid, 0),
+                }
+            )
+        out.sort(key=lambda x: x.get("createdAt", ""), reverse=True)
+        return out
+
+    def create_or_rotate_user(self, user_id: str, label: Optional[str] = None, rotate: bool = False) -> Dict[str, Any]:
+        uid = str(user_id or "").strip().lower()
+        if not uid or uid == "admin" or not USER_ID_RE.match(uid):
+            raise ValueError("成员 ID 需为 2~32 位小写字母、数字、下划线或连字符，且不能为 admin")
+        clean_label = str(label or uid).strip()[:64] or uid
+        new_token = secrets.token_hex(24)
+        now = utc_now_iso()
+        with self._users_lock:
+            existing = self._users.get(uid)
+            if existing and not rotate:
+                raise ValueError(f"成员 {uid} 已存在；如需重置其邀请码与密钥，请启用 rotate=true。")
+            record = {
+                "userId": uid,
+                "label": clean_label,
+                "token": new_token,
+                "createdAt": existing["createdAt"] if existing else now,
+                "rotatedAt": now if existing else None,
+            }
+            self._users[uid] = record
+            self._persist_users_locked()
+        return {
+            "ok": True,
+            "user": {
+                "userId": uid,
+                "label": clean_label,
+                "createdAt": record["createdAt"],
+                "tokenPreview": f"{new_token[:6]}...{new_token[-4:]}",
+            },
+            "token": new_token,
+            "rotated": bool(existing),
+        }
+
+    def revoke_user(self, user_id: str) -> Dict[str, Any]:
+        uid = str(user_id or "").strip().lower()
+        if not uid or uid == "admin":
+            raise ValueError("无效的成员 ID")
+        with self._users_lock:
+            removed = self._users.pop(uid, None)
+            if removed is None:
+                raise KeyError(f"User not found: {uid}")
+            self._persist_users_locked()
+        return {"ok": True, "revokedUserId": uid}
+
+    def _member_workspace_root(self, user_id: str) -> Path:
+        root = self.safe_resolve(f"u_{user_id}", must_stay_under=self.workspaces_dir)
+        root.mkdir(parents=True, exist_ok=True)
+        return root
+
+    def resolve_scoped_subdir(self, subdir: Optional[str], auth: Optional[Dict[str, str]], require_workspaces: bool = False) -> Path:
+        identity = auth or ADMIN_IDENTITY
+        rel = (subdir or "workspaces/default").replace("\\", "/").strip().lstrip("/")
+        if identity.get("role") != "admin":
+            uid = str(identity.get("userId") or "")
+            if not uid or not USER_ID_RE.match(uid):
+                raise PermissionError("Invalid member identity")
+            member_root = self._member_workspace_root(uid)
+            stripped = rel
+            if stripped.startswith("workspaces/"):
+                stripped = stripped[len("workspaces/"):]
+            elif stripped == "workspaces":
+                stripped = ""
+            user_prefix = f"u_{uid}/"
+            if stripped.startswith(user_prefix):
+                stripped = stripped[len(user_prefix):]
+            stripped = stripped.strip("/") or "default"
+            return self.safe_resolve(stripped, must_stay_under=member_root)
+
+        if require_workspaces:
+            if not rel.startswith("workspaces/"):
+                rel = f"workspaces/{rel}"
+            base = self.safe_resolve(rel)
+            try:
+                base.relative_to(self.workspaces_dir.resolve())
+            except ValueError as exc:
+                raise ValueError(f"Push subdir must stay under workspaces/: {subdir}") from exc
+            return base
+        return self.safe_resolve(rel or "workspaces/default")
+
+    def _assert_job_access(self, meta: Dict[str, Any], auth: Optional[Dict[str, str]]) -> None:
+        identity = auth or ADMIN_IDENTITY
+        if identity.get("role") == "admin":
+            return
+        owner = str(meta.get("owner") or "admin")
+        if owner != str(identity.get("userId") or ""):
+            raise PermissionError("Forbidden: cannot access another user's compute job")
 
     def get_runtimes(self) -> Dict[str, str]:
         now = time.time()
@@ -402,24 +577,42 @@ class ComputeAgentState:
                         return
             threading.Thread(target=adopted_watcher, daemon=True).start()
 
-    def list_jobs(self) -> List[Dict[str, Any]]:
+    def list_jobs(self, auth: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
         self._reconcile_adopted_jobs()
+        identity = auth or ADMIN_IDENTITY
+        is_admin = identity.get("role") == "admin"
+        uid = str(identity.get("userId") or "admin")
         with self._jobs_lock:
-            items = list(self._jobs.values())
+            items = [
+                dict(m)
+                for m in self._jobs.values()
+                if is_admin or str(m.get("owner") or "admin") == uid
+            ]
         items.sort(key=lambda x: x.get("startedAt", ""), reverse=True)
         return items[:50]
 
-    def active_jobs_count(self) -> int:
+    def active_jobs_count(self, owner: Optional[str] = None) -> int:
         self._reconcile_adopted_jobs()
         with self._jobs_lock:
-            return sum(1 for j in self._jobs.values() if j.get("status") == "running")
+            if owner is None:
+                return sum(1 for j in self._jobs.values() if j.get("status") == "running")
+            return sum(
+                1
+                for j in self._jobs.values()
+                if j.get("status") == "running" and str(j.get("owner") or "admin") == owner
+            )
 
-    def get_metrics(self) -> Dict[str, Any]:
+    def get_metrics(self, auth: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+        identity = auth or ADMIN_IDENTITY
         used_mb, total_mb = get_memory_mb()
         usage = shutil.disk_usage(self.work_root)
+        uid = str(identity.get("userId") or "admin")
+        role = str(identity.get("role") or "admin")
         return {
             "online": True,
             "agentVersion": AGENT_VERSION,
+            "role": role,
+            "userId": uid,
             "hostname": socket.gethostname(),
             "platform": f"{platform.system()} {platform.release()} ({platform.machine()})",
             "cpuCores": os.cpu_count() or 0,
@@ -428,10 +621,11 @@ class ComputeAgentState:
             "memoryTotalMB": total_mb,
             "diskFreeGB": round(usage.free / (1024 ** 3), 1),
             "diskTotalGB": round(usage.total / (1024 ** 3), 1),
-            "workRoot": str(self.work_root),
+            "workRoot": str(self.work_root if role == "admin" else self._member_workspace_root(uid)),
             "gpus": query_nvidia_gpus(),
             "runtimes": self.get_runtimes(),
             "activeJobsCount": self.active_jobs_count(),
+            "myActiveJobsCount": self.active_jobs_count(owner=uid),
             "checkedAt": utc_now_iso(),
         }
 
@@ -442,13 +636,14 @@ class ComputeAgentState:
         label: Optional[str] = None,
         subdir: Optional[str] = None,
         extra_env: Optional[Dict[str, str]] = None,
+        auth: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
+        identity = auth or ADMIN_IDENTITY
         cmd_text = (command or "").strip()
         if not cmd_text:
             raise ValueError("command is required")
         norm_kind = kind if kind in ("matlab", "python", "shell") else "shell"
-        rel_cwd = (subdir or "workspaces/default").strip() or "workspaces/default"
-        cwd_path = self.safe_resolve(rel_cwd)
+        cwd_path = self.resolve_scoped_subdir(subdir, identity)
         cwd_path.mkdir(parents=True, exist_ok=True)
 
         job_id = uuid.uuid4().hex[:12]
@@ -487,6 +682,7 @@ class ComputeAgentState:
         env["THETEAM_WORK_ROOT"] = str(self.work_root)
         env["THETEAM_DATASETS_DIR"] = str(self.datasets_dir)
         env["THETEAM_JOB_ID"] = job_id
+        env["THETEAM_USER_ID"] = str(identity.get("userId") or "admin")
         if extra_env:
             for k, v in extra_env.items():
                 if isinstance(k, str) and isinstance(v, str):
@@ -528,6 +724,8 @@ class ComputeAgentState:
             "kind": norm_kind,
             "command": cmd_text,
             "cwd": str(cwd_path),
+            "owner": str(identity.get("userId") or "admin"),
+            "ownerLabel": str(identity.get("label") or identity.get("userId") or "admin"),
             "status": "running",
             "pid": proc.pid,
             "exitCode": None,
@@ -566,12 +764,19 @@ class ComputeAgentState:
         threading.Thread(target=waiter, daemon=True).start()
         return dict(meta)
 
-    def read_job_logs(self, job_id: str, offset: int = 0, limit: int = 65536) -> Dict[str, Any]:
+    def read_job_logs(
+        self,
+        job_id: str,
+        offset: int = 0,
+        limit: int = 65536,
+        auth: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
         self._reconcile_adopted_jobs()
         with self._jobs_lock:
             meta = self._jobs.get(job_id)
             if not meta:
                 raise KeyError(f"Job not found: {job_id}")
+            self._assert_job_access(meta, auth)
             meta_copy = dict(meta)
 
         lp = self._log_path(job_id)
@@ -599,11 +804,12 @@ class ComputeAgentState:
             "truncated": (safe_offset + len(chunk)) < file_size,
         }
 
-    def kill_job(self, job_id: str) -> Dict[str, Any]:
+    def kill_job(self, job_id: str, auth: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
         with self._jobs_lock:
             meta = self._jobs.get(job_id)
             if not meta:
                 raise KeyError(f"Job not found: {job_id}")
+            self._assert_job_access(meta, auth)
             pid = int(meta.get("pid") or 0)
             proc = self._procs.get(job_id)
             meta["status"] = "killed"
@@ -635,7 +841,7 @@ class ComputeAgentState:
         except Exception:
             pass
 
-    def delete_job(self, job_id: str) -> Dict[str, Any]:
+    def delete_job(self, job_id: str, auth: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
         clean_id = str(job_id or "").strip()
         if not clean_id or "/" in clean_id or "\\" in clean_id or clean_id in (".", ".."):
             raise ValueError(f"Invalid job id: {job_id}")
@@ -644,6 +850,7 @@ class ComputeAgentState:
             meta = self._jobs.get(clean_id)
             if not meta:
                 raise KeyError(f"Job not found: {clean_id}")
+            self._assert_job_access(meta, auth)
             if meta.get("status") == "running":
                 raise ValueError("运行中的任务不能直接删除，请先终止任务后再删除。")
             self._jobs.pop(clean_id, None)
@@ -655,8 +862,12 @@ class ComputeAgentState:
         self,
         statuses: Optional[List[str]] = None,
         job_ids: Optional[List[str]] = None,
+        auth: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         self._reconcile_adopted_jobs(force=True)
+        identity = auth or ADMIN_IDENTITY
+        is_admin = identity.get("role") == "admin"
+        uid = str(identity.get("userId") or "admin")
         allowed_statuses = {"failed", "killed", "completed"}
         target_statuses = (
             {str(s).strip().lower() for s in statuses if str(s).strip().lower() in allowed_statuses}
@@ -670,6 +881,8 @@ class ComputeAgentState:
         deleted: List[str] = []
         with self._jobs_lock:
             for jid, meta in list(self._jobs.items()):
+                if not is_admin and str(meta.get("owner") or "admin") != uid:
+                    continue
                 status = str(meta.get("status") or "").lower()
                 if status == "running":
                     continue
@@ -682,8 +895,8 @@ class ComputeAgentState:
             self._remove_job_dir(jid)
         return {"ok": True, "deletedIds": deleted, "deletedCount": len(deleted)}
 
-    def manifest(self, subdir: str) -> Dict[str, Any]:
-        base = self.safe_resolve(subdir or "workspaces/default")
+    def manifest(self, subdir: str, auth: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+        base = self.resolve_scoped_subdir(subdir, auth)
         files: Dict[str, Dict[str, Any]] = {}
         if base.exists():
             for p in base.rglob("*"):
@@ -701,15 +914,8 @@ class ComputeAgentState:
                 files[rel] = {"size": st.st_size, "mtime": int(st.st_mtime), "sha256": h.hexdigest()}
         return {"subdir": subdir, "root": str(base), "files": files}
 
-    def push_files(self, subdir: str, files: List[Dict[str, Any]]) -> Dict[str, Any]:
-        rel_sub = (subdir or "workspaces/default").replace("\\", "/").lstrip("/")
-        if not rel_sub.startswith("workspaces/"):
-            rel_sub = f"workspaces/{rel_sub}"
-        base = self.safe_resolve(rel_sub)
-        try:
-            base.relative_to(self.workspaces_dir.resolve())
-        except ValueError as exc:
-            raise ValueError(f"Push subdir must stay under workspaces/: {subdir}") from exc
+    def push_files(self, subdir: str, files: List[Dict[str, Any]], auth: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+        base = self.resolve_scoped_subdir(subdir, auth, require_workspaces=True)
         base.mkdir(parents=True, exist_ok=True)
         written: List[str] = []
         total_bytes = 0
@@ -790,8 +996,14 @@ class ComputeAgentState:
             "restarting": True,
         }
 
-    def pull_files(self, subdir: str, paths: List[str], max_bytes_per_file: int = 25 * 1024 * 1024) -> Dict[str, Any]:
-        base = self.safe_resolve(subdir or "workspaces/default")
+    def pull_files(
+        self,
+        subdir: str,
+        paths: List[str],
+        max_bytes_per_file: int = 25 * 1024 * 1024,
+        auth: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        base = self.resolve_scoped_subdir(subdir, auth)
         results: List[Dict[str, Any]] = []
         for rel in paths:
             clean = str(rel or "").strip()
@@ -837,14 +1049,21 @@ def make_handler(state: ComputeAgentState):
             self.end_headers()
             self.wfile.write(body)
 
-        def _check_auth(self) -> bool:
+        def _check_auth(self) -> Optional[Dict[str, str]]:
             header = self.headers.get("Authorization", "")
             if not header.startswith("Bearer "):
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
-                return False
+                return None
             provided = header[7:].strip()
-            if not hmac.compare_digest(provided, state.auth_token):
+            identity = state.authenticate_token(provided)
+            if not identity:
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid token"})
+                return None
+            return identity
+
+        def _require_admin(self, identity: Dict[str, str]) -> bool:
+            if identity.get("role") != "admin":
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Admin privileges required"})
                 return False
             return True
 
@@ -857,7 +1076,8 @@ def make_handler(state: ComputeAgentState):
             return parsed if isinstance(parsed, dict) else {}
 
         def do_GET(self) -> None:
-            if not self._check_auth():
+            identity = self._check_auth()
+            if not identity:
                 return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
@@ -866,14 +1086,25 @@ def make_handler(state: ComputeAgentState):
                 if path == "/health":
                     self._send_json(
                         HTTPStatus.OK,
-                        {"ok": True, "agentVersion": AGENT_VERSION, "hostname": socket.gethostname()},
+                        {
+                            "ok": True,
+                            "agentVersion": AGENT_VERSION,
+                            "hostname": socket.gethostname(),
+                            "role": identity["role"],
+                            "userId": identity["userId"],
+                        },
                     )
                     return
                 if path == "/metrics":
-                    self._send_json(HTTPStatus.OK, state.get_metrics())
+                    self._send_json(HTTPStatus.OK, state.get_metrics(auth=identity))
                     return
                 if path == "/jobs":
-                    self._send_json(HTTPStatus.OK, {"jobs": state.list_jobs()})
+                    self._send_json(HTTPStatus.OK, {"jobs": state.list_jobs(auth=identity)})
+                    return
+                if path == "/users":
+                    if not self._require_admin(identity):
+                        return
+                    self._send_json(HTTPStatus.OK, {"users": state.list_users()})
                     return
                 if path.startswith("/jobs/") and path.endswith("/logs"):
                     parts = path.split("/")
@@ -881,16 +1112,22 @@ def make_handler(state: ComputeAgentState):
                         job_id = parts[2]
                         offset = int(qs.get("offset", ["0"])[0])
                         limit = int(qs.get("limit", ["65536"])[0])
-                        self._send_json(HTTPStatus.OK, state.read_job_logs(job_id, offset=offset, limit=limit))
+                        self._send_json(
+                            HTTPStatus.OK,
+                            state.read_job_logs(job_id, offset=offset, limit=limit, auth=identity),
+                        )
                         return
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+            except PermissionError as exc:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
             except KeyError as exc:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
             except Exception as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
 
         def do_POST(self) -> None:
-            if not self._check_auth():
+            identity = self._check_auth()
+            if not identity:
                 return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
@@ -903,35 +1140,41 @@ def make_handler(state: ComputeAgentState):
                         label=body.get("label"),
                         subdir=body.get("subdir"),
                         extra_env=body.get("env") if isinstance(body.get("env"), dict) else None,
+                        auth=identity,
                     )
                     self._send_json(HTTPStatus.CREATED, {"job": job})
                     return
                 if path.startswith("/jobs/") and path.endswith("/kill"):
                     parts = path.split("/")
                     if len(parts) == 4:
-                        job = state.kill_job(parts[2])
+                        job = state.kill_job(parts[2], auth=identity)
                         self._send_json(HTTPStatus.OK, {"job": job})
                         return
                 if path == "/jobs/cleanup":
                     res = state.cleanup_jobs(
                         statuses=body.get("statuses") if isinstance(body.get("statuses"), list) else None,
                         job_ids=body.get("jobIds") if isinstance(body.get("jobIds"), list) else None,
+                        auth=identity,
                     )
                     self._send_json(HTTPStatus.OK, res)
                     return
                 if path.startswith("/jobs/") and path.endswith("/delete"):
                     parts = path.split("/")
                     if len(parts) == 4:
-                        res = state.delete_job(parts[2])
+                        res = state.delete_job(parts[2], auth=identity)
                         self._send_json(HTTPStatus.OK, res)
                         return
                 if path == "/sync/manifest":
-                    self._send_json(HTTPStatus.OK, state.manifest(str(body.get("subdir") or "workspaces/default")))
+                    self._send_json(
+                        HTTPStatus.OK,
+                        state.manifest(str(body.get("subdir") or "workspaces/default"), auth=identity),
+                    )
                     return
                 if path == "/sync/push":
                     res = state.push_files(
                         str(body.get("subdir") or "workspaces/default"),
                         body.get("files") if isinstance(body.get("files"), list) else [],
+                        auth=identity,
                     )
                     self._send_json(HTTPStatus.OK, res)
                     return
@@ -939,10 +1182,31 @@ def make_handler(state: ComputeAgentState):
                     res = state.pull_files(
                         str(body.get("subdir") or "workspaces/default"),
                         body.get("paths") if isinstance(body.get("paths"), list) else [],
+                        auth=identity,
                     )
                     self._send_json(HTTPStatus.OK, res)
                     return
+                if path == "/users":
+                    if not self._require_admin(identity):
+                        return
+                    res = state.create_or_rotate_user(
+                        user_id=str(body.get("userId") or ""),
+                        label=body.get("label"),
+                        rotate=bool(body.get("rotate")),
+                    )
+                    self._send_json(HTTPStatus.CREATED, res)
+                    return
+                if path.startswith("/users/") and path.endswith("/revoke"):
+                    if not self._require_admin(identity):
+                        return
+                    parts = path.split("/")
+                    if len(parts) == 4:
+                        res = state.revoke_user(urllib.parse.unquote(parts[2]))
+                        self._send_json(HTTPStatus.OK, res)
+                        return
                 if path == "/agent/upgrade":
+                    if not self._require_admin(identity):
+                        return
                     res = state.upgrade_self(
                         str(body.get("sourceBase64") or ""),
                         str(body.get("sha256") or ""),
@@ -950,23 +1214,34 @@ def make_handler(state: ComputeAgentState):
                     self._send_json(HTTPStatus.OK, res)
                     return
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+            except PermissionError as exc:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
             except KeyError as exc:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
             except Exception as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
 
         def do_DELETE(self) -> None:
-            if not self._check_auth():
+            identity = self._check_auth()
+            if not identity:
                 return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
             try:
                 parts = path.split("/")
                 if len(parts) == 3 and parts[1] == "jobs" and parts[2]:
-                    res = state.delete_job(parts[2])
+                    res = state.delete_job(parts[2], auth=identity)
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+                if len(parts) == 3 and parts[1] == "users" and parts[2]:
+                    if not self._require_admin(identity):
+                        return
+                    res = state.revoke_user(urllib.parse.unquote(parts[2]))
                     self._send_json(HTTPStatus.OK, res)
                     return
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+            except PermissionError as exc:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
             except KeyError as exc:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
             except Exception as exc:

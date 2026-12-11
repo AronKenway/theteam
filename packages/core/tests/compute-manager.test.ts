@@ -4,7 +4,14 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { ComputeManager, buildVpsRelayProvisionScript, decodeMixedBuffer } from '../src/bridge/compute-manager.js';
+import {
+  ComputeManager,
+  buildVpsRelayClientKeyProvisionScript,
+  buildVpsRelayProvisionScript,
+  decodeComputeInviteCode,
+  decodeMixedBuffer,
+  getBundledComputeAgentVersion,
+} from '../src/bridge/compute-manager.js';
 import { killProcessTree } from '../src/process-utils.js';
 import { HarnessStore } from '../src/storage/workspace-store.js';
 
@@ -28,7 +35,11 @@ describe('ComputeManager & Python Compute Agent', () => {
 
   afterEach(() => {
     for (const d of tempDirs.splice(0)) {
-      fs.rmSync(d, { recursive: true, force: true });
+      try {
+        fs.rmSync(d, { recursive: true, force: true });
+      } catch {
+        // ignore transient Windows file lock
+      }
     }
   });
 
@@ -378,7 +389,7 @@ describe('ComputeManager & Python Compute Agent', () => {
       const beforeMetrics = await mgr.getNodeMetrics(node.id);
       expect(beforeMetrics.online).toBe(true);
       expect(beforeMetrics.agentVersion).toBe('1.0.0');
-      expect(beforeMetrics.bundledAgentVersion).toBe('1.1.2');
+      expect(beforeMetrics.bundledAgentVersion).toBe(getBundledComputeAgentVersion());
 
       // Launch a detached 4-second job BEFORE hot-upgrade and verify it survives the agent swap!
       const longJob = await mgr.runNodeJob(node.id, {
@@ -394,11 +405,11 @@ describe('ComputeManager & Python Compute Agent', () => {
       expect(up.ok).toBe(true);
       expect(up.method).toBe('legacy-bootstrap');
       expect(up.previousVersion).toBe('1.0.0');
-      expect(up.currentVersion).toBe('1.1.2');
+      expect(up.currentVersion).toBe(getBundledComputeAgentVersion());
 
       const afterMetrics = await mgr.getNodeMetrics(node.id);
       expect(afterMetrics.online).toBe(true);
-      expect(afterMetrics.agentVersion).toBe('1.1.2');
+      expect(afterMetrics.agentVersion).toBe(getBundledComputeAgentVersion());
 
       // Wait for the adopted survivor job to finish cleanly and check its output!
       let finalStatus = 'running';
@@ -418,11 +429,11 @@ describe('ComputeManager & Python Compute Agent', () => {
       expect(second.ok).toBe(true);
       expect(second.method).toBe('already-latest');
 
-      // Force native hot-upgrade (v1.1.2 -> v1.1.2) to verify native POST /agent/upgrade path too!
+      // Force native hot-upgrade to verify native POST /agent/upgrade path too!
       const nativeRes = await mgr.upgradeNodeAgent(node.id, true);
       expect(nativeRes.ok).toBe(true);
       expect(nativeRes.method).toBe('native');
-      expect(nativeRes.currentVersion).toBe('1.1.2');
+      expect(nativeRes.currentVersion).toBe(getBundledComputeAgentVersion());
 
       // Cleanly terminate the respawned temp agent via a tiny self-exit job so no test process lingers
       try {
@@ -454,6 +465,157 @@ describe('ComputeManager & Python Compute Agent', () => {
       }
       mgr.closeAll();
       store.close();
+    }
+  }, 30_000);
+
+  it('enforces multi-user token isolation, workspace jailing, invite codes, and instant revocation on live agent', async () => {
+    const adminDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'theteam-multi-admin-'));
+    const aliceDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'theteam-multi-alice-'));
+    const workRoot = path.join(adminDataDir, 'workroot');
+    tempDirs.push(adminDataDir, aliceDataDir);
+
+    const clientRelayScript = buildVpsRelayClientKeyProvisionScript({
+      tunnelUser: 'theteam-tunnel',
+      relayPort: 17921,
+      nodeId: 'node-1',
+    });
+    expect(clientRelayScript).toContain('permitopen="127.0.0.1:17921"');
+    expect(clientRelayScript).toContain('no-pty');
+    expect(clientRelayScript).not.toContain('permitlisten');
+    expect(clientRelayScript).not.toContain('claudeweb');
+
+    const adminStore = new HarnessStore(adminDataDir);
+    const adminMgr = new ComputeManager(adminStore);
+    const aliceStore = new HarnessStore(aliceDataDir);
+    const aliceMgr = new ComputeManager(aliceStore);
+
+    const port = await getFreePort();
+    const adminToken = 'admin-secret-token-abcdef0123456789';
+    const adminNode = adminStore.saveComputeNode({
+      name: 'Lab Shared A4000',
+      connectionMode: 'direct',
+      directHost: '127.0.0.1',
+      agentPort: port,
+      workRoot,
+      osHint: process.platform === 'win32' ? 'windows' : 'linux',
+      authToken: adminToken,
+    });
+
+    const agentPath = path.resolve(__dirname, '../src/bridge/compute-agent.py');
+    const pythonBin = process.platform === 'win32' ? 'python' : 'python3';
+    const child = spawn(
+      pythonBin,
+      ['-u', agentPath, '--host', '127.0.0.1', '--port', String(port), '--work-root', workRoot, '--token', adminToken],
+      { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
+    );
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('agent startup timeout')), 10_000);
+        let buf = '';
+        child.stdout?.on('data', (d: Buffer) => {
+          buf += d.toString('utf8');
+          if (buf.includes('"ready": true')) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+        child.once('exit', (code) => {
+          clearTimeout(timer);
+          reject(new Error(`agent exited early: ${code}`));
+        });
+      });
+
+      // 1. Admin issues a scoped invite code for Alice (never contains admin token!)
+      const invite = await adminMgr.createMemberInvite(adminNode.id, {
+        userId: 'alice',
+        label: 'Alice 同门',
+      });
+      expect(invite.ok).toBe(true);
+      expect(invite.inviteCode.startsWith('theteam-compute://v1/')).toBe(true);
+      const decoded = decodeComputeInviteCode(invite.inviteCode);
+      expect(decoded.userId).toBe('alice');
+      expect(decoded.token).not.toBe(adminToken);
+
+      // 2. Alice imports invite code into her own standalone store & connects
+      const imported = await aliceMgr.importInviteCode(invite.inviteCode);
+      expect(imported.node.role).toBe('member');
+      expect(imported.node.memberUserId).toBe('alice');
+      expect(imported.metrics.online).toBe(true);
+      expect(imported.metrics.role).toBe('member');
+      expect(imported.metrics.userId).toBe('alice');
+
+      // 3. Both Admin and Alice sync files to the SAME subdir name — must be strictly jailed!
+      const adminWs = path.join(adminDataDir, 'ws-admin');
+      const aliceWs = path.join(aliceDataDir, 'ws-alice');
+      fs.mkdirSync(adminWs, { recursive: true });
+      fs.mkdirSync(aliceWs, { recursive: true });
+      fs.writeFileSync(path.join(adminWs, 'who.txt'), 'ADMIN_DATA', 'utf8');
+      fs.writeFileSync(path.join(aliceWs, 'who.txt'), 'ALICE_DATA', 'utf8');
+
+      await adminMgr.pushWorkspaceToNode(adminNode.id, adminWs, 'workspaces/shared-proj');
+      await aliceMgr.pushWorkspaceToNode(imported.node.id, aliceWs, 'workspaces/shared-proj');
+
+      expect(fs.readFileSync(path.join(workRoot, 'workspaces', 'shared-proj', 'who.txt'), 'utf8')).toBe('ADMIN_DATA');
+      expect(
+        fs.readFileSync(path.join(workRoot, 'workspaces', 'u_alice', 'shared-proj', 'who.txt'), 'utf8'),
+      ).toBe('ALICE_DATA');
+
+      // 4. Admin runs a job, Alice runs a job — Alice MUST NOT see/read/kill Admin's job!
+      const adminJob = await adminMgr.runNodeJob(adminNode.id, {
+        kind: 'python',
+        command: 'print("ADMIN_SECRET_JOB_OUTPUT")',
+        label: 'Admin Private Job',
+        subdir: 'workspaces/shared-proj',
+      });
+      const aliceJob = await aliceMgr.runNodeJob(imported.node.id, {
+        kind: 'python',
+        command: 'import os; print("ALICE_JOB", os.environ.get("THETEAM_USER_ID"))',
+        label: 'Alice Own Job',
+        subdir: 'workspaces/shared-proj',
+      });
+
+      // Wait briefly for both to complete
+      for (let i = 0; i < 30; i++) {
+        const [al, adm] = await Promise.all([
+          aliceMgr.getNodeJobLogs(imported.node.id, aliceJob.id, 0),
+          adminMgr.getNodeJobLogs(adminNode.id, adminJob.id, 0),
+        ]);
+        if (al.job.status === 'completed' && adm.job.status === 'completed') break;
+        await new Promise((r) => setTimeout(r, 150));
+      }
+
+      const aliceJobs = await aliceMgr.listNodeJobs(imported.node.id);
+      expect(aliceJobs.map((j) => j.id)).toContain(aliceJob.id);
+      expect(aliceJobs.map((j) => j.id)).not.toContain(adminJob.id);
+
+      await expect(aliceMgr.getNodeJobLogs(imported.node.id, adminJob.id, 0)).rejects.toThrow(/Forbidden/i);
+      await expect(aliceMgr.killNodeJob(imported.node.id, adminJob.id)).rejects.toThrow(/Forbidden/i);
+      await expect(aliceMgr.deleteNodeJob(imported.node.id, adminJob.id)).rejects.toThrow(/Forbidden/i);
+      await expect(aliceMgr.listNodeUsers(imported.node.id)).rejects.toThrow(/Admin/i);
+
+      // Admin sees BOTH jobs and sees owner="alice"
+      const adminJobs = await adminMgr.listNodeJobs(adminNode.id);
+      const seenAliceJob = adminJobs.find((j) => j.id === aliceJob.id);
+      expect(seenAliceJob?.owner).toBe('alice');
+
+      // 5. Admin lists users and revokes Alice — Alice's token immediately fails!
+      const usersBefore = await adminMgr.listNodeUsers(adminNode.id);
+      expect(usersBefore.some((u) => u.userId === 'alice')).toBe(true);
+
+      await adminMgr.revokeNodeUser(adminNode.id, 'alice');
+      const usersAfter = await adminMgr.listNodeUsers(adminNode.id);
+      expect(usersAfter.some((u) => u.userId === 'alice')).toBe(false);
+
+      const revokedMetrics = await aliceMgr.getNodeMetrics(imported.node.id);
+      expect(revokedMetrics.online).toBe(false);
+      expect(revokedMetrics.error).toContain('401');
+    } finally {
+      killProcessTree(child);
+      adminMgr.closeAll();
+      aliceMgr.closeAll();
+      adminStore.close();
+      aliceStore.close();
     }
   }, 30_000);
 });

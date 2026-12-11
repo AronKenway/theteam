@@ -6,6 +6,7 @@ import {
   Cpu,
   Download,
   HardDrive,
+  KeyRound,
   Laptop,
   Loader2,
   Pencil,
@@ -17,6 +18,8 @@ import {
   Square,
   Terminal,
   Trash2,
+  UserPlus,
+  Users,
   Wifi,
   WifiOff,
   X,
@@ -24,8 +27,10 @@ import {
 import type {
   ComputeConnectionMode,
   ComputeDeployBundle,
+  ComputeInviteResult,
   ComputeJobKind,
   ComputeJobRecord,
+  ComputeMemberRecord,
   ComputeNode,
   ComputeNodeMetrics,
   ComputeOsHint,
@@ -52,7 +57,7 @@ interface ComputeNodesModalProps {
   activeWorkspaceRoot?: string;
 }
 
-type NodeDetailTab = 'status' | 'deploy' | 'jobs';
+type NodeDetailTab = 'status' | 'deploy' | 'jobs' | 'members';
 
 interface NodeFormState {
   id?: string;
@@ -141,6 +146,25 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
   } | null>(null);
   const [upgradingAgent, setUpgradingAgent] = useState(false);
   const [upgradeNotice, setUpgradeNotice] = useState<{ ok: boolean; text: string } | null>(null);
+
+  // Invite import view state
+  const [inviteImportOpen, setInviteImportOpen] = useState(false);
+  const [inviteCodeInput, setInviteCodeInput] = useState('');
+  const [inviteCustomName, setInviteCustomName] = useState('');
+  const [importingInvite, setImportingInvite] = useState(false);
+  const [inviteImportErr, setInviteImportErr] = useState<string | null>(null);
+
+  // Admin member management state
+  const [members, setMembers] = useState<ComputeMemberRecord[]>([]);
+  const [loadingMembers, setLoadingMembers] = useState(false);
+  const [membersErr, setMembersErr] = useState<string | null>(null);
+  const [newMemberUserId, setNewMemberUserId] = useState('');
+  const [newMemberLabel, setNewMemberLabel] = useState('');
+  const [inviteDirectOnly, setInviteDirectOnly] = useState(false);
+  const [issuingInvite, setIssuingInvite] = useState(false);
+  const [latestInvite, setLatestInvite] = useState<ComputeInviteResult | null>(null);
+  const [copiedInvite, setCopiedInvite] = useState(false);
+  const [revokingUserId, setRevokingUserId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!jobContextMenu) return;
@@ -331,6 +355,101 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
     }
   }, [open, activeTargetId, detailTab, refreshJobs]);
 
+  const refreshMembers = useCallback(async (nodeId: string) => {
+    setLoadingMembers(true);
+    setMembersErr(null);
+    try {
+      const { users } = await daemonApi.listComputeNodeUsers(nodeId);
+      setMembers(users);
+    } catch (err) {
+      setMembers([]);
+      setMembersErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingMembers(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (open && selectedNode && selectedNode.role !== 'member' && detailTab === 'members') {
+      void refreshMembers(selectedNode.id);
+    }
+  }, [open, selectedNode, detailTab, refreshMembers]);
+
+  const handleIssueMemberInvite = async (opts?: { userId?: string; label?: string; rotate?: boolean }) => {
+    if (!selectedNode || issuingInvite) return;
+    const uid = (opts?.userId ?? newMemberUserId).trim().toLowerCase();
+    if (!uid) {
+      setMembersErr('请填写成员 ID（例如 alice、edward，2~32 位小写字母/数字）');
+      return;
+    }
+    setIssuingInvite(true);
+    setMembersErr(null);
+    try {
+      const { invite } = await daemonApi.createComputeMemberInvite(selectedNode.id, {
+        userId: uid,
+        label: (opts?.label ?? newMemberLabel).trim() || uid,
+        rotate: Boolean(opts?.rotate),
+        preferDirectOnly: inviteDirectOnly,
+      });
+      setLatestInvite(invite);
+      if (!opts?.rotate) {
+        setNewMemberUserId('');
+        setNewMemberLabel('');
+      }
+      await refreshMembers(selectedNode.id);
+    } catch (err) {
+      setMembersErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIssuingInvite(false);
+    }
+  };
+
+  const handleRevokeMember = async (userId: string) => {
+    if (!selectedNode || revokingUserId) return;
+    if (!window.confirm(`确定立即吊销成员「${userId}」的算力访问权限吗？对方将立即无法连接（不会删除其历史工作区文件）。`)) {
+      return;
+    }
+    setRevokingUserId(userId);
+    setMembersErr(null);
+    try {
+      await daemonApi.revokeComputeNodeUser(selectedNode.id, userId);
+      if (latestInvite?.userId === userId) setLatestInvite(null);
+      await refreshMembers(selectedNode.id);
+    } catch (err) {
+      setMembersErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRevokingUserId(null);
+    }
+  };
+
+  const handleImportInviteSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!inviteCodeInput.trim() || importingInvite) return;
+    setImportingInvite(true);
+    setInviteImportErr(null);
+    try {
+      const { node, metrics } = await daemonApi.importComputeInvite(
+        inviteCodeInput.trim(),
+        inviteCustomName.trim() || undefined,
+      );
+      setNodes((prev) => {
+        const exists = prev.some((x) => x.id === node.id);
+        return exists ? prev.map((x) => (x.id === node.id ? node : x)) : [node, ...prev];
+      });
+      setMetricsByNode((prev) => ({ ...prev, [node.id]: metrics }));
+      setInviteImportOpen(false);
+      setInviteCodeInput('');
+      setInviteCustomName('');
+      setEditingForm(null);
+      setSelectedId(node.id);
+      setDetailTab('status');
+    } catch (err) {
+      setInviteImportErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setImportingInvite(false);
+    }
+  };
+
   // Live incremental log polling for selected job (local or remote)
   useEffect(() => {
     if (!open || !activeTargetId || detailTab !== 'jobs' || !activeLogJobId) return;
@@ -399,6 +518,7 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
   }, [open, activeTargetId, detailTab, activeLogJobId]);
 
   const openCreateForm = () => {
+    setInviteImportOpen(false);
     const defaultVps = vpsProfiles[0]?.id ?? '';
     setEditingForm({
       name: nodes.length === 0 ? '实验室算力机' : `算力节点 ${nodes.length + 1}`,
@@ -415,6 +535,7 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
   };
 
   const openEditForm = (node: ComputeNode) => {
+    setInviteImportOpen(false);
     setEditingForm({
       id: node.id,
       name: node.name,
@@ -762,6 +883,19 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
 
       <button
         type="button"
+        onClick={() => {
+          setEditingForm(null);
+          setInviteImportOpen(true);
+          setInviteImportErr(null);
+        }}
+        className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-card)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)]"
+      >
+        <KeyRound className="h-3.5 w-3.5 text-[#5CC6FC]" />
+        <span>邀请码</span>
+      </button>
+
+      <button
+        type="button"
         onClick={openCreateForm}
         className="inline-flex shrink-0 items-center gap-1 rounded-xl bg-[var(--accent-solid)] px-2.5 py-1.5 text-xs font-semibold text-white"
       >
@@ -840,14 +974,15 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
               type="button"
               onClick={() => {
                 setEditingForm(null);
+                setInviteImportOpen(false);
                 setSelectedId('local');
-                if (detailTab === 'deploy') setDetailTab('status');
+                if (detailTab === 'deploy' || detailTab === 'members') setDetailTab('status');
                 setActiveLogJobId(null);
                 setLogContent('');
                 setLogOffset(0);
               }}
               className={`mb-3 flex w-full flex-col rounded-xl border p-3 text-left transition ${
-                !editingForm && selectedId === 'local'
+                !editingForm && !inviteImportOpen && selectedId === 'local'
                   ? 'border-[var(--accent)]/60 bg-[var(--bg-active)]'
                   : 'border-[var(--border-subtle)] bg-[var(--bg-card)]/70 hover:bg-[var(--bg-hover)]'
               }`}
@@ -869,15 +1004,51 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                   </span>
                 </div>
               </div>
-              <div className="mt-1.5 truncate text-[11px] text-[var(--text-muted)]">
-                {localMetrics
-                  ? `CPU ${localMetrics.cpuCores ?? '?'}核${localMetrics.cpuPercent !== undefined ? ` (${localMetrics.cpuPercent}%)` : ''} · 内存 ${formatMemoryGB(localMetrics.memoryUsedMB)}/${formatMemoryGB(localMetrics.memoryTotalMB)}`
-                  : '正在读取硬件信息...'}
-              </div>
-              {localMetrics?.gpus?.[0] && (
-                <div className="mt-1 truncate text-[10px] text-[var(--text-secondary)]">
-                  GPU: {localMetrics.gpus[0].name}
+              {localMetrics ? (
+                <div className="mt-2 space-y-1.5">
+                  <div className="flex items-center justify-between text-[10px] text-[var(--text-secondary)]">
+                    <span>CPU {localMetrics.cpuCores ?? '?'}核</span>
+                    <span className="font-mono">
+                      {localMetrics.cpuPercent !== undefined ? `${localMetrics.cpuPercent}%` : '-'} · 内存{' '}
+                      {formatMemoryGB(localMetrics.memoryUsedMB)}/{formatMemoryGB(localMetrics.memoryTotalMB)}
+                    </span>
+                  </div>
+                  <div className="h-1 w-full overflow-hidden rounded-full bg-white/10">
+                    <div
+                      className="h-full rounded-full bg-[#5CC6FC] transition-all"
+                      style={{ width: `${Math.min(100, Math.round(localMetrics.cpuPercent ?? 0))}%` }}
+                    />
+                  </div>
+                  {localMetrics.gpus?.[0] && (
+                    <div>
+                      <div className="flex items-center justify-between text-[10px] text-[var(--text-secondary)]">
+                        <span className="truncate">{localMetrics.gpus[0].name}</span>
+                        <span className="shrink-0 font-mono">
+                          {(localMetrics.gpus[0].memoryUsedMiB / 1024).toFixed(1)}/
+                          {(localMetrics.gpus[0].memoryTotalMiB / 1024).toFixed(0)}G ·{' '}
+                          {localMetrics.gpus[0].utilizationPct}%
+                        </span>
+                      </div>
+                      <div className="mt-0.5 h-1 w-full overflow-hidden rounded-full bg-white/10">
+                        <div
+                          className="h-full rounded-full bg-gradient-to-r from-[#5CC6FC] to-[#9B72CB] transition-all"
+                          style={{
+                            width: `${Math.min(
+                              100,
+                              Math.round(
+                                (localMetrics.gpus[0].memoryUsedMiB /
+                                  Math.max(1, localMetrics.gpus[0].memoryTotalMiB)) *
+                                  100,
+                              ),
+                            )}%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  )}
                 </div>
+              ) : (
+                <div className="mt-1.5 truncate text-[11px] text-[var(--text-muted)]">正在读取硬件信息...</div>
               )}
             </button>
 
@@ -898,7 +1069,7 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                 nodes.map((node) => {
                   const m = metricsByNode[node.id];
                   const probing = Boolean(probingIds[node.id]);
-                  const isSelected = !editingForm && selectedId === node.id;
+                  const isSelected = !editingForm && !inviteImportOpen && selectedId === node.id;
                   const primaryGpu = m?.gpus?.[0];
                   return (
                     <button
@@ -906,7 +1077,12 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                       type="button"
                       onClick={() => {
                         setEditingForm(null);
+                        setInviteImportOpen(false);
                         setSelectedId(node.id);
+                        if (node.role === 'member' && (detailTab === 'deploy' || detailTab === 'members')) {
+                          setDetailTab('status');
+                        }
+                        setLatestInvite(null);
                         setProvisionMsg(null);
                         setProvisionErr(null);
                       }}
@@ -937,6 +1113,11 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                         <span>{node.connectionMode === 'vps-relay' ? 'VPS 加密中继' : '直连'}</span>
                         <span>·</span>
                         <span className="uppercase">{node.osHint}</span>
+                        {node.role === 'member' && node.memberUserId && (
+                          <span className="rounded-full bg-sky-500/15 px-1.5 py-0.2 font-mono text-[9.5px] text-sky-300">
+                            @{node.memberUserId}
+                          </span>
+                        )}
                         {m?.activeJobsCount ? (
                           <span className="ml-auto rounded-full bg-amber-500/20 px-1.5 py-0.2 font-medium text-amber-300">
                             {m.activeJobsCount} 任务运行中
@@ -983,14 +1164,32 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
               )}
             </div>
 
-            <button
-              type="button"
-              onClick={openCreateForm}
-              className="mt-3 inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-[var(--accent-solid)] px-3 py-2 text-xs font-semibold text-white transition hover:opacity-90"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              <span>添加算力服务器</span>
-            </button>
+            <div className="mt-3 space-y-1.5">
+              <button
+                type="button"
+                onClick={openCreateForm}
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-[var(--accent-solid)] px-3 py-2 text-xs font-semibold text-white transition hover:opacity-90"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>添加算力服务器</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingForm(null);
+                  setInviteImportOpen(true);
+                  setInviteImportErr(null);
+                }}
+                className={`inline-flex w-full items-center justify-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
+                  inviteImportOpen
+                    ? 'border-[#5CC6FC]/70 bg-[#5CC6FC]/15 text-[#7AD3FF]'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-card)]/70 text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <KeyRound className="h-3.5 w-3.5 text-[#5CC6FC]" />
+                <span>粘贴邀请码一键连接</span>
+              </button>
+            </div>
           </aside>
           )}
 
@@ -1000,7 +1199,78 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
               isShortLandscape ? 'p-3.5' : 'min-h-0 overflow-y-auto overscroll-contain p-3.5 sm:p-5'
             }`}
           >
-            {editingForm ? (
+            {inviteImportOpen ? (
+              <form onSubmit={(e) => void handleImportInviteSubmit(e)} className="mx-auto max-w-2xl space-y-4">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <KeyRound className="h-4 w-4 text-[#5CC6FC]" />
+                    <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                      粘贴算力邀请码 · 一键连接共享算力机
+                    </h3>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setInviteImportOpen(false)}
+                    className="text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  >
+                    取消
+                  </button>
+                </div>
+
+                <div className="rounded-xl border border-[#5CC6FC]/30 bg-[#5CC6FC]/8 p-3.5 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+                  粘贴管理员发来的 <code className="font-mono text-[#7AD3FF]">theteam-compute://v1/...</code> 邀请码即可直接接入实验室算力机：
+                  <br />• 你的代码与后台作业运行在专属隔离目录中，与其他成员互不干扰；
+                  <br />• 可实时查看整机 CPU / 内存 / GPU 显存占用，避免撞车。
+                </div>
+
+                {inviteImportErr && (
+                  <div className="rounded-xl border border-rose-500/35 bg-rose-500/12 px-3 py-2 text-xs text-rose-300">
+                    {inviteImportErr}
+                  </div>
+                )}
+
+                <div>
+                  <label className="mb-1 block text-xs text-[var(--text-secondary)]">算力邀请码</label>
+                  <textarea
+                    rows={4}
+                    value={inviteCodeInput}
+                    onChange={(e) => setInviteCodeInput(e.target.value)}
+                    placeholder="在此粘贴 theteam-compute://v1/..."
+                    className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] p-3 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-xs text-[var(--text-secondary)]">
+                    自定义显示名称（可选，留空沿用默认名称）
+                  </label>
+                  <input
+                    value={inviteCustomName}
+                    onChange={(e) => setInviteCustomName(e.target.value)}
+                    placeholder="例如：实验室 RTX A4000"
+                    className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                  />
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setInviteImportOpen(false)}
+                    className="rounded-xl border border-[var(--border-subtle)] px-4 py-2 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={importingInvite || !inviteCodeInput.trim()}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent-solid)] px-4 py-2 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-45"
+                  >
+                    {importingInvite && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    <span>导入并立即连接</span>
+                  </button>
+                </div>
+              </form>
+            ) : editingForm ? (
               <form onSubmit={(e) => void handleSaveForm(e)} className="mx-auto max-w-2xl space-y-4">
                 <div className="flex items-center justify-between">
                   <h3 className="text-sm font-semibold text-[var(--text-primary)]">
@@ -1435,23 +1705,30 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                                       <span className="truncate text-xs font-medium text-[var(--text-primary)]">
                                         {job.label}
                                       </span>
-                                      <span
-                                        className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
-                                          job.status === 'running'
-                                            ? 'bg-amber-500/20 text-amber-300'
+                                      <div className="flex shrink-0 items-center gap-1">
+                                        {selectedNode && selectedNode.role !== 'member' && job.owner && job.owner !== 'admin' && (
+                                          <span className="rounded-full bg-sky-500/15 px-1.5 py-0.5 font-mono text-[9.5px] text-sky-300">
+                                            @{job.owner}
+                                          </span>
+                                        )}
+                                        <span
+                                          className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                                            job.status === 'running'
+                                              ? 'bg-amber-500/20 text-amber-300'
+                                              : job.status === 'completed'
+                                                ? 'bg-emerald-500/15 text-emerald-400'
+                                                : 'bg-rose-500/15 text-rose-300'
+                                          }`}
+                                        >
+                                          {job.status === 'running'
+                                            ? '运行中'
                                             : job.status === 'completed'
-                                              ? 'bg-emerald-500/15 text-emerald-400'
-                                              : 'bg-rose-500/15 text-rose-300'
-                                        }`}
-                                      >
-                                        {job.status === 'running'
-                                          ? '运行中'
-                                          : job.status === 'completed'
-                                            ? '已完成'
-                                            : job.status === 'killed'
-                                              ? '已终止'
-                                              : `失败 (${job.exitCode ?? '?'})`}
-                                      </span>
+                                              ? '已完成'
+                                              : job.status === 'killed'
+                                                ? '已终止'
+                                                : `失败 (${job.exitCode ?? '?'})`}
+                                        </span>
+                                      </div>
                                     </div>
                                     <div className="mt-1 flex items-center justify-between text-[10px] text-[var(--text-muted)]">
                                       <span className="font-mono uppercase">
@@ -1549,6 +1826,11 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                       <h3 className="text-base font-semibold text-[var(--text-primary)]">
                         {selectedNode.name}
                       </h3>
+                      {selectedNode.role === 'member' && selectedNode.memberUserId && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/15 px-2 py-0.5 font-mono text-[10.5px] font-medium text-sky-300">
+                          成员隔离 · @{selectedNode.memberUserId}
+                        </span>
+                      )}
                       {activeMetrics?.online ? (
                         <>
                           <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-400">
@@ -1580,7 +1862,8 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
-                    {activeMetrics?.online &&
+                    {selectedNode.role !== 'member' &&
+                      activeMetrics?.online &&
                       activeMetrics.bundledAgentVersion &&
                       activeMetrics.agentVersion !== activeMetrics.bundledAgentVersion && (
                         <button
@@ -1613,14 +1896,16 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                       />
                       <span>检测连接</span>
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => openEditForm(selectedNode)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                    >
-                      <Pencil className="h-3.5 w-3.5" />
-                      <span>编辑</span>
-                    </button>
+                    {selectedNode.role !== 'member' && (
+                      <button
+                        type="button"
+                        onClick={() => openEditForm(selectedNode)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                        <span>编辑</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => void handleDeleteNode(selectedNode)}
@@ -1652,12 +1937,17 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
 
                 {/* Sub-Tabs */}
                 <div className="flex items-center gap-1 overflow-x-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/60 p-1">
-                  {(
-                    [
-                      { id: 'status', label: '硬件状态与体检', shortLabel: '硬件状态', icon: Activity },
-                      { id: 'deploy', label: '连接部署向导', shortLabel: '部署向导', icon: ShieldCheck },
-                      { id: 'jobs', label: '远程试跑与后台任务', shortLabel: '后台任务', icon: Terminal },
-                    ] as const
+                  {(selectedNode.role === 'member'
+                    ? ([
+                        { id: 'status', label: '硬件状态与占用', shortLabel: '硬件状态', icon: Activity },
+                        { id: 'jobs', label: '我的后台任务', shortLabel: '我的任务', icon: Terminal },
+                      ] as const)
+                    : ([
+                        { id: 'status', label: '硬件状态与体检', shortLabel: '硬件状态', icon: Activity },
+                        { id: 'deploy', label: '连接部署向导', shortLabel: '部署向导', icon: ShieldCheck },
+                        { id: 'jobs', label: '远程试跑与后台任务', shortLabel: '后台任务', icon: Terminal },
+                        { id: 'members', label: '成员与邀请码', shortLabel: '成员邀请', icon: Users },
+                      ] as const)
                   ).map((t) => {
                     const Icon = t.icon;
                     return (
@@ -2008,23 +2298,30 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                                       <span className="truncate text-xs font-medium text-[var(--text-primary)]">
                                         {job.label}
                                       </span>
-                                      <span
-                                        className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
-                                          job.status === 'running'
-                                            ? 'bg-amber-500/20 text-amber-300'
+                                      <div className="flex shrink-0 items-center gap-1">
+                                        {selectedNode && selectedNode.role !== 'member' && job.owner && job.owner !== 'admin' && (
+                                          <span className="rounded-full bg-sky-500/15 px-1.5 py-0.5 font-mono text-[9.5px] text-sky-300">
+                                            @{job.owner}
+                                          </span>
+                                        )}
+                                        <span
+                                          className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                                            job.status === 'running'
+                                              ? 'bg-amber-500/20 text-amber-300'
+                                              : job.status === 'completed'
+                                                ? 'bg-emerald-500/15 text-emerald-400'
+                                                : 'bg-rose-500/15 text-rose-300'
+                                          }`}
+                                        >
+                                          {job.status === 'running'
+                                            ? '运行中'
                                             : job.status === 'completed'
-                                              ? 'bg-emerald-500/15 text-emerald-400'
-                                              : 'bg-rose-500/15 text-rose-300'
-                                        }`}
-                                      >
-                                        {job.status === 'running'
-                                          ? '运行中'
-                                          : job.status === 'completed'
-                                            ? '已完成'
-                                            : job.status === 'killed'
-                                              ? '已终止'
-                                              : `失败 (${job.exitCode ?? '?'})`}
-                                      </span>
+                                              ? '已完成'
+                                              : job.status === 'killed'
+                                                ? '已终止'
+                                                : `失败 (${job.exitCode ?? '?'})`}
+                                        </span>
+                                      </div>
                                     </div>
                                     <div className="mt-1 flex items-center justify-between text-[10px] text-[var(--text-muted)]">
                                       <span className="font-mono uppercase">
@@ -2066,6 +2363,202 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                         </div>
                       );
                     })()}
+                  </div>
+                )}
+
+                {/* Tab 4: Multi-User Isolation & Invite Codes (Admin Only) */}
+                {detailTab === 'members' && selectedNode.role !== 'member' && (
+                  <div className="space-y-4">
+                    <div className="rounded-xl border border-[#5CC6FC]/30 bg-[#5CC6FC]/8 p-3.5 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+                      <div className="font-semibold text-[var(--text-primary)]">
+                        多人共享安全隔离说明（支持奇迹小组与独立客户端「The Team Compute」）
+                      </div>
+                      <ul className="mt-1.5 space-y-1">
+                        <li>• 每位成员拥有独立令牌与专属沙箱目录 <code className="font-mono text-[#7AD3FF]">workspaces/u_&lt;成员ID&gt;/</code>，同名项目互不覆盖；</li>
+                        <li>• 成员可看到整机 CPU / 内存 / GPU 实时占用以便避峰，但<strong className="text-[var(--text-primary)]">只能查看、终止与管理自己提交的任务</strong>；</li>
+                        <li>• 邀请码<strong className="text-[var(--text-primary)]">仅包含算力机接入信息与该成员独立令牌</strong>，绝不含你本机或管理员 SSH 凭据，对方无法访问你的电脑；你可随时一键吊销。</li>
+                      </ul>
+                    </div>
+
+                    {membersErr && (
+                      <div className="rounded-xl border border-rose-500/35 bg-rose-500/12 px-3.5 py-2.5 text-xs text-rose-300">
+                        {membersErr}
+                      </div>
+                    )}
+
+                    {/* Issue New Member Invite */}
+                    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/70 p-4 space-y-3">
+                      <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
+                        <UserPlus className="h-4 w-4 text-[#5CC6FC]" />
+                        <span>新增共享成员并生成邀请码</span>
+                      </div>
+                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                        <div>
+                          <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
+                            成员 ID（英文小写/数字，用于隔离目录）
+                          </label>
+                          <input
+                            value={newMemberUserId}
+                            onChange={(e) => setNewMemberUserId(e.target.value)}
+                            placeholder="例如 alice、edward、zhangsan"
+                            className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                          />
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
+                            显示备注（可选）
+                          </label>
+                          <input
+                            value={newMemberLabel}
+                            onChange={(e) => setNewMemberLabel(e.target.value)}
+                            placeholder="例如 Alice（同门）"
+                            className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                          />
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        {selectedNode.connectionMode === 'vps-relay' && selectedNode.directHost ? (
+                          <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
+                            <input
+                              type="checkbox"
+                              checked={inviteDirectOnly}
+                              onChange={(e) => setInviteDirectOnly(e.target.checked)}
+                              className="h-3.5 w-3.5 accent-[#5CC6FC]"
+                            />
+                            <span>仅局域网直连（不附带受限中继密钥）</span>
+                          </label>
+                        ) : (
+                          <span className="text-[11px] text-[var(--text-muted)]">
+                            {selectedNode.connectionMode === 'vps-relay'
+                              ? '将自动签发无 Shell 仅允许单端口转发（permitopen）的受限中继密钥'
+                              : `将使用局域网/公网直连地址 ${selectedNode.directHost}:${selectedNode.agentPort}`}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          disabled={issuingInvite || !newMemberUserId.trim()}
+                          onClick={() => void handleIssueMemberInvite()}
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent-solid)] px-3.5 py-2 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-45"
+                        >
+                          {issuingInvite ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <KeyRound className="h-3.5 w-3.5" />
+                          )}
+                          <span>生成隔离邀请码</span>
+                        </button>
+                      </div>
+
+                      {latestInvite && (
+                        <div className="mt-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-3 space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <span className="font-semibold text-emerald-300">
+                              已为 @{latestInvite.userId}（{latestInvite.label}）{latestInvite.rotated ? '重置并生成新' : '生成'}邀请码
+                            </span>
+                            <span className="font-mono text-[10.5px] text-emerald-200/80">
+                              {latestInvite.connectionSummary}
+                            </span>
+                          </div>
+                          {latestInvite.relayWarning && (
+                            <div className="text-[11px] text-amber-300">{latestInvite.relayWarning}</div>
+                          )}
+                          <div className="flex items-start gap-2">
+                            <textarea
+                              readOnly
+                              rows={3}
+                              value={latestInvite.inviteCode}
+                              onFocus={(e) => e.currentTarget.select()}
+                              className="min-w-0 flex-1 rounded-lg border border-emerald-500/30 bg-black/45 p-2 font-mono text-[10.5px] text-emerald-200 outline-none"
+                            />
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await navigator.clipboard.writeText(latestInvite.inviteCode).catch(() => {});
+                                setCopiedInvite(true);
+                                window.setTimeout(() => setCopiedInvite(false), 1800);
+                              }}
+                              className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-emerald-500/25 px-3 py-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/35"
+                            >
+                              {copiedInvite ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                              <span>{copiedInvite ? '已复制' : '复制邀请码'}</span>
+                            </button>
+                          </div>
+                          <div className="text-[10.5px] text-emerald-200/75">
+                            提示：邀请码仅在本次显示；直接发给对方在「奇迹小组 → 算力设备」或独立软件「The Team Compute」里粘贴即可连接。
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Existing Members List */}
+                    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/60 p-3.5">
+                      <div className="mb-2.5 flex items-center justify-between">
+                        <span className="text-xs font-semibold text-[var(--text-primary)]">
+                          已授权成员 ({members.length})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void refreshMembers(selectedNode.id)}
+                          className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                        >
+                          <RefreshCw className={`h-3 w-3 ${loadingMembers ? 'animate-spin' : ''}`} />
+                          刷新
+                        </button>
+                      </div>
+                      {members.length === 0 ? (
+                        <div className="py-6 text-center text-[11px] text-[var(--text-muted)]">
+                          暂无其他共享成员。可在上方新增成员并发送隔离邀请码。
+                        </div>
+                      ) : (
+                        <div className="space-y-2">
+                          {members.map((m) => (
+                            <div
+                              key={m.userId}
+                              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 px-3 py-2"
+                            >
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-2 text-xs">
+                                  <span className="font-mono font-semibold text-[#7AD3FF]">@{m.userId}</span>
+                                  <span className="text-[var(--text-primary)]">{m.label}</span>
+                                  {m.activeJobsCount > 0 && (
+                                    <span className="rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                                      {m.activeJobsCount} 运行中
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="mt-0.5 font-mono text-[10.5px] text-[var(--text-muted)]">
+                                  目录 workspaces/u_{m.userId}/ · 令牌 {m.tokenPreview} · 历史任务 {m.totalJobsCount}
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={issuingInvite}
+                                  onClick={() =>
+                                    void handleIssueMemberInvite({
+                                      userId: m.userId,
+                                      label: m.label,
+                                      rotate: true,
+                                    })
+                                  }
+                                  className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--text-primary)] disabled:opacity-45"
+                                >
+                                  重置邀请码
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={revokingUserId === m.userId}
+                                  onClick={() => void handleRevokeMember(m.userId)}
+                                  className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[11px] text-rose-300 hover:bg-rose-500/20 disabled:opacity-45"
+                                >
+                                  {revokingUserId === m.userId ? '吊销中...' : '立即吊销'}
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   </div>
                 )}
               </div>
@@ -2241,29 +2734,44 @@ function renderMetricsCards(metrics: ComputeNodeMetrics | null) {
       {metrics.online && (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
           <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/70 p-3.5">
-            <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
-              <Cpu className="h-3.5 w-3.5 text-[#5CC6FC]" />
-              <span>CPU</span>
+            <div className="flex items-center justify-between gap-1.5 text-[11px] text-[var(--text-muted)]">
+              <span className="inline-flex items-center gap-1.5">
+                <Cpu className="h-3.5 w-3.5 text-[#5CC6FC]" />
+                <span>CPU</span>
+              </span>
+              {metrics.cpuPercent !== undefined && (
+                <span className="font-mono text-[11px] text-[var(--text-secondary)]">
+                  {metrics.cpuPercent}%
+                </span>
+              )}
             </div>
             <div className="mt-1.5 text-sm font-semibold text-[var(--text-primary)]">
               {metrics.cpuCores ?? '-'} 逻辑核心
             </div>
-            <div className="mt-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
-              {metrics.cpuPercent !== undefined ? `当前占用 ${metrics.cpuPercent}%` : metrics.hostname || ''}
+            <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+              <div
+                className="h-full rounded-full bg-[#5CC6FC] transition-all"
+                style={{ width: `${Math.min(100, Math.round(metrics.cpuPercent ?? 0))}%` }}
+              />
             </div>
           </div>
 
           <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/70 p-3.5">
-            <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
-              <Activity className="h-3.5 w-3.5 text-[#9B72CB]" />
-              <span>系统内存</span>
+            <div className="flex items-center justify-between gap-1.5 text-[11px] text-[var(--text-muted)]">
+              <span className="inline-flex items-center gap-1.5">
+                <Activity className="h-3.5 w-3.5 text-[#9B72CB]" />
+                <span>系统内存</span>
+              </span>
+              {metrics.memoryTotalMB ? (
+                <span className="font-mono text-[11px] text-[var(--text-secondary)]">{memPct}%</span>
+              ) : null}
             </div>
             <div className="mt-1.5 text-sm font-semibold text-[var(--text-primary)]">
               {formatMemoryGB(metrics.memoryUsedMB)} / {formatMemoryGB(metrics.memoryTotalMB)}
             </div>
             <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
               <div
-                className="h-full rounded-full bg-[#9B72CB]"
+                className="h-full rounded-full bg-[#9B72CB] transition-all"
                 style={{ width: `${memPct}%` }}
               />
             </div>

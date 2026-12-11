@@ -4511,7 +4511,7 @@ export function App() {
                         <span className="truncate">已自动转入后台计算 · {w.nodeName}</span>
                       </div>
                       <div className="mt-0.5 text-[10.5px] text-sky-300/90">
-                        正在后台运行中（非失败），你可以继续对话或随时看日志
+                        后台运行中，可继续对话或随时查看日志
                       </div>
                       <div className="mt-1 truncate text-[11px] text-[var(--text-secondary)]">
                         {w.label}（{w.kind.toUpperCase()} · #{w.jobId}）

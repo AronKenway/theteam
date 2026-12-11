@@ -1,0 +1,61 @@
+@import 'tailwindcss';
+
+:root,
+html[data-theme='dark'] {
+  --bg-canvas: #0b0d12;
+  --bg-sidebar: #10131a;
+  --bg-card: #151923;
+  --bg-popover: #171c28;
+  --bg-active: #1d2536;
+  --bg-hover: rgba(255, 255, 255, 0.05);
+  --border-subtle: rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --text-primary: #eef2f8;
+  --text-secondary: #bcc6d8;
+  --text-muted: #8492aa;
+  --accent: #5cc6fc;
+  --accent-solid: #3186ff;
+  --accent-soft: rgba(92, 198, 252, 0.14);
+}
+
+html[data-theme='light'] {
+  --bg-canvas: #f5f7fb;
+  --bg-sidebar: #eef1f7;
+  --bg-card: #ffffff;
+  --bg-popover: #ffffff;
+  --bg-active: #e4edff;
+  --bg-hover: rgba(15, 23, 42, 0.05);
+  --border-subtle: rgba(15, 23, 42, 0.09);
+  --border-strong: rgba(15, 23, 42, 0.16);
+  --text-primary: #111827;
+  --text-secondary: #374151;
+  --text-muted: #6b7280;
+  --accent: #2563eb;
+  --accent-solid: #2563eb;
+  --accent-soft: rgba(37, 99, 235, 0.12);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: 'Segoe UI', 'Microsoft YaHei UI', system-ui, -apple-system, sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.28);
+  border-radius: 999px;
+}

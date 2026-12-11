@@ -1459,6 +1459,41 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         computeManager.closeNodeTunnel(node.id);
         return sendJson(res, 200, { node });
       }
+      if (method === 'POST' && pathname === '/api/compute/import-invite') {
+        const body = await readJsonBody<{ inviteCode?: string; customName?: string }>(req);
+        const result = await computeManager.importInviteCode(String(body.inviteCode ?? ''), body.customName);
+        return sendJson(res, 200, result);
+      }
+      const computeNodeUsersMatch = pathname.match(/^\/api\/compute\/nodes\/([^/]+)\/users$/);
+      if (method === 'GET' && computeNodeUsersMatch) {
+        const id = decodeURIComponent(computeNodeUsersMatch[1]);
+        const users = await computeManager.listNodeUsers(id);
+        return sendJson(res, 200, { users });
+      }
+      const computeNodeInviteMatch = pathname.match(/^\/api\/compute\/nodes\/([^/]+)\/users\/invite$/);
+      if (method === 'POST' && computeNodeInviteMatch) {
+        const id = decodeURIComponent(computeNodeInviteMatch[1]);
+        const body = await readJsonBody<{
+          userId?: string;
+          label?: string;
+          rotate?: boolean;
+          preferDirectOnly?: boolean;
+        }>(req);
+        const invite = await computeManager.createMemberInvite(id, {
+          userId: String(body.userId ?? ''),
+          label: body.label,
+          rotate: Boolean(body.rotate),
+          preferDirectOnly: Boolean(body.preferDirectOnly),
+        });
+        return sendJson(res, 201, { invite });
+      }
+      const computeNodeRevokeUserMatch = pathname.match(/^\/api\/compute\/nodes\/([^/]+)\/users\/([^/]+)\/revoke$/);
+      if (method === 'POST' && computeNodeRevokeUserMatch) {
+        const id = decodeURIComponent(computeNodeRevokeUserMatch[1]);
+        const userId = decodeURIComponent(computeNodeRevokeUserMatch[2]);
+        const result = await computeManager.revokeNodeUser(id, userId);
+        return sendJson(res, 200, result);
+      }
       const computeNodeDeleteMatch = pathname.match(/^\/api\/compute\/nodes\/([^/]+)$/);
       if (method === 'DELETE' && computeNodeDeleteMatch) {
         const id = decodeURIComponent(computeNodeDeleteMatch[1]);

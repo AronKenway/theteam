@@ -512,6 +512,58 @@ export class HarnessOrchestrator extends EventEmitter {
   >();
   private readonly discardedQueuedRuns = new Set<string>();
   private readonly lastProviderPrefs = new Map<ProviderId, { model?: string; effort?: ReasoningEffort }>();
+  private readonly inspectedFinishedJobKeys = new Set<string>();
+  private readonly deferredAutoWakeWatchIds = new Map<string, string>();
+
+  private isLaneActive(laneKey: string): boolean {
+    for (const [runId, meta] of this.runLaneMeta.entries()) {
+      if (this.discardedQueuedRuns.has(runId)) continue;
+      if (meta.laneKey === laneKey) return true;
+    }
+    return false;
+  }
+
+  private markFinishedJobInspected(nodeId: string, jobId: string): void {
+    const key = `${nodeId}::${jobId}`;
+    this.inspectedFinishedJobKeys.add(key);
+    if (this.inspectedFinishedJobKeys.size > 200) {
+      const oldest = this.inspectedFinishedJobKeys.values().next().value;
+      if (oldest) this.inspectedFinishedJobKeys.delete(oldest);
+    }
+  }
+
+  private async handleWatchAutoWake(watch: ComputeWatchRecord): Promise<void> {
+    const jobKey = `${watch.nodeId}::${watch.jobId}`;
+    if (this.inspectedFinishedJobKeys.has(jobKey)) {
+      // Originating AI turn already polled and read the finished job logs — no redundant wake turn needed.
+      return;
+    }
+    const laneKey = `${watch.taskId}::${watch.provider}`;
+    if (this.isLaneActive(laneKey)) {
+      // Originating conversation turn is still actively running (e.g. writing scripts / waiting on jobs).
+      // Defer wake check until that turn completes instead of stacking a redundant queued message!
+      this.deferredAutoWakeWatchIds.set(watch.id, laneKey);
+      return;
+    }
+    await this.triggerWatchAiAnalysis(watch.id);
+  }
+
+  private flushDeferredAutoWakes(laneKey: string): void {
+    if (this.isLaneActive(laneKey)) return;
+    const readyWatchIds: string[] = [];
+    for (const [watchId, lane] of this.deferredAutoWakeWatchIds.entries()) {
+      if (lane === laneKey) {
+        readyWatchIds.push(watchId);
+        this.deferredAutoWakeWatchIds.delete(watchId);
+      }
+    }
+    for (const watchId of readyWatchIds) {
+      const latest = this.store.getComputeWatch(watchId);
+      if (!latest || latest.dismissed || latest.notifyMode !== 'wake-ai') continue;
+      if (this.inspectedFinishedJobKeys.has(`${latest.nodeId}::${latest.jobId}`)) continue;
+      void this.triggerWatchAiAnalysis(watchId).catch(() => {});
+    }
+  }
 
   constructor(store?: HarnessStore, adapters?: WorkerAdapter[]) {
     super();
@@ -532,7 +584,7 @@ export class HarnessOrchestrator extends EventEmitter {
         }
       },
       onAutoWakeAi: async (watch) => {
-        await this.triggerWatchAiAnalysis(watch.id);
+        await this.handleWatchAutoWake(watch);
       },
     });
     const list = adapters ?? [
@@ -3283,6 +3335,7 @@ export class HarnessOrchestrator extends EventEmitter {
       this.runLaneMeta.delete(request.runId);
       this.discardedQueuedRuns.delete(request.runId);
       release();
+      this.flushDeferredAutoWakes(lockLane);
     }
   }
 
@@ -3746,6 +3799,9 @@ export class HarnessOrchestrator extends EventEmitter {
       getJobLogs: async (req) => {
         const node = resolveNode(req.nodeId, req.jobId);
         const res = await this.compute.getNodeJobLogs(node.id, req.jobId, req.offset ?? 0);
+        if (res.job.status !== 'running') {
+          this.markFinishedJobInspected(node.id, res.job.id);
+        }
         return JSON.stringify(
           {
             nodeId: node.id,

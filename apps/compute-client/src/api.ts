@@ -1,0 +1,181 @@
+import type {
+  ComputeAgentUpgradeResult,
+  ComputeDeployBundle,
+  ComputeInviteResult,
+  ComputeJobLogsResult,
+  ComputeJobRecord,
+  ComputeMemberRecord,
+  ComputeNode,
+  ComputeNodeMetrics,
+  RunComputeJobInput,
+  SaveComputeNodeInput,
+} from '@theteam/shared';
+
+declare global {
+  interface Window {
+    __TAURI__?: {
+      core?: {
+        invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+      };
+    };
+  }
+}
+
+let cachedBaseUrl: string | null = null;
+
+export async function getBridgeBaseUrl(): Promise<string> {
+  if (cachedBaseUrl) return cachedBaseUrl;
+  try {
+    if (window.__TAURI__?.core?.invoke) {
+      const url = await window.__TAURI__.core.invoke<string>('get_compute_daemon_url');
+      if (url) {
+        cachedBaseUrl = url.replace(/\/+$/, '');
+        return cachedBaseUrl;
+      }
+    }
+  } catch {
+    // fallback to default loopback port
+  }
+  cachedBaseUrl = 'http://127.0.0.1:47980';
+  return cachedBaseUrl;
+}
+
+export async function pickLocalFolder(): Promise<string | null> {
+  try {
+    if (window.__TAURI__?.core?.invoke) {
+      return await window.__TAURI__.core.invoke<string | null>('pick_folder');
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+async function apiFetch<T>(urlPath: string, init?: RequestInit): Promise<T> {
+  const base = await getBridgeBaseUrl();
+  const res = await fetch(`${base}${urlPath}`, {
+    ...init,
+    headers: {
+      Accept: 'application/json',
+      ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(init?.headers ?? {}),
+    },
+  });
+  const text = await res.text();
+  let parsed: unknown = {};
+  try {
+    parsed = text ? JSON.parse(text) : {};
+  } catch {
+    throw new Error(`HTTP ${res.status}: ${text.slice(0, 180)}`);
+  }
+  if (!res.ok) {
+    const errMsg =
+      parsed && typeof parsed === 'object' && 'error' in parsed
+        ? String((parsed as { error: unknown }).error)
+        : `HTTP ${res.status}`;
+    throw new Error(errMsg);
+  }
+  return parsed as T;
+}
+
+export interface ComputeClientHealth {
+  ok: boolean;
+  app: string;
+  version: string;
+  port: number;
+  bundledAgentVersion: string;
+  cliScriptPath: string | null;
+  nodeExecPath: string;
+}
+
+export interface ComputeClientSettings {
+  defaultWorkspaceDir?: string;
+  defaultNodeId?: string;
+}
+
+export interface AiIntegrationKit {
+  bridgeUrl: string;
+  mcpUrl: string;
+  promptText: string;
+  skillMarkdown: string;
+  mcpConfigJson: string;
+  claudeCodeMcpCommand: string;
+}
+
+export const computeApi = {
+  health: () => apiFetch<ComputeClientHealth>('/api/health'),
+  getSettings: () => apiFetch<{ settings: ComputeClientSettings }>('/api/compute/settings'),
+  saveSettings: (patch: Partial<ComputeClientSettings>) =>
+    apiFetch<{ settings: ComputeClientSettings }>('/api/compute/settings', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+  getAiKit: (opts?: { workspaceDir?: string; nodeId?: string }) => {
+    const qs = new URLSearchParams();
+    if (opts?.workspaceDir) qs.set('workspaceDir', opts.workspaceDir);
+    if (opts?.nodeId) qs.set('nodeId', opts.nodeId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiFetch<{ kit: AiIntegrationKit }>(`/api/compute/ai-kit${suffix}`);
+  },
+  getLocalMetrics: () => apiFetch<{ metrics: ComputeNodeMetrics }>('/api/compute/local-metrics'),
+  listNodes: () => apiFetch<{ nodes: ComputeNode[] }>('/api/compute/nodes'),
+  saveNode: (input: SaveComputeNodeInput) =>
+    apiFetch<{ node: ComputeNode }>('/api/compute/nodes', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  deleteNode: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/compute/nodes/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  importInvite: (inviteCode: string, customName?: string) =>
+    apiFetch<{ node: ComputeNode; metrics: ComputeNodeMetrics }>('/api/compute/import-invite', {
+      method: 'POST',
+      body: JSON.stringify({ inviteCode, customName }),
+    }),
+  getNodeMetrics: (id: string) =>
+    apiFetch<{ metrics: ComputeNodeMetrics }>(`/api/compute/nodes/${encodeURIComponent(id)}/metrics`),
+  getDeployBundle: (id: string) =>
+    apiFetch<{ bundle: ComputeDeployBundle }>(`/api/compute/nodes/${encodeURIComponent(id)}/deploy-bundle`),
+  upgradeAgent: (id: string, force = false) =>
+    apiFetch<{ result: ComputeAgentUpgradeResult }>(`/api/compute/nodes/${encodeURIComponent(id)}/upgrade-agent`, {
+      method: 'POST',
+      body: JSON.stringify({ force }),
+    }),
+  listUsers: (id: string) =>
+    apiFetch<{ users: ComputeMemberRecord[] }>(`/api/compute/nodes/${encodeURIComponent(id)}/users`),
+  createInvite: (id: string, input: { userId: string; label?: string; rotate?: boolean; preferDirectOnly?: boolean }) =>
+    apiFetch<{ invite: ComputeInviteResult }>(`/api/compute/nodes/${encodeURIComponent(id)}/users/invite`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  revokeUser: (id: string, userId: string) =>
+    apiFetch<{ ok: boolean; revokedUserId: string }>(
+      `/api/compute/nodes/${encodeURIComponent(id)}/users/${encodeURIComponent(userId)}/revoke`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+  listJobs: (id: string) =>
+    apiFetch<{ jobs: ComputeJobRecord[] }>(`/api/compute/nodes/${encodeURIComponent(id)}/jobs`),
+  runJob: (id: string, input: RunComputeJobInput) =>
+    apiFetch<{ job: ComputeJobRecord }>(`/api/compute/nodes/${encodeURIComponent(id)}/jobs/run`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  getJobLogs: (id: string, jobId: string, offset = 0) =>
+    apiFetch<ComputeJobLogsResult>(
+      `/api/compute/nodes/${encodeURIComponent(id)}/jobs/${encodeURIComponent(jobId)}/logs?offset=${offset}`,
+    ),
+  killJob: (id: string, jobId: string) =>
+    apiFetch<{ job: ComputeJobRecord }>(
+      `/api/compute/nodes/${encodeURIComponent(id)}/jobs/${encodeURIComponent(jobId)}/kill`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+  deleteJob: (id: string, jobId: string) =>
+    apiFetch<{ ok: boolean; deletedJobId: string }>(
+      `/api/compute/nodes/${encodeURIComponent(id)}/jobs/${encodeURIComponent(jobId)}`,
+      { method: 'DELETE' },
+    ),
+  cleanupJobs: (id: string, statuses: Array<'failed' | 'killed' | 'completed'>) =>
+    apiFetch<{ ok: boolean; deletedIds: string[]; deletedCount: number }>(
+      `/api/compute/nodes/${encodeURIComponent(id)}/jobs/cleanup`,
+      { method: 'POST', body: JSON.stringify({ statuses }) },
+    ),
+};

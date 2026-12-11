@@ -358,4 +358,80 @@ describe('ComputeWatchdog (Single-Timer Auto-Stopping Background Monitor)', () =
       store.close();
     }
   }, 20_000);
+
+  it('does not queue a redundant wake-ai turn if the originating turn stays active and reads the finished job logs', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'theteam-smart-wake-'));
+    const wsDir = path.join(dataDir, 'ws');
+    fs.mkdirSync(wsDir, { recursive: true });
+    tempDirs.push(dataDir);
+
+    const store = new HarnessStore(dataDir);
+    store.setLocalComputePreferences({ defaultNotifyMode: 'wake-ai' });
+    const seenRequests: RunRequest[] = [];
+
+    const mockClaude: WorkerAdapter = {
+      id: 'claude-vps',
+      async checkHealth(): Promise<ProviderHealth> {
+        return { provider: 'claude-vps', available: true };
+      },
+      async run(request: RunRequest, ctx: RunExecutionContext): Promise<WorkerRunResult> {
+        seenRequests.push(request);
+        if (seenRequests.length === 1) {
+          const resText = await ctx.computeBridge!.runJob({
+            kind: 'shell',
+            command: 'node -e "setTimeout(() => console.log(\'DONE_INLINE_WAIT\'), 350)"',
+            label: 'Background job monitored by active turn',
+            waitSeconds: 0,
+          });
+          const parsed = JSON.parse(resText) as { jobId: string; status: string };
+          expect(parsed.status).toBe('running');
+
+          // Simulate Claude continuing to work in the SAME turn until the job finishes and polling logs!
+          const deadline = Date.now() + 6000;
+          let polledStatus = 'running';
+          while (polledStatus === 'running' && Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 120));
+            const logText = await ctx.computeBridge!.getJobLogs({ nodeId: 'local', jobId: parsed.jobId, offset: 0 });
+            const logObj = JSON.parse(logText) as { status: string };
+            polledStatus = logObj.status;
+          }
+          expect(polledStatus).toBe('completed');
+        }
+        return { sessionId: 'sid-smart-wake', finalText: 'done-without-extra-queue', exitCode: 0 };
+      },
+    };
+
+    const orchestrator = new HarnessOrchestrator(store, [mockClaude]);
+    const events: NormalizedEvent[] = [];
+    orchestrator.on('event', (ev: NormalizedEvent) => events.push(ev));
+
+    try {
+      const ws = store.createWorkspace({ name: 'SmartWakeWs', rootPath: wsDir });
+      const task = store.createTask(ws.id, 'Active Turn Waits For Job');
+      const run1 = await orchestrator.startRun({
+        workspaceId: ws.id,
+        taskId: task.id,
+        provider: 'claude-vps',
+        permission: 'full-auto',
+        sessionStrategy: 'fresh',
+        computePolicy: 'local-only',
+        userMessage: '在同轮内等待并读取后台计算',
+      });
+
+      const deadline = Date.now() + 8000;
+      while (!events.some((e) => e.type === 'run.completed' && e.runId === run1.id) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      // Give any deferred wake callback a moment to settle
+      await new Promise((r) => setTimeout(r, 250));
+
+      // CRITICAL: NO redundant second run was queued or fired!
+      expect(seenRequests).toHaveLength(1);
+      expect(events.some((e) => e.type === 'run.queued')).toBe(false);
+    } finally {
+      orchestrator.computeWatchdog.close();
+      orchestrator.compute.closeAll();
+      store.close();
+    }
+  }, 15_000);
 });

@@ -1,0 +1,18 @@
+[package]
+name = "theteam-compute"
+version = "0.1.28"
+description = "The Team Compute (奇迹算力桥) — Standalone GPU/CPU Compute Bridge & AI MCP Client"
+authors = ["The Team"]
+edition = "2021"
+
+[lib]
+name = "theteam_compute_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

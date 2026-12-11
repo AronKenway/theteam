@@ -1,6 +1,8 @@
 node_modules/
 dist/
 target/
+__pycache__/
+*.pyc
 .theteam/
 .myharness/
 .env
@@ -14,3 +16,5 @@ target/
 Thumbs.db
 apps/desktop/src-tauri/gen/schemas/
 apps/desktop/src-tauri/bundled/
+apps/compute-client/src-tauri/gen/schemas/
+apps/compute-client/src-tauri/bundled/

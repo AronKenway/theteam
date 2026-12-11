@@ -8,8 +8,10 @@ import type {
   BlindProposalInput,
   ComputeAgentUpgradeResult,
   ComputeDeployBundle,
+  ComputeInviteResult,
   ComputeJobLogsResult,
   ComputeJobRecord,
+  ComputeMemberRecord,
   ComputeNode,
   ComputeNodeMetrics,
   ComputeRelayProvisionResult,
@@ -831,6 +833,28 @@ export const daemonApi = {
     apiFetch<{ ok: boolean }>(`/api/compute/nodes/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
+  importComputeInvite: (inviteCode: string, customName?: string) =>
+    apiFetch<{ node: ComputeNode; metrics: ComputeNodeMetrics }>('/api/compute/import-invite', {
+      method: 'POST',
+      body: JSON.stringify({ inviteCode, customName }),
+    }),
+  listComputeNodeUsers: (id: string) =>
+    apiFetch<{ users: ComputeMemberRecord[] }>(
+      `/api/compute/nodes/${encodeURIComponent(id)}/users`,
+    ),
+  createComputeMemberInvite: (
+    id: string,
+    input: { userId: string; label?: string; rotate?: boolean; preferDirectOnly?: boolean },
+  ) =>
+    apiFetch<{ invite: ComputeInviteResult }>(
+      `/api/compute/nodes/${encodeURIComponent(id)}/users/invite`,
+      { method: 'POST', body: JSON.stringify(input) },
+    ),
+  revokeComputeNodeUser: (id: string, userId: string) =>
+    apiFetch<{ ok: boolean; revokedUserId: string }>(
+      `/api/compute/nodes/${encodeURIComponent(id)}/users/${encodeURIComponent(userId)}/revoke`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
   provisionComputeRelay: (id: string) =>
     apiFetch<{ result: ComputeRelayProvisionResult; node: ComputeNode | null }>(
       `/api/compute/nodes/${encodeURIComponent(id)}/provision-relay`,
