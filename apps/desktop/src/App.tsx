@@ -2411,8 +2411,8 @@ export function App() {
                       }}
                       className={`group flex items-center gap-1 rounded-lg px-2 py-1.5 text-[13.5px] transition ${
                         isCurrentWs
-                          ? 'bg-[var(--bg-hover)] text-[var(--text-primary)]'
-                          : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                          ? 'bg-[var(--bg-hover)] font-medium text-[var(--text-primary)]'
+                          : 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
                       }`}
                     >
                       {isRenamingWs ? (
@@ -2629,10 +2629,10 @@ export function App() {
                             title={`${statusPrefix}${t.pinned ? '已置顶 · ' : ''}最后更新：${formatFullDateTime(t.updatedAt) || '未知'}\n右键可置顶、调整顺序、归档、移动或删除`}
                             className={`group/task flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-[13px] transition ${
                               active
-                                ? 'prism-nav-active font-medium text-[var(--text-primary)]'
+                                ? 'prism-nav-active font-semibold text-[var(--text-primary)]'
                                 : t.status === 'archived'
                                   ? 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
-                                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                                  : 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
                             }`}
                           >
                             {isRenaming ? (
@@ -2898,7 +2898,7 @@ export function App() {
               if (isMobileViewport) setMobileSidebarOpen(false);
             }}
             title="编辑个人信息、头像与三家模型称呼"
-            className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-xs text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-xs text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
           >
             <AgentAvatar who="user" size={22} userProfile={userProfile} />
             <span className="min-w-0 flex-1 truncate text-left font-medium text-[var(--text-primary)]">
@@ -2920,7 +2920,7 @@ export function App() {
               if (isMobileViewport) setMobileSidebarOpen(false);
             }}
             title="每日工作总结 & 随项目存储的科研实验记录本（支持自定义分组排版与一键导出）"
-            className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-xs text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-xs text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
           >
             <span className="inline-flex items-center gap-2">
               <BookOpenCheck className="h-3.5 w-3.5 text-amber-400" />
@@ -2946,7 +2946,7 @@ export function App() {
               if (isMobileViewport) setMobileSidebarOpen(false);
             }}
             title="查看已删除的对话，支持一键还原或二次确认彻底删除"
-            className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-xs text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-xs text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
           >
             <span className="inline-flex items-center gap-2">
               <Trash2 className="h-3.5 w-3.5" />
@@ -2966,7 +2966,7 @@ export function App() {
               setSettingsOpen(true);
               if (isMobileViewport) setMobileSidebarOpen(false);
             }}
-            className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-xs text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-xs text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
           >
             <span className="inline-flex items-center gap-2">
               <Settings className="h-3.5 w-3.5" />
@@ -3071,7 +3071,7 @@ export function App() {
                       className={`relative inline-flex items-center rounded-lg text-xs font-medium transition ${toolbarBtnPad} ${
                         vpsBrowserOpen && !vpsBrowserMinimized
                           ? 'bg-[var(--bg-active)] text-[var(--text-primary)] ring-1 ring-[var(--border-strong)]'
-                          : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                          : 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
                       }`}
                     >
                       <Globe className={`h-3.5 w-3.5 shrink-0 ${hasLiveSession ? 'text-emerald-400' : ''}`} />
@@ -3093,7 +3093,7 @@ export function App() {
                       className={`relative inline-flex items-center rounded-lg text-xs font-medium transition ${toolbarBtnPad} ${
                         computeModalOpen
                           ? 'bg-[var(--bg-active)] text-[var(--text-primary)] ring-1 ring-[var(--border-strong)]'
-                          : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                          : 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
                       }`}
                     >
                       <Server
@@ -3132,7 +3132,7 @@ export function App() {
                       className={`inline-flex items-center rounded-lg text-xs font-medium transition ${toolbarBtnPad} ${
                         researchEnabled && researchCanvasOpen
                           ? 'bg-[var(--bg-active)] text-[var(--text-primary)] ring-1 ring-[var(--border-strong)]'
-                          : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                          : 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
                       }`}
                     >
                       <GitBranch className={`h-3.5 w-3.5 shrink-0 ${researchEnabled ? 'text-[var(--accent)]' : ''}`} />
@@ -3150,7 +3150,7 @@ export function App() {
                   className={`inline-flex items-center rounded-lg text-xs font-medium transition ${toolbarBtnPad} ${
                     rightOpen && rightTab === 'context'
                       ? 'bg-[var(--bg-active)] text-[var(--text-primary)] ring-1 ring-[var(--border-strong)]'
-                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                      : 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
                   }`}
                 >
                   <Layers className="h-3.5 w-3.5 shrink-0" />
@@ -3166,7 +3166,7 @@ export function App() {
                   className={`inline-flex items-center rounded-lg text-xs font-medium transition ${toolbarBtnPad} ${
                     rightOpen && rightTab === 'artifacts'
                       ? 'bg-[var(--bg-active)] text-[var(--text-primary)] ring-1 ring-[var(--border-strong)]'
-                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                      : 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
                   }`}
                 >
                   <Sparkles className="h-3.5 w-3.5 shrink-0" />
