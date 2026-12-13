@@ -2598,7 +2598,7 @@ export default function App() {
                     <div>
                       <div className="text-sm font-semibold">版本与软件更新</div>
                       <div className="mt-0.5 font-mono text-xs text-[var(--tm-text-secondary)]">
-                        奇迹算力桥 · The Team Compute v{health?.version || '0.1.31'}
+                        奇迹算力桥 · The Team Compute v{health?.version || '0.1.32'}
                         {health?.bundledAgentVersion ? ` · 内置 Agent v${health.bundledAgentVersion}` : ''}
                       </div>
                     </div>

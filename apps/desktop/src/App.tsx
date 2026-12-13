@@ -1145,7 +1145,12 @@ export function App() {
 
   const loadTaskRuns = useCallback(async (taskId: string) => {
     const seq = ++taskLoadSeqRef.current;
-    const page = await daemonApi.listRuns(taskId, { limit: 12 });
+    let page: Awaited<ReturnType<typeof daemonApi.listRuns>>;
+    try {
+      page = await daemonApi.listRuns(taskId, { limit: 12 });
+    } catch {
+      return;
+    }
     if (seq !== taskLoadSeqRef.current) return;
 
     // Replay persisted events for ALL running runs + the latest 6 runs so switching tasks
@@ -1222,13 +1227,14 @@ export function App() {
   }, [activeTaskId, runsHasMore, loadingMoreRuns, runsOldestSeq]);
 
   useEffect(() => {
+    // Clear previous task's runs immediately so switching chats while reconnecting
+    // never leaves stale messages from another conversation under the new title.
+    setRuns([]);
+    setRunsTotalCount(0);
+    setRunsHasMore(false);
+    setRunsOldestSeq(undefined);
     if (activeTaskId) {
       void loadTaskRuns(activeTaskId);
-    } else {
-      setRuns([]);
-      setRunsTotalCount(0);
-      setRunsHasMore(false);
-      setRunsOldestSeq(undefined);
     }
   }, [activeTaskId, loadTaskRuns]);
 
@@ -1239,11 +1245,13 @@ export function App() {
   const refreshWorkspaceDataRef = useRef(refreshWorkspaceData);
   const refreshResearchGraphRef = useRef(refreshResearchGraph);
   const refreshTodayActivityRef = useRef(refreshTodayActivity);
+  const loadTaskRunsRef = useRef(loadTaskRuns);
   refreshGlobalRef.current = refreshGlobal;
   refreshContextPackRef.current = refreshContextPack;
   refreshWorkspaceDataRef.current = refreshWorkspaceData;
   refreshResearchGraphRef.current = refreshResearchGraph;
   refreshTodayActivityRef.current = refreshTodayActivity;
+  loadTaskRunsRef.current = loadTaskRuns;
 
   // Live WebSocket subscription
   useEffect(() => {
@@ -1492,7 +1500,12 @@ export function App() {
       },
       (connected) => {
         setDaemonConnected(connected);
-        if (connected) void refreshGlobalRef.current();
+        if (connected) {
+          void refreshGlobalRef.current();
+          if (activeTaskIdRef.current) {
+            void loadTaskRunsRef.current(activeTaskIdRef.current);
+          }
+        }
       },
       (ev: ResearchUpdatedEvent) => {
         const ws = ev.workspaceId ?? activeWorkspaceIdRef.current;

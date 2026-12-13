@@ -2,12 +2,14 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{Manager, RunEvent};
 
 struct DaemonState {
-    child: Mutex<Option<Child>>,
+    child: Arc<Mutex<Option<Child>>>,
+    exiting: Arc<AtomicBool>,
     port: u16,
 }
 
@@ -458,6 +460,79 @@ fn set_webview_zoom(window: tauri::WebviewWindow, scale: f64) -> Result<(), Stri
     window.set_zoom(clamped).map_err(|e| e.to_string())
 }
 
+fn start_daemon_watchdog(
+    child_slot: Arc<Mutex<Option<Child>>>,
+    exiting: Arc<AtomicBool>,
+    port: u16,
+) {
+    std::thread::spawn(move || {
+        let mut consecutive_failures: u32 = 0;
+        loop {
+            let sleep_secs = match consecutive_failures {
+                0 => 3,
+                1 => 4,
+                2 => 6,
+                _ => 10,
+            };
+            for _ in 0..(sleep_secs * 5) {
+                if exiting.load(Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            if exiting.load(Ordering::SeqCst) {
+                return;
+            }
+
+            let mut managed_exited = false;
+            if let Ok(mut guard) = child_slot.lock() {
+                if let Some(child) = guard.as_mut() {
+                    if let Ok(Some(_status)) = child.try_wait() {
+                        *guard = None;
+                        managed_exited = true;
+                    }
+                }
+            }
+
+            if !managed_exited && is_port_open(port) {
+                consecutive_failures = 0;
+                continue;
+            }
+
+            if exiting.load(Ordering::SeqCst) {
+                return;
+            }
+
+            if !is_port_open(port) {
+                match spawn_daemon_if_needed(port) {
+                    Some(new_child) => {
+                        if let Ok(mut guard) = child_slot.lock() {
+                            if exiting.load(Ordering::SeqCst) {
+                                let mut c = new_child;
+                                let _ = c.kill();
+                                return;
+                            }
+                            *guard = Some(new_child);
+                        }
+                        consecutive_failures = if is_port_open(port) {
+                            0
+                        } else {
+                            consecutive_failures.saturating_add(1)
+                        };
+                    }
+                    None => {
+                        consecutive_failures = if is_port_open(port) {
+                            0
+                        } else {
+                            consecutive_failures.saturating_add(1)
+                        };
+                    }
+                }
+            }
+        }
+    });
+}
+
 pub fn run() {
     let port: u16 = std::env::var("MYHARNESS_PORT")
         .ok()
@@ -465,6 +540,9 @@ pub fn run() {
         .unwrap_or(47821);
 
     let child = spawn_daemon_if_needed(port);
+    let child_slot = Arc::new(Mutex::new(child));
+    let exiting = Arc::new(AtomicBool::new(false));
+    start_daemon_watchdog(Arc::clone(&child_slot), Arc::clone(&exiting), port);
 
     let external_link_guard = tauri::plugin::Builder::<tauri::Wry>::new("external-link-guard")
         .on_navigation(|_webview, url| {
@@ -482,7 +560,8 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(external_link_guard)
         .manage(DaemonState {
-            child: Mutex::new(child),
+            child: child_slot,
+            exiting,
             port,
         })
         .invoke_handler(tauri::generate_handler![
@@ -500,6 +579,7 @@ pub fn run() {
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
             let state = app_handle.state::<DaemonState>();
+            state.exiting.store(true, Ordering::SeqCst);
             if let Ok(mut guard) = state.child.lock() {
                 if let Some(mut c) = guard.take() {
                     let _ = c.kill();
