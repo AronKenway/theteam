@@ -811,7 +811,7 @@ export class VpsClaudeAdapter implements WorkerAdapter {
         ? 'When the user wants another model to actually do work (write code, run tests, package), call `mcp__myharness__peer_dispatch` instead of asking the user to @-mention it; it starts a real run for that model with your permission level and returns a runId (check it with `mcp__myharness__peer_dispatch_status`). Writing "@gemini" or "@codex" in your reply does NOT dispatch anything.'
         : '',
       request.attachments?.length
-        ? 'The user attached local files/screenshots/videos in <attached_files>. For image or video attachments, call `mcp__myharness__workspace_read_attachment` with the given filename to inspect images or auto-extracted video metadata + keyframes directly (works even in read-only mode).'
+        ? 'The user attached local files/screenshots/videos/documents in <attached_files>. Office/PDF documents (DOCX/PPTX/XLSX/PDF) are auto-extracted; call `mcp__myharness__workspace_read_attachment` with the given filename to inspect images, video keyframes, or full/paginated document text (works even in read-only mode).'
         : '',
       ctx.computeBridge
         ? 'Unified local + remote compute tools (`mcp__myharness__compute_status`, `compute_run`, `compute_job_logs`, `compute_kill_job`, `compute_sync_pull`) are available per <compute_nodes>. Use `compute_run` for MATLAB/Python/heavy simulations so short runs return inline (~60s) and longer runs automatically detach to the zero-token background watchdog without timing out.'

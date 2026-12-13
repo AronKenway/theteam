@@ -14,6 +14,7 @@ import type {
 import type { ComputeToolBridge, PeerConsultHandler, PeerDispatchHandler, PeerRunStatusHandler } from '../adapters/types.js';
 import { killProcessTree } from '../process-utils.js';
 import { inspectVideoWithFrames, isVideoFilePath } from './video-frames.js';
+import { extractDocumentTextAsync, isExtractableDocumentPath } from '../runtime/document-extractor.js';
 import { VirtualPathMapper } from './virtual-fs.js';
 
 const execFileAsync = promisify(execFile);
@@ -90,7 +91,7 @@ const ALL_TOOLS: McpToolDef[] = [
   {
     name: 'workspace_read',
     description:
-      'Read a file under /workspace or /extra/<alias>: returns UTF-8 text (with optional line range) for text/code files, visual image content for PNG/JPG/WEBP/GIF files, or auto-extracted metadata + timestamped visual keyframes for video files (MP4/MOV/AVI/MKV/WEBM) even in read-only mode.',
+      'Read a file under /workspace or /extra/<alias>: returns UTF-8 text (with optional line range) for text/code files, auto-extracted structured text & tables for Office/PDF documents (DOCX/PPTX/XLSX/PDF), visual image content for PNG/JPG/WEBP/GIF files, or auto-extracted metadata + timestamped visual keyframes for video files (MP4/MOV/AVI/MKV/WEBM) — all working even in read-only mode.',
     readOnly: true,
     inputSchema: {
       type: 'object',
@@ -268,7 +269,7 @@ const ALL_TOOLS: McpToolDef[] = [
   {
     name: 'workspace_read_attachment',
     description:
-      'Read a user-attached screenshot, image, video, or file from the current chat turn. Returns visual image content for images, auto-extracted metadata + timestamped keyframes for videos (MP4/MOV/AVI/MKV/WEBM, works even in read-only mode), or UTF-8 text for text files.',
+      'Read a user-attached screenshot, image, video, Office/PDF document (DOCX/PPTX/XLSX/PDF), or text file from the current chat turn. Automatically extracts clean text & tables from Word/PPT/Excel/PDF, visual image content for images, and metadata + keyframes for videos — works even in read-only mode.',
     readOnly: true,
     inputSchema: {
       type: 'object',
@@ -276,6 +277,16 @@ const ALL_TOOLS: McpToolDef[] = [
         filename: {
           type: 'string',
           description: 'Single-segment attachment filename (id) provided in <attached_files>.',
+        },
+        startLine: {
+          type: 'integer',
+          minimum: 1,
+          description: 'Optional 1-based start line for reading long text or extracted documents.',
+        },
+        endLine: {
+          type: 'integer',
+          minimum: 1,
+          description: 'Optional 1-based end line (inclusive) for reading long text or extracted documents.',
         },
         frameCount: {
           type: 'integer',
@@ -857,7 +868,33 @@ export class LocalMcpBridgeHandler {
       });
     }
 
-    const content = await fs.readFile(hostPath, 'utf8');
+    if (isExtractableDocumentPath(hostPath)) {
+      const extracted = await extractDocumentTextAsync(hostPath, virtPath);
+      if (extracted) {
+        const lines = extracted.text.split(/\r?\n/);
+        const start = Math.max(1, Number(args.startLine ?? 1));
+        const end = Math.min(lines.length, Number(args.endLine ?? Math.min(lines.length, start + 399)));
+        const slice = lines.slice(start - 1, end);
+        const header = `[Extracted ${extracted.format.toUpperCase()} text from ${virtPath} — lines ${start}-${end} of ${lines.length}]`;
+        const clean = this.mapper.sanitizeOutput(
+          `${header}\n${slice.map((l, idx) => `${start + idx}: ${l}`).join('\n')}`,
+        );
+        return {
+          blocks: [{ type: 'text', text: clean }],
+          summary: clean,
+        };
+      }
+      throw new Error(
+        `Unable to extract text from ${virtPath} (PDF extractor unavailable or file exceeds 25 MB limit).`,
+      );
+    }
+
+    const rawBuf = await fs.readFile(hostPath);
+    if (rawBuf.includes(0)) {
+      const msg = `[Binary file: ${virtPath} (${rawBuf.length} bytes) — cannot display raw binary bytes as UTF-8 text.]`;
+      return { blocks: [{ type: 'text', text: msg }], summary: msg };
+    }
+    const content = rawBuf.toString('utf8');
     const lines = content.split(/\r?\n/);
     const start = Math.max(1, Number(args.startLine ?? 1));
     const end = Math.min(lines.length, Number(args.endLine ?? Math.min(lines.length, start + 399)));
@@ -1236,6 +1273,32 @@ export class LocalMcpBridgeHandler {
       return blocks;
     }
 
+    if (isExtractableDocumentPath(resolved) || isExtractableDocumentPath(displayName)) {
+      const extracted = await extractDocumentTextAsync(resolved, displayName);
+      if (extracted) {
+        const lines = extracted.text.split(/\r?\n/);
+        const hasLineArgs = typeof args.startLine === 'number' || typeof args.endLine === 'number';
+        const start = Math.max(1, Number(args.startLine ?? 1));
+        const end = hasLineArgs
+          ? Math.min(lines.length, Number(args.endLine ?? Math.min(lines.length, start + 399)))
+          : lines.length;
+        const body = hasLineArgs
+          ? lines
+              .slice(start - 1, end)
+              .map((l, idx) => `${start + idx}: ${l}`)
+              .join('\n')
+          : extracted.text.slice(0, 64000);
+        const header = `[Extracted ${extracted.format.toUpperCase()} text from attachment "${displayName}" — ${lines.length} lines]`;
+        return [{ type: 'text', text: this.mapper.sanitizeOutput(`${header}\n${body}`) }];
+      }
+      return [
+        {
+          type: 'text',
+          text: `[Unable to extract text from document attachment "${displayName}" — file may be encrypted, corrupted, or no PDF extractor is installed locally.]`,
+        },
+      ];
+    }
+
     const buf = await fs.readFile(resolved);
     const ext = path.extname(targetName).toLowerCase();
     const mimeType = IMAGE_MIME_BY_EXT[ext];
@@ -1243,6 +1306,14 @@ export class LocalMcpBridgeHandler {
       return [
         { type: 'image', data: buf.toString('base64'), mimeType },
         { type: 'text', text: `Loaded image attachment ${targetName} (${buf.length} bytes).` },
+      ];
+    }
+    if (buf.includes(0)) {
+      return [
+        {
+          type: 'text',
+          text: `[Binary attachment: ${displayName} (${buf.length} bytes) — cannot display raw binary bytes as UTF-8 text.]`,
+        },
       ];
     }
     const text = buf.toString('utf8').slice(0, 64000);
