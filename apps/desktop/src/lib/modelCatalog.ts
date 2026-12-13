@@ -378,3 +378,79 @@ export const PROVIDER_CONTEXT_SPECS: Record<ProviderId, ProviderContextSpec> = {
 export function getProviderContextSpec(provider: ProviderId): ProviderContextSpec {
   return PROVIDER_CONTEXT_SPECS[provider] ?? PROVIDER_CONTEXT_SPECS['claude-vps'];
 }
+
+export interface ProviderModelChoice {
+  model: string;
+  effort?: ReasoningEffort;
+}
+
+export function sanitizeProviderModelChoice(
+  pid: ProviderId,
+  cfg?: Partial<ProviderModelChoice>,
+  fallback?: ProviderModelChoice,
+): ProviderModelChoice {
+  const defaultModel = fallback?.model ?? '';
+  const defaultEffort = fallback?.effort ?? 'high';
+  const model = normalizeModelId(pid, cfg?.model ?? defaultModel);
+  const effort = clampEffortForModel(pid, model, cfg?.effort ?? defaultEffort);
+  return { model, effort };
+}
+
+/**
+ * Resolves the effective per-provider model & effort configuration for a conversation:
+ * 1. Explicit per-task saved override (if the user has picked/sent in this conversation).
+ * 2. Otherwise, for existing historical conversations, infers each provider's most recent
+ *    (model, effort) from that conversation's own runs, falling back to global defaults for
+ *    providers that have not spoken in this conversation yet.
+ * 3. Otherwise (brand-new empty conversation), cleanly uses global defaults.
+ */
+export function resolveTaskMemberConfigs(params: {
+  taskId: string | null;
+  globalConfigs: Record<ProviderId, ProviderModelChoice>;
+  taskConfigsById: Record<string, Record<ProviderId, ProviderModelChoice>>;
+  taskRuns?: Array<{
+    taskId: string;
+    provider: ProviderId;
+    model?: string;
+    effort?: ReasoningEffort;
+  }>;
+}): Record<ProviderId, ProviderModelChoice> {
+  const { taskId, globalConfigs, taskConfigsById, taskRuns } = params;
+  if (!taskId) return globalConfigs;
+
+  const saved = taskConfigsById[taskId];
+  if (saved) {
+    return {
+      'claude-vps': sanitizeProviderModelChoice('claude-vps', saved['claude-vps'], globalConfigs['claude-vps']),
+      'gemini-local': sanitizeProviderModelChoice('gemini-local', saved['gemini-local'], globalConfigs['gemini-local']),
+      'codex-local': sanitizeProviderModelChoice('codex-local', saved['codex-local'], globalConfigs['codex-local']),
+    };
+  }
+
+  if (taskRuns && taskRuns.length > 0) {
+    const inferred: Record<ProviderId, ProviderModelChoice> = {
+      'claude-vps': globalConfigs['claude-vps'],
+      'gemini-local': globalConfigs['gemini-local'],
+      'codex-local': globalConfigs['codex-local'],
+    };
+    const seen = new Set<ProviderId>();
+    for (let i = taskRuns.length - 1; i >= 0; i--) {
+      const r = taskRuns[i];
+      if (r.taskId !== taskId) continue;
+      if (seen.has(r.provider)) continue;
+      seen.add(r.provider);
+      inferred[r.provider] = sanitizeProviderModelChoice(
+        r.provider,
+        {
+          model: r.model ?? globalConfigs[r.provider].model,
+          effort: r.effort ?? globalConfigs[r.provider].effort,
+        },
+        globalConfigs[r.provider],
+      );
+      if (seen.size === 3) break;
+    }
+    if (seen.size > 0) return inferred;
+  }
+
+  return globalConfigs;
+}

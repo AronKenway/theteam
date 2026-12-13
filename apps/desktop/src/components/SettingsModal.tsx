@@ -1214,10 +1214,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <>
                 {/* Per-Provider Model & Effort Defaults */}
                 <section>
-                  <div className="mb-3 flex items-center justify-between">
-                    <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
-                      三家模型参数与实时连通性
-                    </h3>
+                  <div className="mb-3 flex items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                        三家模型默认参数与实时连通性
+                      </h3>
+                      <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                        作为新建对话的全局默认值；各对话内切换的模型与思考档位会按对话独立保存，互不干扰。
+                      </p>
+                    </div>
                     <button
                       type="button"
                       onClick={async () => {

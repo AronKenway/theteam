@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   ArchiveRestore,
@@ -81,7 +81,11 @@ import {
   subscribeEvents,
   subscribeRemoteUnauthorized,
 } from './lib/api';
-import { clampEffortForModel, normalizeModelId } from './lib/modelCatalog';
+import {
+  clampEffortForModel,
+  normalizeModelId,
+  resolveTaskMemberConfigs,
+} from './lib/modelCatalog';
 import { useCompactViewport } from './lib/useCompactViewport';
 import { ArtifactPreviewPane } from './components/ArtifactPreviewPane';
 import { AmbientAuraCanvas } from './components/AmbientAuraCanvas';
@@ -291,6 +295,30 @@ function loadMemberConfigs(): Record<ProviderId, MemberConfig> {
   return DEFAULT_MEMBER_CONFIGS;
 }
 
+function loadTaskMemberConfigs(): Record<string, Record<ProviderId, MemberConfig>> {
+  try {
+    const raw = localStorage.getItem('theteam.taskMemberConfigs');
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, Partial<Record<ProviderId, MemberConfig>>>;
+      if (parsed && typeof parsed === 'object') {
+        const result: Record<string, Record<ProviderId, MemberConfig>> = {};
+        for (const [tid, entry] of Object.entries(parsed)) {
+          if (!entry || typeof entry !== 'object') continue;
+          result[tid] = {
+            'claude-vps': sanitizeMemberConfig('claude-vps', entry['claude-vps']),
+            'gemini-local': sanitizeMemberConfig('gemini-local', entry['gemini-local']),
+            'codex-local': sanitizeMemberConfig('codex-local', entry['codex-local']),
+          };
+        }
+        return result;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return {};
+}
+
 function makeDefaultQuotas(): Record<ProviderId, ProviderQuota> {
   const now = new Date().toISOString();
   return {
@@ -399,9 +427,12 @@ export function App() {
   const [providerHealth, setProviderHealth] = useState<ProviderHealth[]>([]);
   const [providerQuotas, setProviderQuotas] = useState<Record<ProviderId, ProviderQuota>>(makeDefaultQuotas);
 
-  // Composer & per-member model/effort controls
+  // Composer & per-conversation model/effort controls (global default + per-task override)
   const [provider, setProvider] = useState<ProviderId>('claude-vps');
-  const [memberConfigs, setMemberConfigs] = useState<Record<ProviderId, MemberConfig>>(loadMemberConfigs);
+  const [globalMemberConfigs, setGlobalMemberConfigs] =
+    useState<Record<ProviderId, MemberConfig>>(loadMemberConfigs);
+  const [taskMemberConfigs, setTaskMemberConfigs] =
+    useState<Record<string, Record<ProviderId, MemberConfig>>>(loadTaskMemberConfigs);
   const [permission, setPermission] = useState<PermissionTier>('guided');
   const [sessionStrategy, setSessionStrategy] = useState<SessionStrategy>('resume');
   const [oneShotFresh, setOneShotFresh] = useState(false);
@@ -767,11 +798,33 @@ export function App() {
 
   useEffect(() => {
     try {
-      localStorage.setItem('myharness.memberConfigs', JSON.stringify(memberConfigs));
+      localStorage.setItem('myharness.memberConfigs', JSON.stringify(globalMemberConfigs));
     } catch {
       // ignore
     }
-  }, [memberConfigs]);
+  }, [globalMemberConfigs]);
+
+  useEffect(() => {
+    try {
+      const entries = Object.entries(taskMemberConfigs);
+      const bounded = entries.length > 300 ? Object.fromEntries(entries.slice(-300)) : taskMemberConfigs;
+      localStorage.setItem('theteam.taskMemberConfigs', JSON.stringify(bounded));
+    } catch {
+      // ignore
+    }
+  }, [taskMemberConfigs]);
+
+  const activeConfigTaskKey = activeTaskId ?? (pendingResearchNodeId ? `pending:${pendingResearchNodeId}` : null);
+  const memberConfigs = useMemo(
+    () =>
+      resolveTaskMemberConfigs({
+        taskId: activeConfigTaskKey,
+        globalConfigs: globalMemberConfigs,
+        taskConfigsById: taskMemberConfigs,
+        taskRuns: runs.map((r) => r.record),
+      }),
+    [activeConfigTaskKey, globalMemberConfigs, taskMemberConfigs, runs],
+  );
 
   const activeWorkspace = workspaces.find((w) => w.id === activeWorkspaceId) ?? null;
   const activeTasks = activeWorkspaceId ? (tasksByWorkspace[activeWorkspaceId] ?? []) : [];
@@ -1870,23 +1923,59 @@ export function App() {
     }
   };
 
+  const applyMemberPatch = (
+    base: Record<ProviderId, MemberConfig>,
+    pid: ProviderId,
+    patch: Partial<MemberConfig>,
+  ): Record<ProviderId, MemberConfig> => {
+    const current = base[pid];
+    const nextModel = patch.model !== undefined ? normalizeModelId(pid, patch.model) : current.model;
+    const requestedEffort = 'effort' in patch ? patch.effort : current.effort;
+    const nextEffort = clampEffortForModel(pid, nextModel, requestedEffort);
+    return {
+      ...base,
+      [pid]: { model: nextModel, effort: nextEffort },
+    };
+  };
+
+  const handleUpdateGlobalMemberConfig = (pid: ProviderId, patch: Partial<MemberConfig>) => {
+    setGlobalMemberConfigs((prev) => applyMemberPatch(prev, pid, patch));
+  };
+
   const handleUpdateMemberConfig = (pid: ProviderId, patch: Partial<MemberConfig>) => {
-    setMemberConfigs((prev) => {
-      const current = prev[pid];
-      const nextModel = patch.model !== undefined ? normalizeModelId(pid, patch.model) : current.model;
-      const requestedEffort = 'effort' in patch ? patch.effort : current.effort;
-      const nextEffort = clampEffortForModel(pid, nextModel, requestedEffort);
+    if (!activeConfigTaskKey) {
+      handleUpdateGlobalMemberConfig(pid, patch);
+      return;
+    }
+    const baseSnapshot = memberConfigs;
+    setTaskMemberConfigs((prev) => {
+      const existing = prev[activeConfigTaskKey] ?? baseSnapshot;
       return {
         ...prev,
-        [pid]: { model: nextModel, effort: nextEffort },
+        [activeConfigTaskKey]: applyMemberPatch(existing, pid, patch),
       };
     });
+  };
+
+  const persistTaskMemberConfigSnapshot = (
+    taskId: string,
+    snapshot: Record<ProviderId, MemberConfig>,
+  ) => {
+    setTaskMemberConfigs((prev) => (prev[taskId] ? prev : { ...prev, [taskId]: snapshot }));
   };
 
   const ensureActiveTaskId = async (): Promise<string | null> => {
     if (activeTaskId) return activeTaskId;
     if (pendingResearchNodeId) {
+      const pendingKey = `pending:${pendingResearchNodeId}`;
       const { task } = await daemonApi.openResearchNodeTask(pendingResearchNodeId);
+      setTaskMemberConfigs((prev) => {
+        const pendingCfg = prev[pendingKey];
+        if (!pendingCfg) return prev;
+        const next = { ...prev, [task.id]: pendingCfg };
+        delete next[pendingKey];
+        return next;
+      });
       pendingResearchNodeRef.current = null;
       setPendingResearchNodeId(null);
       setActiveTaskId(task.id);
@@ -1904,6 +1993,7 @@ export function App() {
   ) => {
     const targetTaskId = await ensureActiveTaskId();
     if (!activeWorkspaceId || !targetTaskId) return;
+    persistTaskMemberConfigSnapshot(targetTaskId, memberConfigs);
     const shouldRevertAfterOneShotFresh = oneShotFresh && sessionStrategy === 'fresh';
     const targets = targetProviders.length > 0 ? targetProviders : [provider];
     const overrides = [
@@ -2000,6 +2090,7 @@ export function App() {
     const { tasks: updated } = await daemonApi.listTasks(activeWorkspaceId);
     setTasksByWorkspace((prev) => ({ ...prev, [activeWorkspaceId]: updated }));
     setExpandedWsIds((prev) => ({ ...prev, [activeWorkspaceId]: true }));
+    setTaskMemberConfigs((prev) => ({ ...prev, [res.task.id]: memberConfigs }));
     setActiveTaskId(res.task.id);
     await loadTaskRuns(res.task.id);
     await refreshContextPack();
@@ -2027,6 +2118,7 @@ export function App() {
   }) => {
     const targetTaskId = await ensureActiveTaskId();
     if (!activeWorkspaceId || !targetTaskId) return;
+    persistTaskMemberConfigSnapshot(targetTaskId, memberConfigs);
     await daemonApi.startRoundtable({
       workspaceId: activeWorkspaceId,
       taskId: targetTaskId,
@@ -2099,6 +2191,7 @@ export function App() {
     if (!activeWorkspaceId) return;
     const targetTaskId = await ensureActiveTaskId();
     if (!targetTaskId) return;
+    persistTaskMemberConfigSnapshot(targetTaskId, memberConfigs);
     const providers: ProviderId[] =
       collabMode === 'roundtable-blind'
         ? ['claude-vps', 'gemini-local', 'codex-local']
@@ -3904,8 +3997,8 @@ export function App() {
         profiles={vpsProfiles}
         health={providerHealth}
         activeWorkspace={activeWorkspace}
-        memberConfigs={memberConfigs}
-        onUpdateMemberConfig={handleUpdateMemberConfig}
+        memberConfigs={globalMemberConfigs}
+        onUpdateMemberConfig={handleUpdateGlobalMemberConfig}
         skills={skills}
         onRefreshSkills={refreshSkills}
         onMcpServersChanged={refreshMcpServers}

@@ -778,8 +778,11 @@ export const HeaderQuotaAvatarBar: React.FC<HeaderQuotaAvatarBarProps> = ({
                   {/* Full Model Dropdown */}
                   <div className="mt-3 space-y-2">
                     <div className="flex items-center justify-between text-[11px]">
-                      <span className="font-medium text-[var(--text-secondary)]">
-                        选择模型（共 {PROVIDER_MODELS[pid].length - 1} 个）
+                      <span className="flex items-center gap-1.5 font-medium text-[var(--text-secondary)]">
+                        <span>选择模型（共 {PROVIDER_MODELS[pid].length - 1} 个）</span>
+                        <span className="rounded-full bg-[var(--bg-hover)] px-1.5 py-0.2 text-[9.5px] font-normal text-[var(--text-muted)]">
+                          仅当前对话
+                        </span>
                       </span>
                       <button
                         type="button"
