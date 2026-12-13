@@ -302,10 +302,13 @@ export async function exitDesktopApp(): Promise<void> {
 export const daemonApi = {
   health: () => apiFetch<{ ok: boolean; pid: number; dataDir: string }>('/api/health'),
 
-  providersHealth: (workspaceId?: string) =>
-    apiFetch<{ providers: ProviderHealth[] }>(
-      `/api/providers/health${workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : ''}`,
-    ),
+  providersHealth: (workspaceId?: string, force?: boolean) => {
+    const qs = new URLSearchParams();
+    if (workspaceId) qs.set('workspaceId', workspaceId);
+    if (force) qs.set('force', '1');
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiFetch<{ providers: ProviderHealth[] }>(`/api/providers/health${suffix}`);
+  },
 
   providersQuotas: (refresh?: boolean) =>
     apiFetch<{ quotas: ProviderQuota[] }>(`/api/providers/quotas${refresh ? '?refresh=1' : ''}`),

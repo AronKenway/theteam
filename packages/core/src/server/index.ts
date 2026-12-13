@@ -41,6 +41,7 @@ import type {
 } from '@theteam/shared';
 
 const execFileAsync = promisify(execFile);
+import { WorkspacePathError } from '../storage/workspace-store.js';
 import { HarnessOrchestrator } from '../runtime/orchestrator.js';
 import { MiracleSessionManager } from '../runtime/miracle-session.js';
 import { VirtualPathMapper } from '../bridge/virtual-fs.js';
@@ -329,7 +330,8 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
 
       if (method === 'GET' && pathname === '/api/providers/health') {
         const workspaceId = url.searchParams.get('workspaceId') ?? undefined;
-        const providers = await orchestrator.checkProvidersHealth(workspaceId);
+        const force = url.searchParams.get('force') === '1' || url.searchParams.get('refresh') === '1';
+        const providers = await orchestrator.checkProvidersHealth(workspaceId, { force });
         return sendJson(res, 200, { providers });
       }
 
@@ -467,6 +469,7 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
             keyNotice = prov.reason;
           }
         }
+        orchestrator.invalidateProviderHealthCache(profile.id);
         return sendJson(res, 200, { profile, keyProvisioned, keyNotice });
       }
       const vpsRotateKeyMatch = pathname.match(/^\/api\/vps-profiles\/([^/]+)\/rotate-key$/);
@@ -492,6 +495,7 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
           authMethod: 'key',
           privateKeyPath: prov.privateKeyPath,
         });
+        orchestrator.invalidateProviderHealthCache(upgraded.id);
         return sendJson(res, 200, {
           profile: upgraded,
           keyProvisioned: true,
@@ -503,7 +507,9 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
       }
       const vpsDeleteMatch = pathname.match(/^\/api\/vps-profiles\/([^/]+)$/);
       if (method === 'DELETE' && vpsDeleteMatch) {
-        orchestrator.store.deleteVpsProfile(decodeURIComponent(vpsDeleteMatch[1]));
+        const deletedId = decodeURIComponent(vpsDeleteMatch[1]);
+        orchestrator.store.deleteVpsProfile(deletedId);
+        orchestrator.invalidateProviderHealthCache(deletedId);
         return sendJson(res, 200, { ok: true });
       }
 
@@ -671,9 +677,16 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         return sendJson(res, 200, { workspaces: orchestrator.store.listWorkspaces() });
       }
       if (method === 'POST' && pathname === '/api/workspaces') {
-        const body = await readJsonBody<CreateWorkspaceInput>(req);
-        const workspace = orchestrator.store.createWorkspace(body);
-        return sendJson(res, 201, { workspace });
+        try {
+          const body = await readJsonBody<CreateWorkspaceInput>(req);
+          const workspace = orchestrator.store.createWorkspace(body);
+          return sendJson(res, 201, { workspace });
+        } catch (err) {
+          if (err instanceof WorkspacePathError) {
+            return sendJson(res, 400, { error: err.message });
+          }
+          throw err;
+        }
       }
       if (method === 'POST' && pathname === '/api/workspaces/reorder') {
         const body = await readJsonBody<{ orderedIds?: string[]; reset?: boolean }>(req);
@@ -684,10 +697,17 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
       }
       const wsMatch = pathname.match(/^\/api\/workspaces\/([^/]+)$/);
       if (method === 'PATCH' && wsMatch) {
-        const body = await readJsonBody<UpdateWorkspaceInput>(req);
-        const workspace = orchestrator.store.updateWorkspace(decodeURIComponent(wsMatch[1]), body);
-        if (!workspace) return sendJson(res, 404, { error: 'Workspace not found' });
-        return sendJson(res, 200, { workspace });
+        try {
+          const body = await readJsonBody<UpdateWorkspaceInput>(req);
+          const workspace = orchestrator.store.updateWorkspace(decodeURIComponent(wsMatch[1]), body);
+          if (!workspace) return sendJson(res, 404, { error: 'Workspace not found' });
+          return sendJson(res, 200, { workspace });
+        } catch (err) {
+          if (err instanceof WorkspacePathError) {
+            return sendJson(res, 400, { error: err.message });
+          }
+          throw err;
+        }
       }
       if (method === 'DELETE' && wsMatch) {
         orchestrator.store.deleteWorkspace(decodeURIComponent(wsMatch[1]));

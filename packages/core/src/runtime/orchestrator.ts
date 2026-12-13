@@ -612,14 +612,26 @@ export class HarnessOrchestrator extends EventEmitter {
     return out;
   }
 
-  async checkProvidersHealth(workspaceId?: string): Promise<ProviderHealth[]> {
+  invalidateProviderHealthCache(profileId?: string): void {
+    const claude = this.adapters.get('claude-vps');
+    if (claude instanceof VpsClaudeAdapter) {
+      claude.invalidateHealthCache(profileId);
+    }
+  }
+
+  async checkProvidersHealth(
+    workspaceId?: string,
+    opts?: { force?: boolean },
+  ): Promise<ProviderHealth[]> {
     const ws = workspaceId ? this.store.getWorkspace(workspaceId) : null;
     const vpsProfile = ws?.vpsProfileId
       ? this.store.getVpsProfile(ws.vpsProfileId) ?? undefined
       : this.store.listVpsProfiles()[0];
     const vpsPassword = vpsProfile ? this.store.getVpsProfilePassword(vpsProfile.id) : null;
 
-    const checks = Array.from(this.adapters.values()).map((a) => a.checkHealth(vpsProfile, vpsPassword));
+    const checks = Array.from(this.adapters.values()).map((a) =>
+      a.checkHealth(vpsProfile, vpsPassword, opts),
+    );
     return await Promise.all(checks);
   }
 

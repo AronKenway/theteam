@@ -108,6 +108,10 @@ export interface WorkerRunResult {
 
 export interface WorkerAdapter {
   readonly id: ProviderId;
-  checkHealth(vpsProfile?: VpsProfile, vpsPassword?: string | null): Promise<ProviderHealth>;
+  checkHealth(
+    vpsProfile?: VpsProfile,
+    vpsPassword?: string | null,
+    opts?: { force?: boolean },
+  ): Promise<ProviderHealth>;
   run(request: RunRequest, ctx: RunExecutionContext): Promise<WorkerRunResult>;
 }

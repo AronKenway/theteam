@@ -638,11 +638,13 @@ export function App() {
   const [newWsName, setNewWsName] = useState('');
   const [newWsPath, setNewWsPath] = useState('');
   const [newWsExtraPaths, setNewWsExtraPaths] = useState<string[]>([]);
+  const [newWsError, setNewWsError] = useState<string | null>(null);
   const [editWsModal, setEditWsModal] = useState<WorkspaceConfig | null>(null);
   const [editWsName, setEditWsName] = useState('');
   const [editWsRootPath, setEditWsRootPath] = useState('');
   const [editWsExtraPaths, setEditWsExtraPaths] = useState<string[]>([]);
   const [editWsExtraInput, setEditWsExtraInput] = useState('');
+  const [editWsError, setEditWsError] = useState<string | null>(null);
   const [savingEditWs, setSavingEditWs] = useState(false);
   const [pickingFolder, setPickingFolder] = useState(false);
 
@@ -876,7 +878,7 @@ export function App() {
       const [quotaRes, healthRes] = await Promise.all([
         daemonApi.providersQuotas(force),
         force
-          ? daemonApi.providersHealth(activeWorkspaceIdRef.current ?? undefined).catch(() => null)
+          ? daemonApi.providersHealth(activeWorkspaceIdRef.current ?? undefined, true).catch(() => null)
           : Promise.resolve(null),
       ]);
       if (healthRes) {
@@ -918,12 +920,13 @@ export function App() {
     await refreshMcpServers();
   }, [refreshMcpServers]);
 
-  const refreshGlobal = useCallback(async () => {
+  const refreshGlobal = useCallback(async (opts?: { forceHealth?: boolean }) => {
     try {
+      const currentWsId = activeWorkspaceIdRef.current ?? undefined;
       const [wsRes, vpsRes, healthRes, quotaRes, mcpRes, profileRes, watchesRes, activeRunsRes] = await Promise.all([
         daemonApi.listWorkspaces(),
         daemonApi.listVpsProfiles(),
-        daemonApi.providersHealth(activeWorkspaceId ?? undefined),
+        daemonApi.providersHealth(currentWsId, opts?.forceHealth),
         daemonApi.providersQuotas(),
         daemonApi.listMcpServers().catch(() => ({ servers: [] as McpServerConfig[] })),
         daemonApi.getUserProfile().catch(() => ({ profile: { displayName: '', avatarPreset: 'prism-blue' } as UserProfile })),
@@ -1002,7 +1005,7 @@ export function App() {
         return next;
       });
 
-      if (!activeWorkspaceId && wsRes.workspaces.length > 0) {
+      if (!activeWorkspaceIdRef.current && wsRes.workspaces.length > 0) {
         const firstId = wsRes.workspaces[0].id;
         setActiveWorkspaceId(firstId);
         if (map[firstId]?.[0]) {
@@ -1012,7 +1015,7 @@ export function App() {
     } catch {
       // Daemon might still be booting
     }
-  }, [activeWorkspaceId]);
+  }, []);
 
   useEffect(() => {
     if (remoteAuth.status !== 'ready') return;
@@ -1229,6 +1232,19 @@ export function App() {
     }
   }, [activeTaskId, loadTaskRuns]);
 
+  // Keep latest callbacks in refs so switching chats/projects or toggling Context Pack items
+  // never tears down and reconnects the live WebSocket (which previously caused SSH health storms).
+  const refreshGlobalRef = useRef(refreshGlobal);
+  const refreshContextPackRef = useRef(refreshContextPack);
+  const refreshWorkspaceDataRef = useRef(refreshWorkspaceData);
+  const refreshResearchGraphRef = useRef(refreshResearchGraph);
+  const refreshTodayActivityRef = useRef(refreshTodayActivity);
+  refreshGlobalRef.current = refreshGlobal;
+  refreshContextPackRef.current = refreshContextPack;
+  refreshWorkspaceDataRef.current = refreshWorkspaceData;
+  refreshResearchGraphRef.current = refreshResearchGraph;
+  refreshTodayActivityRef.current = refreshTodayActivity;
+
   // Live WebSocket subscription
   useEffect(() => {
     if (remoteAuth.status !== 'ready') return;
@@ -1263,7 +1279,7 @@ export function App() {
               return { ...prev, [ev.record.taskId]: [...cur, ev.record.id] };
             });
           }
-          if (ev.record.taskId !== activeTaskId) return;
+          if (ev.record.taskId !== activeTaskIdRef.current) return;
           setRuns((prev) => {
             if (prev.some((r) => r.record.id === ev.record.id)) return prev;
             setRunsTotalCount((c) => c + 1);
@@ -1353,7 +1369,7 @@ export function App() {
             }
           }
           if (ev.exitCode === 0) {
-            void refreshTodayActivity();
+            void refreshTodayActivityRef.current();
           }
         }
         setRuns((prev) =>
@@ -1443,7 +1459,7 @@ export function App() {
                   ],
                 };
               case 'handoff.extracted':
-                void refreshContextPack();
+                void refreshContextPackRef.current();
                 return { ...item, handoffUpdated: true };
               case 'usage.updated':
                 return {
@@ -1476,12 +1492,12 @@ export function App() {
       },
       (connected) => {
         setDaemonConnected(connected);
-        if (connected) void refreshGlobal();
+        if (connected) void refreshGlobalRef.current();
       },
       (ev: ResearchUpdatedEvent) => {
         const ws = ev.workspaceId ?? activeWorkspaceIdRef.current;
         if (ws) {
-          void refreshResearchGraph(ws);
+          void refreshResearchGraphRef.current(ws);
           void daemonApi
             .listTasks(ws)
             .then(({ tasks }) => {
@@ -1490,7 +1506,7 @@ export function App() {
             .catch(() => {});
         }
         if (activeTaskNodeIdRef.current) {
-          void refreshContextPack();
+          void refreshContextPackRef.current();
         }
       },
       (ev: ComputeWatchUpdatedEvent) => {
@@ -1529,14 +1545,14 @@ export function App() {
           }
         }
         if (ev.watch.status === 'completed' && ev.watch.pulledFiles.length > 0 && ev.watch.workspaceId === activeWorkspaceIdRef.current) {
-          void refreshWorkspaceData(ev.watch.workspaceId);
+          void refreshWorkspaceDataRef.current(ev.watch.workspaceId);
         }
       },
       (ev: MiracleUpdatedEvent) => {
         setMiracleSnapshot(ev.snapshot);
       },
     );
-  }, [activeTaskId, refreshContextPack, refreshGlobal, refreshResearchGraph, refreshWorkspaceData, remoteAuth.status]);
+  }, [remoteAuth.status]);
 
   const handlePickFolder = async () => {
     setPickingFolder(true);
@@ -1554,24 +1570,42 @@ export function App() {
     }
   };
 
+  const isAbsoluteLocalPath = (raw: string): boolean => {
+    const clean = raw.trim().replace(/^["']+|["']+$/g, '').trim();
+    return /^[A-Za-z]:[\\/]/.test(clean) || /^\\\\[^\\]+[\\/][^\\]+/.test(clean) || clean.startsWith('/');
+  };
+
   const handleCreateWorkspace = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newWsPath.trim()) return;
-    const { workspace } = await daemonApi.createWorkspace({
-      name: newWsName.trim() || newWsPath.split(/[\\/]/).filter(Boolean).pop() || 'Project',
-      rootPath: newWsPath.trim(),
-      extraRootPaths: newWsExtraPaths.length > 0 ? newWsExtraPaths : undefined,
-      vpsProfileId: vpsProfiles[0]?.id,
-    });
-    const { task } = await daemonApi.createTask(workspace.id, { title: '新对话' });
-    setNewWsModal(false);
-    setNewWsName('');
-    setNewWsPath('');
-    setNewWsExtraPaths([]);
-    setExpandedWsIds((prev) => ({ ...prev, [workspace.id]: true }));
-    await refreshGlobal();
-    setActiveWorkspaceId(workspace.id);
-    setActiveTaskId(task.id);
+    const cleanedPath = newWsPath.trim().replace(/^["']+|["']+$/g, '').trim();
+    if (!cleanedPath) return;
+    if (!isAbsoluteLocalPath(cleanedPath)) {
+      setNewWsError(
+        `请填写带盘符的完整目录路径（例如 D:\\Works\\${cleanedPath}），或点击右侧「浏览...」选择文件夹。`,
+      );
+      return;
+    }
+    setNewWsError(null);
+    try {
+      const { workspace } = await daemonApi.createWorkspace({
+        name: newWsName.trim() || cleanedPath.split(/[\\/]/).filter(Boolean).pop() || 'Project',
+        rootPath: cleanedPath,
+        extraRootPaths: newWsExtraPaths.length > 0 ? newWsExtraPaths : undefined,
+        vpsProfileId: vpsProfiles[0]?.id,
+      });
+      const { task } = await daemonApi.createTask(workspace.id, { title: '新对话' });
+      setNewWsModal(false);
+      setNewWsName('');
+      setNewWsPath('');
+      setNewWsExtraPaths([]);
+      setNewWsError(null);
+      setExpandedWsIds((prev) => ({ ...prev, [workspace.id]: true }));
+      await refreshGlobal();
+      setActiveWorkspaceId(workspace.id);
+      setActiveTaskId(task.id);
+    } catch (err) {
+      setNewWsError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleOpenEditWorkspace = (ws: WorkspaceConfig) => {
@@ -1580,6 +1614,7 @@ export function App() {
     setEditWsRootPath(ws.rootPath);
     setEditWsExtraPaths(ws.extraRootPaths ? [...ws.extraRootPaths] : []);
     setEditWsExtraInput('');
+    setEditWsError(null);
   };
 
   const appendUniqueFolder = (list: string[], candidate: string, primaryRoot: string) => {
@@ -1622,23 +1657,34 @@ export function App() {
 
   const handleSaveEditWorkspace = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editWsModal || !editWsRootPath.trim() || savingEditWs) return;
+    const cleanedRoot = editWsRootPath.trim().replace(/^["']+|["']+$/g, '').trim();
+    if (!editWsModal || !cleanedRoot || savingEditWs) return;
+    if (!isAbsoluteLocalPath(cleanedRoot)) {
+      setEditWsError(
+        `主工作目录必须是带盘符的完整路径（例如 D:\\Works\\${cleanedRoot}），请点击「浏览...」或补全路径。`,
+      );
+      return;
+    }
+    setEditWsError(null);
     setSavingEditWs(true);
     try {
       const mergedExtras = editWsExtraInput.trim()
-        ? appendUniqueFolder(editWsExtraPaths, editWsExtraInput, editWsRootPath)
+        ? appendUniqueFolder(editWsExtraPaths, editWsExtraInput, cleanedRoot)
         : editWsExtraPaths;
       const { workspace } = await daemonApi.updateWorkspace(editWsModal.id, {
         name: editWsName.trim() || editWsModal.name,
-        rootPath: editWsRootPath.trim(),
+        rootPath: cleanedRoot,
         extraRootPaths: mergedExtras,
       });
       setWorkspaces((prev) => prev.map((w) => (w.id === workspace.id ? workspace : w)));
       setEditWsModal(null);
+      setEditWsError(null);
       if (workspace.id === activeWorkspaceId) {
         await refreshWorkspaceData(workspace.id);
         await refreshContextPack();
       }
+    } catch (err) {
+      setEditWsError(err instanceof Error ? err.message : String(err));
     } finally {
       setSavingEditWs(false);
     }
@@ -3720,8 +3766,11 @@ export function App() {
                 <input
                   required
                   value={newWsPath}
-                  onChange={(e) => setNewWsPath(e.target.value)}
-                  placeholder="点击右侧「浏览...」选择文件夹，或手动输入路径"
+                  onChange={(e) => {
+                    setNewWsPath(e.target.value);
+                    if (newWsError) setNewWsError(null);
+                  }}
+                  placeholder="例如 D:\Works\my-project，或点击右侧「浏览...」"
                   className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2 font-mono text-xs outline-none focus:border-[var(--accent)]"
                 />
                 <button
@@ -3776,12 +3825,18 @@ export function App() {
                 </div>
               )}
             </div>
+            {newWsError && (
+              <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-[11px] leading-relaxed text-rose-300">
+                {newWsError}
+              </div>
+            )}
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
                 onClick={() => {
                   setNewWsModal(false);
                   setNewWsExtraPaths([]);
+                  setNewWsError(null);
                 }}
                 className="rounded-lg border border-[var(--border-subtle)] px-3.5 py-1.5 text-xs text-[var(--text-secondary)]"
               >
@@ -3861,7 +3916,10 @@ export function App() {
                   <input
                     required
                     value={editWsRootPath}
-                    onChange={(e) => setEditWsRootPath(e.target.value)}
+                    onChange={(e) => {
+                      setEditWsRootPath(e.target.value);
+                      if (editWsError) setEditWsError(null);
+                    }}
                     className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2 font-mono text-xs outline-none focus:border-[var(--accent)]"
                   />
                   <button
@@ -3967,6 +4025,12 @@ export function App() {
                 </p>
               </div>
 
+              {editWsError && (
+                <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-[11px] leading-relaxed text-rose-300">
+                  {editWsError}
+                </div>
+              )}
+
               <div className="flex justify-end gap-2 pt-1">
                 <button
                   type="button"
@@ -4022,7 +4086,7 @@ export function App() {
         onBindVps={handleBindVps}
         onOpenVpsBrowser={handleOpenVpsBrowser}
         onStartClaudeLogin={handleStartVpsClaudeLogin}
-        onRefresh={refreshGlobal}
+        onRefresh={() => refreshGlobal({ forceHealth: true })}
         remoteMode={remoteAuth.mode}
         remoteDeviceLabel={remoteAuth.deviceLabel}
         onLogoutRemote={handleLogoutRemote}

@@ -43,6 +43,68 @@ import type {
 import { DEFAULT_RESEARCH_STAGES, RESEARCH_STAGE_PALETTE, wouldCreateCycle } from '../research/research-graph.js';
 import { removeManagedSshKey } from '../bridge/ssh-key-manager.js';
 import { normalizeArtifactPathKey } from '../runtime/artifact-detector.js';
+
+export class WorkspacePathError extends Error {
+  readonly statusCode = 400;
+  constructor(message: string) {
+    super(message);
+    this.name = 'WorkspacePathError';
+  }
+}
+
+/**
+ * Validates a user-supplied local workspace root path, rejects bare relative names
+ * (which would otherwise resolve into the daemon's own install directory), and
+ * auto-creates a missing directory when its drive/root already exists.
+ */
+export function validateAndPrepareWorkspaceRoot(
+  rawInput: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const cleaned = rawInput.trim().replace(/^["']+|["']+$/g, '').trim();
+  if (!cleaned) {
+    throw new WorkspacePathError('请输入本地项目文件夹的完整路径，或点击「浏览...」选择文件夹。');
+  }
+
+  const isWinAbsolute = /^[A-Za-z]:[\\/]/.test(cleaned) || /^\\\\[^\\]+[\\/][^\\]+/.test(cleaned);
+  const isPosixAbsolute = cleaned.startsWith('/');
+  const looksAbsolute = platform === 'win32' ? isWinAbsolute : isPosixAbsolute || path.isAbsolute(cleaned);
+
+  if (!looksAbsolute) {
+    throw new WorkspacePathError(
+      platform === 'win32'
+        ? `项目目录必须是带盘符的完整路径（例如 D:\\Works\\${cleaned}），不能只填文件夹名；请点击「浏览...」选择或补全完整路径。`
+        : `项目目录必须是绝对路径（例如 /path/to/${cleaned}），不能只填相对名称。`,
+    );
+  }
+
+  const resolved = path.resolve(cleaned);
+  if (fs.existsSync(resolved)) {
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(resolved);
+    } catch {
+      throw new WorkspacePathError(`无法访问项目目录：${resolved}`);
+    }
+    if (!stat.isDirectory()) {
+      throw new WorkspacePathError(`该路径指向的是文件而不是文件夹：${resolved}`);
+    }
+    return resolved;
+  }
+
+  const root = path.parse(resolved).root;
+  if (root && !fs.existsSync(root)) {
+    throw new WorkspacePathError(`目标盘符或根目录不存在：${root}，请检查路径是否正确。`);
+  }
+
+  try {
+    fs.mkdirSync(resolved, { recursive: true });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new WorkspacePathError(`无法创建项目目录 ${resolved}：${msg}`);
+  }
+  return resolved;
+}
 import { SecretBox } from './secret-box.js';
 
 export function getDefaultAppDataDir(): string {
@@ -935,7 +997,7 @@ export class HarnessStore {
   }): WorkspaceConfig {
     const id = randomUUID();
     const now = new Date().toISOString();
-    const rootPath = path.resolve(input.rootPath);
+    const rootPath = validateAndPrepareWorkspaceRoot(input.rootPath);
     const extraRootPaths = normalizeExtraRootPaths(rootPath, input.extraRootPaths);
     const storageMode: StorageMode = input.storageMode ?? 'external';
 
@@ -985,7 +1047,7 @@ export class HarnessStore {
     const trimmedName = patch.name?.trim();
     const nextName = trimmedName ? trimmedName.slice(0, 80) : existing.name;
     const trimmedRoot = patch.rootPath?.trim();
-    const nextRootPath = trimmedRoot ? path.resolve(trimmedRoot) : existing.rootPath;
+    const nextRootPath = trimmedRoot ? validateAndPrepareWorkspaceRoot(trimmedRoot) : existing.rootPath;
     const rawExtras = patch.extraRootPaths !== undefined ? patch.extraRootPaths : existing.extraRootPaths;
     const nextExtras = normalizeExtraRootPaths(nextRootPath, rawExtras);
     const nextMode = patch.storageMode ?? existing.storageMode;

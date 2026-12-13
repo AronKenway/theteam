@@ -435,7 +435,7 @@ const REMOTE_SESSION_ABORT_PY = [
 ].join('\n');
 
 const TRANSIENT_SSH_DROP_RE =
-  /Connection to .* closed by remote host|Connection reset by peer|Broken pipe|client_loop: send disconnect|kex_exchange_identification|Operation timed out|Connection timed out|closed by remote host/i;
+  /Connection to .* closed by remote host|Connection reset by peer|Broken pipe|client_loop: send disconnect|kex_exchange_identification|Operation timed out|Connection timed out|closed by remote host|Exceeded MaxStartups|banner exchange/i;
 
 export function isTransientSshDrop(exitCode: number, stderrLines: string[]): boolean {
   if (stderrLines.some((l) => TRANSIENT_SSH_DROP_RE.test(l))) return true;
@@ -449,6 +449,10 @@ export function diagnoseVpsBridgeFailure(input: {
   bridgeStats?: { connections: number; authenticated: number; authRejected: number };
 }): string | null {
   const joined = input.stderrLines.join('\n');
+
+  if (/Exceeded MaxStartups/i.test(joined)) {
+    return 'VPS SSH 未认证连接数达到上限（Exceeded MaxStartups），常见原因是公网 SSH 扫描器占满 22 端口排队槽位。建议在 VPS 的 sshd_config 中调大 MaxStartups（如 60:30:200）、缩短 LoginGraceTime（如 15）并启用 fail2ban。';
+  }
 
   if (
     /remote port forwarding failed|administratively prohibited|ExitOnForwardFailure|cannot listen to port/i.test(
@@ -668,10 +672,73 @@ export function buildVpsAttemptLaunchPlan(params: {
   };
 }
 
+export type VpsHealthProbeFn = (
+  vpsProfile: VpsProfile,
+  vpsPassword?: string | null,
+) => Promise<{ stdout: string; stderr: string; exitCode: number }>;
+
+const VPS_HEALTH_OK_TTL_MS = 90_000;
+const VPS_HEALTH_ERR_TTL_MS = 15_000;
+
+function buildVpsHealthCacheKey(vpsProfile: VpsProfile): string {
+  return [
+    vpsProfile.id,
+    vpsProfile.host,
+    String(vpsProfile.port || 22),
+    vpsProfile.username,
+    vpsProfile.runAsUser ?? '',
+    vpsProfile.authMethod,
+    vpsProfile.privateKeyPath ?? '',
+    vpsProfile.claudeBinPath ?? '',
+  ].join('|');
+}
+
 export class VpsClaudeAdapter implements WorkerAdapter {
   readonly id = 'claude-vps' as const;
+  private readonly healthCache = new Map<string, { result: ProviderHealth; expiresAt: number }>();
+  private readonly inFlightHealth = new Map<string, Promise<ProviderHealth>>();
+  private readonly probeFn?: VpsHealthProbeFn;
 
-  async checkHealth(vpsProfile?: VpsProfile, vpsPassword?: string | null): Promise<ProviderHealth> {
+  constructor(opts?: { probeFn?: VpsHealthProbeFn }) {
+    this.probeFn = opts?.probeFn;
+  }
+
+  invalidateHealthCache(profileId?: string): void {
+    if (!profileId) {
+      this.healthCache.clear();
+      return;
+    }
+    const prefix = `${profileId}|`;
+    for (const key of this.healthCache.keys()) {
+      if (key.startsWith(prefix)) {
+        this.healthCache.delete(key);
+      }
+    }
+  }
+
+  markProfileHealthy(vpsProfile: VpsProfile, version?: string): void {
+    const key = buildVpsHealthCacheKey(vpsProfile);
+    const prev = this.healthCache.get(key)?.result;
+    const ver = version || prev?.version;
+    const detail = ver
+      ? `SSH 连通 · ${ver} (${vpsProfile.host}${vpsProfile.runAsUser ? ` / ${vpsProfile.runAsUser}` : ''})`
+      : `SSH 连通 (${vpsProfile.host}${vpsProfile.runAsUser ? ` / ${vpsProfile.runAsUser}` : ''})`;
+    this.healthCache.set(key, {
+      result: {
+        provider: this.id,
+        available: true,
+        version: ver,
+        detail,
+      },
+      expiresAt: Date.now() + VPS_HEALTH_OK_TTL_MS,
+    });
+  }
+
+  async checkHealth(
+    vpsProfile?: VpsProfile,
+    vpsPassword?: string | null,
+    opts?: { force?: boolean },
+  ): Promise<ProviderHealth> {
     if (!vpsProfile) {
       return {
         provider: this.id,
@@ -688,13 +755,49 @@ export class VpsClaudeAdapter implements WorkerAdapter {
       };
     }
 
-    const sshArgs = buildSshBaseArgs(vpsProfile);
-    const sshEnv = buildSshEnv(vpsProfile, vpsPassword);
-    const claudeBin = vpsProfile.claudeBinPath?.trim() || 'claude';
-    const probeCmd = wrapRemoteRunAs(vpsProfile.runAsUser, `${shellQuote(claudeBin)} --version`);
+    const cacheKey = buildVpsHealthCacheKey(vpsProfile);
+    const now = Date.now();
+    if (!opts?.force) {
+      const cached = this.healthCache.get(cacheKey);
+      if (cached && cached.expiresAt > now) {
+        return cached.result;
+      }
+    }
 
-    const probeOnce = () =>
-      new Promise<{ stdout: string; stderr: string; exitCode: number }>((resolve, reject) => {
+    // Single-flight deduplication: concurrent health checks share one SSH probe
+    // instead of spawning parallel handshakes that can trip sshd MaxStartups.
+    const existingInFlight = this.inFlightHealth.get(cacheKey);
+    if (existingInFlight) {
+      return existingInFlight;
+    }
+
+    const probeTask = this.runHealthProbe(vpsProfile, vpsPassword)
+      .then((result) => {
+        const ttl = result.available ? VPS_HEALTH_OK_TTL_MS : VPS_HEALTH_ERR_TTL_MS;
+        this.healthCache.set(cacheKey, { result, expiresAt: Date.now() + ttl });
+        return result;
+      })
+      .finally(() => {
+        this.inFlightHealth.delete(cacheKey);
+      });
+
+    this.inFlightHealth.set(cacheKey, probeTask);
+    return probeTask;
+  }
+
+  private async runHealthProbe(
+    vpsProfile: VpsProfile,
+    vpsPassword?: string | null,
+  ): Promise<ProviderHealth> {
+    const probeOnce = () => {
+      if (this.probeFn) {
+        return this.probeFn(vpsProfile, vpsPassword);
+      }
+      const sshArgs = buildSshBaseArgs(vpsProfile);
+      const sshEnv = buildSshEnv(vpsProfile, vpsPassword);
+      const claudeBin = vpsProfile.claudeBinPath?.trim() || 'claude';
+      const probeCmd = wrapRemoteRunAs(vpsProfile.runAsUser, `${shellQuote(claudeBin)} --version`);
+      return new Promise<{ stdout: string; stderr: string; exitCode: number }>((resolve, reject) => {
         const child = spawn('ssh', [...sshArgs, probeCmd], {
           env: sshEnv,
           stdio: ['ignore', 'pipe', 'pipe'],
@@ -722,6 +825,7 @@ export class VpsClaudeAdapter implements WorkerAdapter {
           resolve({ stdout: out, stderr: err, exitCode: code ?? 1 });
         });
       });
+    };
 
     let lastErr: unknown = null;
     for (let attempt = 1; attempt <= 2; attempt++) {
@@ -744,6 +848,13 @@ export class VpsClaudeAdapter implements WorkerAdapter {
             provider: this.id,
             available: false,
             detail: 'SSH 密码认证失败（请检查用户名或密码）',
+          };
+        }
+        if (/Exceeded MaxStartups/i.test(stderr)) {
+          return {
+            provider: this.id,
+            available: false,
+            detail: 'VPS SSH 触发 MaxStartups 并发限流（建议调大 sshd MaxStartups 并开启 fail2ban）',
           };
         }
         if (attempt < 2 && isTransientSshDrop(exitCode, errLines)) {
@@ -1112,6 +1223,10 @@ export class VpsClaudeAdapter implements WorkerAdapter {
         recoverable: true,
         ts: Date.now(),
       });
+    }
+
+    if (lastExitCode === 0 || state.hasTurnModelProgress) {
+      this.markProfileHealthy(ctx.vpsProfile);
     }
 
     return {

@@ -222,16 +222,27 @@ export const ContextInspector: React.FC<ContextInspectorProps> = ({
             {/* Token Meter */}
             <div className="prism-card rounded-xl p-3">
               <div className="flex items-center justify-between text-xs">
-                <span className="font-medium text-[var(--text-secondary)]">显式 Context Pack 估算</span>
+                <span className="font-medium text-[var(--text-secondary)]">Fresh 简报包（Context Pack）</span>
                 <span className="font-mono font-semibold text-[var(--accent)]">
                   ~{totalTokens.toLocaleString()} t
                 </span>
               </div>
-              <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-hover)]">
+              <div
+                className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-hover)]"
+                title="此进度条以 32k 轻装建议值为刻度（非模型上下文上限），仅在 Fresh 重开或跨模型接力时注入"
+              >
                 <div
                   className="h-full rounded-full bg-gradient-to-r from-[#4285F4] via-[#9B72CB] to-[#5CC6FC] transition-all"
                   style={{ width: `${Math.min(100, Math.max(4, (totalTokens / 32000) * 100))}%` }}
                 />
+              </div>
+              <div className="mt-1.5 flex items-center justify-between text-[10px] text-[var(--text-muted)]">
+                <span>仅 Fresh / 换模型时注入 · 轻装参考 ≤ 32k</span>
+                <span className="font-mono">
+                  {totalTokens > 0
+                    ? `占 1M 窗口 ${Math.max(0.1, (totalTokens / 1_000_000) * 100).toFixed(1)}%`
+                    : '0%'}
+                </span>
               </div>
               <div className="mt-2.5 flex items-center justify-between">
                 <button

@@ -419,6 +419,21 @@ export function buildEnrichedCliEnv(
  * Automatically discovers binaries outside PATH and enriches PATH with the bundled Node runtime.
  */
 export function spawnCli(options: SpawnCliOptions): ChildProcess {
+  const cwd = options.cwd?.trim();
+  let cwdIsDir = false;
+  if (cwd) {
+    try {
+      cwdIsDir = fs.existsSync(cwd) && fs.statSync(cwd).isDirectory();
+    } catch {
+      cwdIsDir = false;
+    }
+  }
+  if (!cwdIsDir) {
+    throw new Error(
+      `工作区目录不存在：${cwd || '(未设置)'}（请在左侧右键项目 →「编辑项目与多目录...」选择有效的本地文件夹）`,
+    );
+  }
+
   const isWin = process.platform === 'win32';
   const resolved = resolveCliBinary(options.command);
   const env = buildEnrichedCliEnv(resolved, options.env);
