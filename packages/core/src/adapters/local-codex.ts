@@ -229,7 +229,7 @@ export function normalizeCodexEvent(
     if (type === 'error' && /^Reconnecting\.\.\./i.test(message)) {
       // Transient upstream capacity/network retry: stream live into thinking rail without staining a recovered turn
       const capacityHint = /at capacity/i.test(message)
-        ? '（OpenAI 该模型当前算力满载，如等待过久可点「停止」并切换其他 Codex 模型如 gpt-6.2-sol / gpt-5.4）'
+        ? '（OpenAI 该模型当前算力满载，如等待过久可点「停止」并切换其他 Codex 模型如 gpt-6.3-astra / gpt-6.2-sol）'
         : '';
       emit({ type: 'thinking.delta', runId, delta: `[Codex 服务端重连中] ${message}${capacityHint}\n`, ts: now });
       return;

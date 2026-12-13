@@ -71,7 +71,10 @@ export function buildAgyArgs(
   ];
 
   const rawModel = request.model?.trim() || '';
-  const clampedEffort = request.effort === 'ultra' ? 'xhigh' : request.effort === 'max' ? 'xhigh' : request.effort;
+  const clampedEffort =
+    request.effort === 'persistent' || request.effort === 'ultra' || request.effort === 'max'
+      ? 'xhigh'
+      : request.effort;
 
   if (rawModel) {
     const supported = AGY_VARIANT_EFFORTS[rawModel];

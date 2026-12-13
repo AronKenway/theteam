@@ -454,7 +454,7 @@ export function extractSyncedBothDocs(raw: string): { spec: string | null; memor
   };
 }
 
-const HEAVY_CODEX_EFFORTS = new Set<ReasoningEffort>(['high', 'xhigh', 'max', 'ultra']);
+const HEAVY_CODEX_EFFORTS = new Set<ReasoningEffort>(['high', 'xhigh', 'max', 'ultra', 'persistent']);
 const EXPLICIT_DEEP_REASONING_RE = /(?:深度推理|极限思考|严格证明|高强度推理|xhigh|ultra|max\s*effort)/i;
 
 /**

@@ -53,7 +53,7 @@ const PERIODIC_ELEMENTS: Array<{
     symbol: 'Cx',
     atomicNo: '03',
     name: 'Codex · 本地',
-    sub: 'GPT-6.2 / 6.1 / 6 / 5.6',
+    sub: 'GPT-6.3 / 6.2 / 6.1 / 6',
     accent: '#5CC6FC',
   },
 ];

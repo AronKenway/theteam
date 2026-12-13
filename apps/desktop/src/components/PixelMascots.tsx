@@ -252,7 +252,7 @@ export const PixelMascots: React.FC<PixelMascotsProps> = ({
         ? ['要让我 @Gemini 一起讨论吗?', '点顶部头像可调具体模型与档位!', '随时准备写代码 ✨']
         : who === 'iris'
           ? ['随时可以发起全员圆桌!', '点右下角圆环看浅水试管!', '喵~ Gemini 随时就绪!']
-          : ['Codex 小火球就位 🔥', '重构与边界测试交给我 ⚡', '试试 GPT-6.2-Sol Ultra 推理!'];
+          : ['Codex 小火球就位 🔥', '重构与边界测试交给我 ⚡', '试试 GPT-6.3-Astra Persist 推理!'];
     setCheer(tips[Math.floor(Math.random() * tips.length)]);
     setTimeout(() => setCheer(null), 2400);
   };

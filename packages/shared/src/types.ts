@@ -1,6 +1,6 @@
 export type ProviderId = 'claude-vps' | 'codex-local' | 'gemini-local';
 
-export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
+export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra' | 'persistent';
 
 export type PermissionTier = 'read-only' | 'guided' | 'full-auto';
 

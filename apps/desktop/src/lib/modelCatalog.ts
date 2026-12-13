@@ -6,7 +6,15 @@ export interface EffortMeta {
   desc: string;
 }
 
-export const ALL_EFFORT_ORDER: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+export const ALL_EFFORT_ORDER: ReasoningEffort[] = [
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+  'ultra',
+  'persistent',
+];
 
 export const EFFORT_META: Record<ReasoningEffort, EffortMeta> = {
   low: { value: 'low', label: 'Low', desc: '极速直答，最少推理耗费' },
@@ -14,7 +22,8 @@ export const EFFORT_META: Record<ReasoningEffort, EffortMeta> = {
   high: { value: 'high', label: 'High', desc: '深度分析，适合编码与设计' },
   xhigh: { value: 'xhigh', label: 'XHigh', desc: '高强度多步推演与排障' },
   max: { value: 'max', label: 'Max', desc: '极限思考（高难度复杂任务）' },
-  ultra: { value: 'ultra', label: 'Ultra', desc: '超高预算深度推理（仅部分 Codex 旗舰支持）' },
+  ultra: { value: 'ultra', label: 'Ultra', desc: '超高预算深度推理（支持自动任务拆解，仅部分 Codex 旗舰）' },
+  persistent: { value: 'persistent', label: 'Persist', desc: '持续推进长程复杂任务（GPT-6.3-Astra 专属）' },
 };
 
 export interface ModelSpec {
@@ -154,20 +163,29 @@ export const PROVIDER_MODELS: Record<ProviderId, ModelSpec[]> = {
       id: '',
       label: '默认模型 (Codex config.toml)',
       group: '默认',
-      efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+      efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
       defaultEffort: 'high',
+    },
+    {
+      id: 'gpt-6.3-astra',
+      label: 'GPT-6.3-Astra',
+      group: 'GPT-6.3 旗舰',
+      efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
+      defaultEffort: 'high',
+      note: '最新旗舰，支持 Persistent 长程推进',
     },
     {
       id: 'gpt-6.2-sol',
       label: 'GPT-6.2-Sol',
-      group: 'GPT-6.2 旗舰',
+      group: 'GPT-6.2 系列',
       efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
       defaultEffort: 'high',
+      note: '高速编码主力（500K 上下文）',
     },
     {
       id: 'gpt-6.2-astra',
       label: 'GPT-6.2-Astra',
-      group: 'GPT-6.2 旗舰',
+      group: 'GPT-6.2 系列',
       efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
       defaultEffort: 'high',
     },

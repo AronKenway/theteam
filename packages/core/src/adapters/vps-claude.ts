@@ -536,7 +536,8 @@ export function buildRemoteClaudeLaunch(params: {
 
   if (request.effort) {
     // Claude Code 2.1.332 natively accepts low, medium, high, xhigh, max
-    const claudeEffort = request.effort === 'ultra' ? 'max' : request.effort;
+    const claudeEffort =
+      request.effort === 'persistent' || request.effort === 'ultra' ? 'max' : request.effort;
     args.push('--effort', claudeEffort);
   }
 
