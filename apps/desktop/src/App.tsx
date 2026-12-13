@@ -49,6 +49,8 @@ import type {
   DailyActivityOverview,
   LocalCliInstallTarget,
   McpServerConfig,
+  MiracleSessionSnapshot,
+  MiracleUpdatedEvent,
   NormalizedEvent,
   PermissionTier,
   ProviderHealth,
@@ -85,6 +87,7 @@ import { ArtifactPreviewPane } from './components/ArtifactPreviewPane';
 import { AmbientAuraCanvas } from './components/AmbientAuraCanvas';
 import { ClaudeWebImportModal } from './components/ClaudeWebImportModal';
 import { ComputeNodesModal } from './components/ComputeNodesModal';
+import { MiracleTimeModal } from './components/MiracleTimeModal';
 import { ContextInspector } from './components/ContextInspector';
 import { AgentAvatar, HeaderQuotaAvatarBar, type MemberConfig } from './components/MemberAvatars';
 import { RemoteAuthGate } from './components/RemoteAuthGate';
@@ -474,6 +477,8 @@ export function App() {
   const [mcpServers, setMcpServers] = useState<McpServerConfig[]>([]);
   const [importOpen, setImportOpen] = useState(false);
   const [computeModalOpen, setComputeModalOpen] = useState(false);
+  const [miracleModalOpen, setMiracleModalOpen] = useState(false);
+  const [miracleSnapshot, setMiracleSnapshot] = useState<MiracleSessionSnapshot | null>(null);
   const [trashModalOpen, setTrashModalOpen] = useState(false);
   const [trashedTasks, setTrashedTasks] = useState<TrashedTaskItem[]>([]);
   const [journalModalOpen, setJournalModalOpen] = useState(false);
@@ -1473,6 +1478,9 @@ export function App() {
         if (ev.watch.status === 'completed' && ev.watch.pulledFiles.length > 0 && ev.watch.workspaceId === activeWorkspaceIdRef.current) {
           void refreshWorkspaceData(ev.watch.workspaceId);
         }
+      },
+      (ev: MiracleUpdatedEvent) => {
+        setMiracleSnapshot(ev.snapshot);
       },
     );
   }, [activeTaskId, refreshContextPack, refreshGlobal, refreshResearchGraph, refreshWorkspaceData, remoteAuth.status]);
@@ -3115,6 +3123,22 @@ export function App() {
                     </button>
                   );
                 })()}
+                <button
+                  type="button"
+                  onClick={() => setMiracleModalOpen(true)}
+                  title="奇迹时间：把实验 SOP、双轨实时监测与三剑客指导推送到 RayNeo iO 眼镜"
+                  className={`relative inline-flex items-center rounded-lg text-xs font-medium transition ${toolbarBtnPad} ${
+                    miracleModalOpen || miracleSnapshot?.active
+                      ? 'bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/40'
+                      : 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
+                  }`}
+                >
+                  <Sparkles className={`h-3.5 w-3.5 shrink-0 ${miracleSnapshot?.active ? 'text-emerald-400' : ''}`} />
+                  {showToolbarLabels && <span>奇迹时间</span>}
+                  {miracleSnapshot?.active && (
+                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400 shadow-[0_0_6px_#34d399]" />
+                  )}
+                </button>
                 {!isMobileViewport && activeWorkspace && (() => {
                   const researchEnabled = activeResearchGraph?.enabled ?? Boolean(activeWorkspace.researchEnabled);
                   return (
@@ -4578,6 +4602,18 @@ export function App() {
         initialTab={computeModalTarget?.tab}
         initialJobId={computeModalTarget?.jobId}
         activeWorkspaceRoot={activeWorkspace?.rootPath}
+      />
+
+      {/* Miracle Time RayNeo iO AR Glasses Copilot Modal */}
+      <MiracleTimeModal
+        open={miracleModalOpen}
+        onClose={() => setMiracleModalOpen(false)}
+        activeWorkspaceId={activeWorkspaceId}
+        activeTaskId={activeTaskId}
+        activeTaskTitle={activeTask?.title}
+        snapshot={miracleSnapshot}
+        onSnapshotChange={setMiracleSnapshot}
+        onArchivedToNotebook={() => void refreshTodayActivity()}
       />
 
       {/* Multi-Model Roundtable Modal */}

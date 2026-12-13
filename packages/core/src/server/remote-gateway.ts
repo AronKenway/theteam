@@ -667,6 +667,16 @@ export class RemoteGatewayManager {
       const s = this.verifySessionToken(bearer);
       if (s) return s;
     }
+    try {
+      const parsedUrl = new URL(req.url || '/', 'http://remote.local');
+      const queryToken = parsedUrl.searchParams.get('token')?.trim();
+      if (queryToken) {
+        const s = this.verifySessionToken(queryToken);
+        if (s) return s;
+      }
+    } catch {
+      // ignore malformed URL
+    }
     return null;
   }
 
@@ -821,7 +831,7 @@ export class RemoteGatewayManager {
         sendJson(res, 429, { error: '尝试次数过多，请 1 分钟后再试。' });
         return;
       }
-      let body: { pairToken?: string; code?: string; deviceLabel?: string };
+      let body: { pairToken?: string; code?: string; deviceLabel?: string; returnToken?: boolean };
       try {
         body = await readSmallJsonBody(req);
       } catch {
@@ -862,7 +872,7 @@ export class RemoteGatewayManager {
       this.store.addRemoteSession(session);
       const token = this.createSessionToken(session.id);
       this.setSessionCookie(req, res, token);
-      sendJson(res, 200, { ok: true, session });
+      sendJson(res, 200, body.returnToken ? { ok: true, session, token } : { ok: true, session });
       return;
     }
 

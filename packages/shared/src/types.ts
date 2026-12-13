@@ -266,6 +266,8 @@ export interface RunRequest {
   computeContextSummary?: string;
   /** Local peer collaboration bridge instructions for Gemini/Codex runs (never injected into VPS Claude). */
   peerBridgePrompt?: string;
+  /** Optional invisible runtime instructions injected into the model prompt without appearing in chat bubbles. */
+  hiddenContext?: string;
   /**
    * When true, tells adapters that support ephemeral mode (e.g. Claude CLI `--no-session-persistence`)
    * not to persist a session transcript on disk (for one-off background syncs, peer consults, roundtables, etc.).
@@ -1042,4 +1044,174 @@ export interface ActivityHeatmapResponse {
     codex: number;
   };
   workspaceId?: string;
+}
+
+// ---- Miracle Time (奇迹时间 · RayNeo iO AR Glasses Copilot) ----
+
+export type MiracleStepStatus = 'pending' | 'active' | 'done' | 'skipped';
+
+export interface MiracleSopStep {
+  id: string;
+  title: string;
+  detail?: string;
+  status: MiracleStepStatus;
+  updatedAt: string;
+}
+
+export interface MiracleTelemetryMetric {
+  k: string;
+  v: string;
+}
+
+export type MiracleTelemetryLevel = 'ok' | 'warn' | 'alert';
+
+export interface MiracleTelemetryPayload {
+  source: string;
+  label: string;
+  metrics: MiracleTelemetryMetric[];
+  cue: string;
+  level: MiracleTelemetryLevel;
+  updatedAt: string;
+}
+
+export interface MiracleReplyCard {
+  id: string;
+  runId?: string;
+  provider: ProviderId | 'system';
+  speaker: string;
+  hudText: string;
+  fullText: string;
+  createdAt: string;
+}
+
+export interface MiracleDiaryNote {
+  id: string;
+  text: string;
+  stepTitle?: string;
+  telemetrySummary?: string;
+  createdAt: string;
+  savedToNotebook?: boolean;
+}
+
+export interface MiracleComputeBrief {
+  summaryLine: string;
+  gpuPct?: number;
+  gpuTempC?: number;
+  vramUsedGb?: number;
+  vramTotalGb?: number;
+  cpuPct?: number;
+  activeJobs: number;
+  runningJobLabel?: string;
+  runningJobNode?: string;
+  runningJobElapsedMin?: number;
+  runningJobPct?: number;
+  onlineNodes: number;
+  updatedAt: string;
+}
+
+export interface MiracleQuotaBrief {
+  claudePct: number | null;
+  geminiPct: number | null;
+  codexPct: number | null;
+  summaryLine: string;
+  updatedAt: string;
+}
+
+export interface MiracleDesktopWindow {
+  handle: string;
+  title: string;
+  processName: string;
+}
+
+export interface MiracleScreenWatchConfig {
+  enabled: boolean;
+  windowHandle: string;
+  windowTitle: string;
+  goal: string;
+  intervalSec: number;
+  running: boolean;
+  lastRunAt?: string;
+  lastError?: string;
+}
+
+export interface MiracleSessionSnapshot {
+  active: boolean;
+  sessionId?: string;
+  title: string;
+  workspaceId?: string;
+  taskId?: string;
+  defaultProvider: ProviderId;
+  startedAt?: string;
+  jarvisAutoListen: boolean;
+  steps: MiracleSopStep[];
+  currentStepIndex: number;
+  telemetry: MiracleTelemetryPayload | null;
+  screenWatch: MiracleScreenWatchConfig;
+  latestReply: MiracleReplyCard | null;
+  recentReplies: MiracleReplyCard[];
+  diaryNotes: MiracleDiaryNote[];
+  compute: MiracleComputeBrief;
+  quotas: MiracleQuotaBrief;
+  pendingApprovals: ApprovalRequest[];
+  telemetryEndpointUrl: string;
+  updatedAt: string;
+}
+
+export interface MiracleUpdatedEvent {
+  type: 'miracle.updated';
+  snapshot: MiracleSessionSnapshot;
+  ts: number;
+}
+
+export interface StartMiracleSessionInput {
+  title?: string;
+  workspaceId?: string;
+  taskId?: string;
+  defaultProvider?: ProviderId;
+  jarvisAutoListen?: boolean;
+  steps?: Array<{ title: string; detail?: string }>;
+  screenWatch?: {
+    enabled?: boolean;
+    windowHandle?: string;
+    windowTitle?: string;
+    goal?: string;
+    intervalSec?: number;
+  };
+}
+
+export interface MiracleSopUpdateInput {
+  action: 'next' | 'prev' | 'complete' | 'select' | 'replace' | 'add' | 'remove';
+  stepIndex?: number;
+  stepId?: string;
+  title?: string;
+  detail?: string;
+  steps?: Array<{ title: string; detail?: string; status?: MiracleStepStatus }>;
+}
+
+export interface MiracleTelemetryInput {
+  source?: string;
+  label?: string;
+  metrics?: Array<{ k: string; v: string | number }>;
+  cue?: string;
+  level?: MiracleTelemetryLevel;
+}
+
+export interface MiracleAskInput {
+  question: string;
+  provider?: ProviderId | 'trio';
+  photoBase64?: string;
+  photoMime?: string;
+  photoName?: string;
+  source?: 'glasses-voice' | 'phone-text' | 'phone-photo' | 'desktop';
+}
+
+export interface MiracleDiaryAddInput {
+  text: string;
+}
+
+export interface MiracleScreenWatchStartInput {
+  windowHandle?: string;
+  windowTitle?: string;
+  goal: string;
+  intervalSec?: number;
 }

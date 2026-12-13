@@ -50,6 +50,8 @@ export interface StartRunInput {
   teamRoleMode?: TeamRoleMode;
   computePolicy?: ComputePolicy;
   preferredComputeNodeId?: string;
+  /** Optional invisible context injected into model prompt without cluttering the visible user chat bubble. */
+  hiddenContext?: string;
 }
 
 export interface BlindProposalInput {
@@ -85,6 +87,8 @@ export interface ParallelReviewInput {
   providers: ProviderId[];
   userMessage?: string;
   includeGitDiff?: boolean;
+  /** Optional invisible context injected into model prompt without cluttering the visible user chat bubble. */
+  hiddenContext?: string;
 }
 
 export interface RoundtableInput {

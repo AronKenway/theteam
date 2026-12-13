@@ -49,6 +49,15 @@ import type {
   LocalCliInstallTarget,
   McpProbeResult,
   McpServerConfig,
+  MiracleAskInput,
+  MiracleDesktopWindow,
+  MiracleDiaryAddInput,
+  MiracleDiaryNote,
+  MiracleScreenWatchStartInput,
+  MiracleSessionSnapshot,
+  MiracleSopUpdateInput,
+  MiracleTelemetryInput,
+  MiracleUpdatedEvent,
   NormalizedEvent,
   ResearchUpdatedEvent,
   ParallelReviewInput,
@@ -61,6 +70,7 @@ import type {
   SaveVpsProfileInput,
   SideAskInput,
   SkillItem,
+  StartMiracleSessionInput,
   StartRunInput,
   TaskState,
   TrashedTaskItem,
@@ -1072,6 +1082,73 @@ export const daemonApi = {
       `/api/remote-access/sessions/${encodeURIComponent(sessionId)}`,
       { method: 'DELETE' },
     ),
+
+  // ---- Miracle Time (奇迹时间 · RayNeo iO AR Glasses Copilot) ----
+  getMiracleState: () => apiFetch<{ snapshot: MiracleSessionSnapshot }>('/api/miracle/state'),
+  startMiracleSession: (input: StartMiracleSessionInput) =>
+    apiFetch<{ snapshot: MiracleSessionSnapshot }>('/api/miracle/session/start', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  stopMiracleSession: (archiveToNotebook = true) =>
+    apiFetch<{
+      snapshot: MiracleSessionSnapshot;
+      archivedEntryTitle?: string;
+      archivedEntryId?: string;
+    }>('/api/miracle/session/stop', {
+      method: 'POST',
+      body: JSON.stringify({ archiveToNotebook }),
+    }),
+  extractMiracleSop: (taskId?: string, markdown?: string) =>
+    apiFetch<{ steps: Array<{ title: string; detail?: string }> }>('/api/miracle/sop/extract', {
+      method: 'POST',
+      body: JSON.stringify({ taskId, markdown }),
+    }),
+  updateMiracleSop: (input: MiracleSopUpdateInput) =>
+    apiFetch<{ snapshot: MiracleSessionSnapshot }>('/api/miracle/sop', {
+      method: 'PATCH',
+      body: JSON.stringify(input),
+    }),
+  pushMiracleTelemetry: (input: MiracleTelemetryInput) =>
+    apiFetch<{ ok: boolean; snapshot: MiracleSessionSnapshot }>('/api/miracle/telemetry', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  listMiracleWindows: () =>
+    apiFetch<{ windows: MiracleDesktopWindow[] }>('/api/miracle/screen-watch/windows'),
+  startMiracleScreenWatch: (input: MiracleScreenWatchStartInput) =>
+    apiFetch<{ snapshot: MiracleSessionSnapshot }>('/api/miracle/screen-watch/start', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  stopMiracleScreenWatch: () =>
+    apiFetch<{ snapshot: MiracleSessionSnapshot }>('/api/miracle/screen-watch/stop', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  snapMiracleScreenWatch: (goal?: string) =>
+    apiFetch<{ snapshot: MiracleSessionSnapshot }>('/api/miracle/screen-watch/snap', {
+      method: 'POST',
+      body: JSON.stringify({ goal }),
+    }),
+  askMiracleTeam: (input: MiracleAskInput) =>
+    apiFetch<{ ok: boolean; runIds: string[]; snapshot: MiracleSessionSnapshot }>('/api/miracle/ask', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  addMiracleDiary: (input: MiracleDiaryAddInput) =>
+    apiFetch<{ note: MiracleDiaryNote; snapshot: MiracleSessionSnapshot }>('/api/miracle/diary', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  resolveMiracleApproval: (approvalId: string, decision: 'allow' | 'deny' | 'pause') =>
+    apiFetch<{ ok: boolean; snapshot: MiracleSessionSnapshot }>(
+      `/api/miracle/approval/${encodeURIComponent(approvalId)}`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ decision }),
+      },
+    ),
 };
 
 export function subscribeEvents(
@@ -1079,6 +1156,7 @@ export function subscribeEvents(
   onStatus?: (connected: boolean) => void,
   onResearch?: (ev: ResearchUpdatedEvent) => void,
   onComputeWatch?: (ev: ComputeWatchUpdatedEvent) => void,
+  onMiracle?: (ev: MiracleUpdatedEvent) => void,
 ): () => void {
   let ws: WebSocket | null = null;
   let closed = false;
@@ -1105,7 +1183,8 @@ export function subscribeEvents(
           const parsed = JSON.parse(String(msg.data)) as
             | NormalizedEvent
             | ResearchUpdatedEvent
-            | ComputeWatchUpdatedEvent;
+            | ComputeWatchUpdatedEvent
+            | MiracleUpdatedEvent;
           // Non-run broadcasts stay out of the run event stream.
           if (parsed.type === 'research.updated') {
             onResearch?.(parsed);
@@ -1113,6 +1192,10 @@ export function subscribeEvents(
           }
           if (parsed.type === 'compute.watch.updated') {
             onComputeWatch?.(parsed);
+            return;
+          }
+          if (parsed.type === 'miracle.updated') {
+            onMiracle?.(parsed);
             return;
           }
           onEvent(parsed);

@@ -13,6 +13,12 @@ import type {
   CreateResearchNodeInput,
   CreateWorkspaceInput,
   ImportVpsSessionInput,
+  MiracleAskInput,
+  MiracleDiaryAddInput,
+  MiracleScreenWatchStartInput,
+  MiracleSopUpdateInput,
+  MiracleTelemetryInput,
+  MiracleUpdatedEvent,
   NormalizedEvent,
   ParallelReviewInput,
   ProviderId,
@@ -27,6 +33,7 @@ import type {
   SaveVpsProfileInput,
   RemoteAccessConfig,
   SideAskInput,
+  StartMiracleSessionInput,
   StartRunInput,
   UpdateTaskDocsInput,
   UpdateWorkspaceInput,
@@ -35,6 +42,7 @@ import type {
 
 const execFileAsync = promisify(execFile);
 import { HarnessOrchestrator } from '../runtime/orchestrator.js';
+import { MiracleSessionManager } from '../runtime/miracle-session.js';
 import { VirtualPathMapper } from '../bridge/virtual-fs.js';
 import { detectArtifactFromPath } from '../runtime/artifact-detector.js';
 import {
@@ -98,6 +106,7 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
   const vpsBrowserManager = new VpsBrowserManager();
   const vpsClaudeLoginManager = new VpsClaudeLoginManager();
   const computeManager = orchestrator.compute;
+  const miracleSession = new MiracleSessionManager(orchestrator, port);
   const wsClients = new Set<WebSocket>();
   const wsAlive = new WeakMap<WebSocket, boolean>();
   let localMcpsAutoSeeded = false;
@@ -141,6 +150,8 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
   orchestrator.on('research', onResearch);
   const onComputeWatch = (payload: Record<string, unknown>) => broadcast(payload);
   orchestrator.on('compute-watch', onComputeWatch);
+  const onMiracle = (payload: MiracleUpdatedEvent) => broadcast(payload as unknown as Record<string, unknown>);
+  miracleSession.on('miracle', onMiracle);
   // Resume any unfinished long-running remote compute job watches left in SQLite across restarts
   orchestrator.computeWatchdog.resumeFromStore();
 
@@ -1893,6 +1904,103 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         return sendJson(res, 200, { exported });
       }
 
+      // ---- Miracle Time (奇迹时间 · RayNeo iO AR Glasses Copilot) ----
+      if (method === 'GET' && pathname === '/api/miracle/state') {
+        const snapshot = await miracleSession.getFreshSnapshot();
+        return sendJson(res, 200, { snapshot });
+      }
+
+      if (method === 'POST' && pathname === '/api/miracle/session/start') {
+        const body = await readJsonBody<StartMiracleSessionInput>(req).catch(() => ({} as StartMiracleSessionInput));
+        const snapshot = await miracleSession.startSession(body);
+        return sendJson(res, 200, { snapshot });
+      }
+
+      if (method === 'POST' && pathname === '/api/miracle/session/stop') {
+        const body = await readJsonBody<{ archiveToNotebook?: boolean }>(req).catch(
+          () => ({ archiveToNotebook: true }),
+        );
+        const result = miracleSession.stopSession(body.archiveToNotebook !== false);
+        return sendJson(res, 200, result);
+      }
+
+      if (method === 'POST' && pathname === '/api/miracle/sop/extract') {
+        const body = await readJsonBody<{ taskId?: string; markdown?: string }>(req).catch(
+          () => ({} as { taskId?: string; markdown?: string }),
+        );
+        const steps = miracleSession.extractSopFromTask(body.taskId, body.markdown);
+        return sendJson(res, 200, { steps });
+      }
+
+      if (method === 'PATCH' && pathname === '/api/miracle/sop') {
+        const body = await readJsonBody<MiracleSopUpdateInput>(req);
+        const snapshot = miracleSession.updateSop(body);
+        return sendJson(res, 200, { snapshot });
+      }
+
+      if (method === 'POST' && pathname === '/api/miracle/telemetry') {
+        const body = await readJsonBody<MiracleTelemetryInput>(req);
+        const snapshot = miracleSession.pushTelemetry(body);
+        return sendJson(res, 200, { ok: true, snapshot });
+      }
+
+      if (method === 'GET' && pathname === '/api/miracle/screen-watch/windows') {
+        const windows = await miracleSession.listDesktopWindows();
+        return sendJson(res, 200, { windows });
+      }
+
+      if (method === 'POST' && pathname === '/api/miracle/screen-watch/start') {
+        const body = await readJsonBody<MiracleScreenWatchStartInput>(req);
+        const snapshot = miracleSession.startScreenWatch(body);
+        return sendJson(res, 200, { snapshot });
+      }
+
+      if (method === 'POST' && pathname === '/api/miracle/screen-watch/stop') {
+        const snapshot = miracleSession.stopScreenWatch();
+        return sendJson(res, 200, { snapshot });
+      }
+
+      if (method === 'POST' && pathname === '/api/miracle/screen-watch/snap') {
+        const body = await readJsonBody<{ goal?: string }>(req).catch(() => ({} as { goal?: string }));
+        const snapshot = await miracleSession.snapScreenWatchNow(body.goal);
+        return sendJson(res, 200, { snapshot });
+      }
+
+      if (method === 'POST' && pathname === '/api/miracle/ask') {
+        const body = await readJsonBody<MiracleAskInput>(req);
+        const result = await miracleSession.askTeam(body);
+        return sendJson(res, 202, result);
+      }
+
+      if (method === 'POST' && pathname === '/api/miracle/diary') {
+        const body = await readJsonBody<MiracleDiaryAddInput>(req);
+        const result = miracleSession.addDiaryNote(body);
+        return sendJson(res, 200, result);
+      }
+
+      const miracleApprovalMatch = pathname.match(/^\/api\/miracle\/approval\/([^/]+)$/);
+      if (method === 'POST' && miracleApprovalMatch) {
+        const approvalId = decodeURIComponent(miracleApprovalMatch[1]);
+        const body = await readJsonBody<{ decision: 'allow' | 'deny' | 'pause' }>(req);
+        if (body.decision === 'pause') {
+          const reqObj = orchestrator.pauseApprovalAutoResolve(approvalId);
+          return sendJson(res, reqObj ? 200 : 404, {
+            ok: Boolean(reqObj),
+            snapshot: miracleSession.getSnapshot(),
+          });
+        }
+        const pendingItem = orchestrator.approvals.listPending().find((p) => p.approvalId === approvalId);
+        const mappedDecision =
+          body.decision === 'allow'
+            ? (pendingItem?.autoResolveDecision ?? 'allow-once')
+            : 'deny';
+        const ok = orchestrator.resolveApproval(approvalId, mappedDecision);
+        return sendJson(res, ok ? 200 : 404, {
+          ok,
+          snapshot: miracleSession.getSnapshot(),
+        });
+      }
+
       sendJson(res, 404, { error: `Route not found: ${method} ${pathname}` });
     } catch (err) {
       sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
@@ -1954,6 +2062,8 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
       orchestrator.off('event', onEvent);
       orchestrator.off('research', onResearch);
       orchestrator.off('compute-watch', onComputeWatch);
+      miracleSession.off('miracle', onMiracle);
+      miracleSession.close();
       await remoteGateway.stop();
       vpsClaudeLoginManager.closeAll();
       vpsBrowserManager.closeAll();
