@@ -15,6 +15,11 @@ import {
   getBundledComputeAgentVersion,
 } from './compute-manager.js';
 import { HarnessStore } from '../storage/workspace-store.js';
+import {
+  checkForAppUpdate,
+  getAppUpdateProgress,
+  startDownloadAndInstallUpdate,
+} from '../runtime/updater.js';
 
 export const DEFAULT_COMPUTE_CLIENT_PORT = 47980;
 const COMPUTE_CLIENT_SETTINGS_KEY = 'compute_client_settings';
@@ -716,6 +721,32 @@ export async function startComputeClientServer(
         }
       }
 
+      // ---- App Version & One-Click GitHub Releases Updater ----
+      if (method === 'GET' && pathname === '/api/app/version') {
+        return sendJson(res, 200, {
+          version: options.version || '0.1.29',
+          product: 'compute-client',
+        });
+      }
+      if (method === 'GET' && pathname === '/api/app/check-update') {
+        const info = await checkForAppUpdate({
+          product: 'compute-client',
+          currentVersion: options.version,
+        });
+        return sendJson(res, 200, info);
+      }
+      if (method === 'POST' && pathname === '/api/app/update/start') {
+        const body = await readJsonBody<{ downloadUrl?: string; assetName?: string }>(req);
+        if (!body.downloadUrl || !body.assetName) {
+          return sendJson(res, 400, { error: 'downloadUrl 和 assetName 不能为空' });
+        }
+        const progress = startDownloadAndInstallUpdate(body.downloadUrl, body.assetName);
+        return sendJson(res, 200, progress);
+      }
+      if (method === 'GET' && pathname === '/api/app/update/status') {
+        return sendJson(res, 200, getAppUpdateProgress());
+      }
+
       // ---- Health & Settings ----
       if (method === 'GET' && pathname === '/api/health') {
         return sendJson(res, 200, {
@@ -945,6 +976,7 @@ export async function startComputeClientServer(
         const body = await readJsonBody<{
           statuses?: Array<'failed' | 'killed' | 'completed'>;
           jobIds?: string[];
+          ownerScope?: string;
         }>(req);
         return sendJson(res, 200, await compute.cleanupNodeJobs(id, body));
       }

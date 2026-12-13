@@ -544,6 +544,9 @@ describe('ComputeManager & Python Compute Agent', () => {
       expect(imported.metrics.online).toBe(true);
       expect(imported.metrics.role).toBe('member');
       expect(imported.metrics.userId).toBe('alice');
+      expect(Array.isArray(imported.metrics.cpuPerCorePercent)).toBe(true);
+      expect((imported.metrics.cpuPerCorePercent?.length ?? 0) > 0).toBe(true);
+      expect(typeof imported.metrics.uptimeSeconds).toBe('number');
 
       // 3. Both Admin and Alice sync files to the SAME subdir name — must be strictly jailed!
       const adminWs = path.join(adminDataDir, 'ws-admin');
@@ -598,6 +601,17 @@ describe('ComputeManager & Python Compute Agent', () => {
       const adminJobs = await adminMgr.listNodeJobs(adminNode.id);
       const seenAliceJob = adminJobs.find((j) => j.id === aliceJob.id);
       expect(seenAliceJob?.owner).toBe('alice');
+
+      // Admin cleaning with ownerScope='mine' removes ONLY admin's completed job, keeping Alice's intact!
+      const scopedCleanup = await adminMgr.cleanupNodeJobs(adminNode.id, {
+        statuses: ['completed'],
+        ownerScope: 'mine',
+      });
+      expect(scopedCleanup.deletedIds).toContain(adminJob.id);
+      expect(scopedCleanup.deletedIds).not.toContain(aliceJob.id);
+      const jobsAfterScopedCleanup = await adminMgr.listNodeJobs(adminNode.id);
+      expect(jobsAfterScopedCleanup.map((j) => j.id)).toContain(aliceJob.id);
+      expect(jobsAfterScopedCleanup.map((j) => j.id)).not.toContain(adminJob.id);
 
       // 5. Admin lists users and revokes Alice — Alice's token immediately fails!
       const usersBefore = await adminMgr.listNodeUsers(adminNode.id);

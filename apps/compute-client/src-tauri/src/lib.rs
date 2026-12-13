@@ -198,6 +198,42 @@ if ($res -eq [System.Windows.Forms.DialogResult]::OK -and $dlg.SelectedPath) {
     }
 }
 
+#[tauri::command]
+fn exit_app(app: tauri::AppHandle) {
+    app.exit(0);
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("Only http(s) URLs are allowed".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("cmd")
+            .args(["/C", "start", "", trimmed])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open").arg(trimmed).spawn().map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open").arg(trimmed).spawn().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let port: u16 = std::env::var("THETEAM_COMPUTE_PORT")
@@ -213,7 +249,12 @@ pub fn run() {
             child: Mutex::new(child),
             port,
         })
-        .invoke_handler(tauri::generate_handler![get_compute_daemon_url, pick_folder])
+        .invoke_handler(tauri::generate_handler![
+            get_compute_daemon_url,
+            pick_folder,
+            exit_app,
+            open_external_url
+        ])
         .build(tauri::generate_context!())
         .expect("error while building The Team Compute")
         .run(|app_handle, event| {

@@ -42,8 +42,36 @@ export function getAppUpdateProgress(): AppUpdateProgress {
   return { ...currentProgress };
 }
 
-export function getCurrentAppVersion(): string {
-  const fromEnv = process.env.THETEAM_APP_VERSION?.trim();
+export type AppUpdateProduct = 'desktop' | 'compute-client';
+
+export interface ReleaseAssetCandidate {
+  name?: string;
+  size?: number;
+  browser_download_url?: string;
+}
+
+export function selectReleaseAsset(
+  assets: ReleaseAssetCandidate[],
+  product: AppUpdateProduct = 'desktop',
+): ReleaseAssetCandidate | undefined {
+  if (product === 'compute-client') {
+    return (
+      assets.find((a) => a.name && /the[.\s_-]*team[.\s_-]*compute.*_x64-setup\.exe$/i.test(a.name)) ??
+      assets.find((a) => a.name && /compute.*_x64-setup\.exe$/i.test(a.name)) ??
+      assets.find((a) => a.name && /compute.*\.exe$/i.test(a.name))
+    );
+  }
+  return (
+    assets.find((a) => a.name && /_x64-setup\.exe$/i.test(a.name) && !/compute/i.test(a.name)) ??
+    assets.find((a) => a.name && /\.exe$/i.test(a.name) && !/compute/i.test(a.name))
+  );
+}
+
+export function getCurrentAppVersion(product: AppUpdateProduct = 'desktop'): string {
+  const fromEnv =
+    product === 'compute-client'
+      ? process.env.THETEAM_COMPUTE_VERSION?.trim() || process.env.THETEAM_APP_VERSION?.trim()
+      : process.env.THETEAM_APP_VERSION?.trim();
   if (fromEnv) return fromEnv.replace(/^v/i, '');
 
   const dir = path.dirname(fileURLToPath(import.meta.url));
@@ -94,8 +122,12 @@ export function validateReleaseDownloadUrl(url: string, assetName: string): { sa
   return { safeName };
 }
 
-export async function checkForAppUpdate(): Promise<AppUpdateInfo> {
-  const currentVersion = getCurrentAppVersion();
+export async function checkForAppUpdate(options?: {
+  product?: AppUpdateProduct;
+  currentVersion?: string;
+}): Promise<AppUpdateInfo> {
+  const product: AppUpdateProduct = options?.product ?? 'desktop';
+  const currentVersion = (options?.currentVersion?.trim() || getCurrentAppVersion(product)).replace(/^v/i, '');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 12000);
 
@@ -103,7 +135,7 @@ export async function checkForAppUpdate(): Promise<AppUpdateInfo> {
     const res = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`, {
       headers: {
         Accept: 'application/vnd.github+json',
-        'User-Agent': `TheTeam-Desktop/${currentVersion}`,
+        'User-Agent': `${product === 'compute-client' ? 'TheTeam-Compute' : 'TheTeam-Desktop'}/${currentVersion}`,
       },
       signal: controller.signal,
     });
@@ -118,18 +150,12 @@ export async function checkForAppUpdate(): Promise<AppUpdateInfo> {
       body?: string;
       html_url?: string;
       published_at?: string;
-      assets?: Array<{
-        name?: string;
-        size?: number;
-        browser_download_url?: string;
-      }>;
+      assets?: ReleaseAssetCandidate[];
     };
 
     const latestVersion = (data.tag_name || currentVersion).trim().replace(/^v/i, '');
     const assets = Array.isArray(data.assets) ? data.assets : [];
-    const setupAsset =
-      assets.find((a) => a.name && /_x64-setup\.exe$/i.test(a.name)) ??
-      assets.find((a) => a.name && /\.exe$/i.test(a.name));
+    const setupAsset = selectReleaseAsset(assets, product);
 
     return {
       currentVersion,

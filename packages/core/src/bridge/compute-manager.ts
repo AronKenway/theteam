@@ -579,7 +579,11 @@ export class ComputeManager {
   private readonly localJobLogStreams = new Map<string, fs.WriteStream>();
   private readonly localJobExitListeners = new Set<(jobId: string) => void>();
   private localRuntimesCache: { ts: number; runtimes: ComputeNodeMetrics['runtimes'] } | null = null;
-  private lastLocalCpuSample: { idle: number; total: number } | null = null;
+  private lastLocalCpuSample: {
+    idle: number;
+    total: number;
+    cores: Array<{ idle: number; total: number }>;
+  } | null = null;
 
   constructor(store: HarnessStore) {
     this.store = store;
@@ -937,17 +941,28 @@ export class ComputeManager {
     }
   }
 
-  private sampleLocalCpuSnapshot(): { idle: number; total: number } {
+  private sampleLocalCpuSnapshot(): {
+    idle: number;
+    total: number;
+    cores: Array<{ idle: number; total: number }>;
+  } {
     let idle = 0;
     let total = 0;
+    const cores: Array<{ idle: number; total: number }> = [];
     for (const cpu of os.cpus()) {
-      idle += cpu.times.idle;
-      total += cpu.times.user + cpu.times.nice + cpu.times.sys + cpu.times.irq + cpu.times.idle;
+      const cIdle = cpu.times.idle;
+      const cTotal = cpu.times.user + cpu.times.nice + cpu.times.sys + cpu.times.irq + cpu.times.idle;
+      idle += cIdle;
+      total += cTotal;
+      cores.push({ idle: cIdle, total: cTotal });
     }
-    return { idle, total };
+    return { idle, total, cores };
   }
 
-  private async sampleLocalCpuPercent(): Promise<number | undefined> {
+  private async sampleLocalCpuUsage(): Promise<{
+    cpuPercent?: number;
+    cpuPerCorePercent?: number[];
+  }> {
     let prev = this.lastLocalCpuSample;
     if (!prev) {
       prev = this.sampleLocalCpuSnapshot();
@@ -957,8 +972,21 @@ export class ComputeManager {
     this.lastLocalCpuSample = next;
     const totalDelta = next.total - prev.total;
     const idleDelta = next.idle - prev.idle;
-    if (totalDelta <= 0) return undefined;
-    return Math.max(0, Math.min(100, Math.round((1 - idleDelta / totalDelta) * 1000) / 10));
+    const cpuPercent =
+      totalDelta > 0
+        ? Math.max(0, Math.min(100, Math.round((1 - idleDelta / totalDelta) * 1000) / 10))
+        : undefined;
+    let cpuPerCorePercent: number[] | undefined;
+    if (prev.cores.length === next.cores.length && next.cores.length > 0) {
+      cpuPerCorePercent = next.cores.map((cur, idx) => {
+        const prv = prev!.cores[idx];
+        const td = cur.total - prv.total;
+        const id = cur.idle - prv.idle;
+        if (td <= 0) return 0;
+        return Math.max(0, Math.min(100, Math.round((1 - id / td) * 1000) / 10));
+      });
+    }
+    return { cpuPercent, cpuPerCorePercent };
   }
 
   async getLocalMetrics(): Promise<ComputeNodeMetrics> {
@@ -970,9 +998,16 @@ export class ComputeManager {
       const runtimes = await probeLocalRuntimes();
       this.localRuntimesCache = { ts: Date.now(), runtimes };
     }
-    const [gpus, cpuPercent] = await Promise.all([
+    const cpus = os.cpus();
+    const firstCpu = cpus[0];
+    const cpuModel = firstCpu?.model ? firstCpu.model.replace(/\s+/g, ' ').trim() : undefined;
+    const cpuSpeedGHz =
+      firstCpu?.speed && Number.isFinite(firstCpu.speed) && firstCpu.speed > 0
+        ? Math.round((firstCpu.speed / 1000) * 100) / 100
+        : undefined;
+    const [gpus, cpuUsage] = await Promise.all([
       queryLocalNvidiaGpus(),
-      this.sampleLocalCpuPercent(),
+      this.sampleLocalCpuUsage(),
     ]);
     return {
       nodeId: 'local',
@@ -982,8 +1017,12 @@ export class ComputeManager {
       latencyMs: 0,
       hostname: os.hostname(),
       platform: `${os.type()} ${os.release()} (${os.arch()})`,
-      cpuCores: os.cpus().length,
-      cpuPercent,
+      cpuCores: cpus.length,
+      cpuPercent: cpuUsage.cpuPercent,
+      cpuModel,
+      cpuSpeedGHz,
+      cpuPerCorePercent: cpuUsage.cpuPerCorePercent,
+      uptimeSeconds: Math.floor(os.uptime()),
       memoryUsedMB: usedMemMB,
       memoryTotalMB: totalMemMB,
       gpus,
@@ -1557,6 +1596,12 @@ export class ComputeManager {
         platform: res.data.platform,
         cpuCores: res.data.cpuCores,
         cpuPercent: res.data.cpuPercent,
+        cpuModel: typeof res.data.cpuModel === 'string' ? res.data.cpuModel : undefined,
+        cpuSpeedGHz: typeof res.data.cpuSpeedGHz === 'number' ? res.data.cpuSpeedGHz : undefined,
+        cpuPerCorePercent: Array.isArray(res.data.cpuPerCorePercent)
+          ? res.data.cpuPerCorePercent.filter((n): n is number => typeof n === 'number' && Number.isFinite(n))
+          : undefined,
+        uptimeSeconds: typeof res.data.uptimeSeconds === 'number' ? res.data.uptimeSeconds : undefined,
         memoryUsedMB: res.data.memoryUsedMB,
         memoryTotalMB: res.data.memoryTotalMB,
         diskFreeGB: res.data.diskFreeGB,
@@ -2041,7 +2086,7 @@ export class ComputeManager {
 
   async cleanupNodeJobs(
     nodeId: string,
-    opts?: { statuses?: Array<'failed' | 'killed' | 'completed'>; jobIds?: string[] },
+    opts?: { statuses?: Array<'failed' | 'killed' | 'completed'>; jobIds?: string[]; ownerScope?: string },
   ): Promise<{ ok: boolean; deletedIds: string[]; deletedCount: number }> {
     if (nodeId === 'local') {
       return this.cleanupLocalJobs(opts);
@@ -2054,6 +2099,7 @@ export class ComputeManager {
         {
           ...(opts?.statuses ? { statuses: opts.statuses } : {}),
           ...(opts?.jobIds ? { jobIds: opts.jobIds } : {}),
+          ...(opts?.ownerScope ? { ownerScope: opts.ownerScope } : {}),
         },
         12_000,
       );

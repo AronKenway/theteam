@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   Check,
+  ChevronDown,
   Copy,
   Cpu,
   Download,
@@ -139,6 +140,9 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
   const logBoxRef = useRef<HTMLPreElement>(null);
   const [deletingJobId, setDeletingJobId] = useState<string | null>(null);
   const [cleaningJobs, setCleaningJobs] = useState(false);
+  const [jobOwnerFilter, setJobOwnerFilter] = useState<'mine' | 'all' | string>('mine');
+  const [jobOnlyRunning, setJobOnlyRunning] = useState(false);
+  const [cleanupMenuOpen, setCleanupMenuOpen] = useState(false);
   const [jobContextMenu, setJobContextMenu] = useState<{
     x: number;
     y: number;
@@ -753,12 +757,19 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
     }
   };
 
-  const handleCleanupJobs = async (statuses: Array<'failed' | 'killed' | 'completed'>) => {
+  const handleCleanupJobs = async (
+    statuses: Array<'failed' | 'killed' | 'completed'>,
+    ownerScope?: string,
+  ) => {
     if (!activeTargetId || cleaningJobs) return;
     setCleaningJobs(true);
+    setCleanupMenuOpen(false);
     setJobError(null);
     try {
-      const res = await daemonApi.cleanupComputeJobs(activeTargetId, { statuses });
+      const res = await daemonApi.cleanupComputeJobs(activeTargetId, {
+        statuses,
+        ...(ownerScope ? { ownerScope } : {}),
+      });
       const deletedSet = new Set(res.deletedIds);
       if (deletedSet.size > 0) {
         setJobs((prev) => {
@@ -778,6 +789,18 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
       setCleaningJobs(false);
     }
   };
+
+  useEffect(() => {
+    if (!cleanupMenuOpen) return;
+    const onWinClick = () => setCleanupMenuOpen(false);
+    window.addEventListener('click', onWinClick);
+    return () => window.removeEventListener('click', onWinClick);
+  }, [cleanupMenuOpen]);
+
+  useEffect(() => {
+    setJobOwnerFilter('mine');
+    setCleanupMenuOpen(false);
+  }, [selectedId]);
 
   if (!open) return null;
 
@@ -1020,16 +1043,27 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                     />
                   </div>
                   {localMetrics.gpus?.[0] && (
-                    <div>
+                    <div className="space-y-1">
                       <div className="flex items-center justify-between text-[10px] text-[var(--text-secondary)]">
                         <span className="truncate">{localMetrics.gpus[0].name}</span>
                         <span className="shrink-0 font-mono">
-                          {(localMetrics.gpus[0].memoryUsedMiB / 1024).toFixed(1)}/
-                          {(localMetrics.gpus[0].memoryTotalMiB / 1024).toFixed(0)}G ·{' '}
-                          {localMetrics.gpus[0].utilizationPct}%
+                          利用率 {localMetrics.gpus[0].utilizationPct}%
                         </span>
                       </div>
-                      <div className="mt-0.5 h-1 w-full overflow-hidden rounded-full bg-white/10">
+                      <div className="h-1 w-full overflow-hidden rounded-full bg-white/10">
+                        <div
+                          className="h-full rounded-full bg-gradient-to-r from-emerald-400 to-[#5CC6FC] transition-all"
+                          style={{ width: `${Math.min(100, Math.round(localMetrics.gpus[0].utilizationPct))}%` }}
+                        />
+                      </div>
+                      <div className="flex items-center justify-between text-[9.5px] text-[var(--text-muted)]">
+                        <span>显存</span>
+                        <span className="font-mono">
+                          {(localMetrics.gpus[0].memoryUsedMiB / 1024).toFixed(1)}/
+                          {(localMetrics.gpus[0].memoryTotalMiB / 1024).toFixed(0)}G
+                        </span>
+                      </div>
+                      <div className="h-1 w-full overflow-hidden rounded-full bg-white/10">
                         <div
                           className="h-full rounded-full bg-gradient-to-r from-[#5CC6FC] to-[#9B72CB] transition-all"
                           style={{
@@ -1139,14 +1173,26 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                             />
                           </div>
                           {primaryGpu && (
-                            <div>
+                            <div className="space-y-1">
                               <div className="flex items-center justify-between text-[10px] text-[var(--text-secondary)]">
                                 <span className="truncate">{primaryGpu.name}</span>
                                 <span className="shrink-0 font-mono">
-                                  {(primaryGpu.memoryUsedMiB / 1024).toFixed(1)}/{(primaryGpu.memoryTotalMiB / 1024).toFixed(0)}G · {primaryGpu.utilizationPct}%
+                                  利用率 {primaryGpu.utilizationPct}%
                                 </span>
                               </div>
-                              <div className="mt-0.5 h-1 w-full overflow-hidden rounded-full bg-white/10">
+                              <div className="h-1 w-full overflow-hidden rounded-full bg-white/10">
+                                <div
+                                  className="h-full rounded-full bg-gradient-to-r from-emerald-400 to-[#5CC6FC] transition-all"
+                                  style={{ width: `${Math.min(100, Math.round(primaryGpu.utilizationPct))}%` }}
+                                />
+                              </div>
+                              <div className="flex items-center justify-between text-[9.5px] text-[var(--text-muted)]">
+                                <span>显存</span>
+                                <span className="font-mono">
+                                  {(primaryGpu.memoryUsedMiB / 1024).toFixed(1)}/{(primaryGpu.memoryTotalMiB / 1024).toFixed(0)}G
+                                </span>
+                              </div>
+                              <div className="h-1 w-full overflow-hidden rounded-full bg-white/10">
                                 <div
                                   className="h-full rounded-full bg-gradient-to-r from-[#5CC6FC] to-[#9B72CB] transition-all"
                                   style={{
@@ -1627,32 +1673,82 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
 
                     {/* Local Jobs List + Live Log */}
                     {(() => {
+                      const runningCount = jobs.filter((j) => j.status === 'running').length;
                       const failedOrKilledCount = jobs.filter(
                         (j) => j.status === 'failed' || j.status === 'killed',
                       ).length;
+                      const completedCount = jobs.filter((j) => j.status === 'completed').length;
+                      const cleanableCount = failedOrKilledCount + completedCount;
+                      const visibleJobs = jobOnlyRunning ? jobs.filter((j) => j.status === 'running') : jobs;
                       return (
                         <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
                           <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/60 p-3">
-                            <div className="mb-2 flex items-center justify-between gap-2">
-                              <span className="text-xs font-semibold text-[var(--text-primary)]">
-                                本机作业记录 ({jobs.length})
-                              </span>
-                              <div className="flex items-center gap-2.5">
-                                {failedOrKilledCount > 0 && (
-                                  <button
-                                    type="button"
-                                    disabled={cleaningJobs}
-                                    onClick={() => void handleCleanupJobs(['failed', 'killed'])}
-                                    title="一键清理所有失败与已终止的本机作业记录"
-                                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-rose-300/85 transition hover:bg-rose-500/15 hover:text-rose-200 disabled:opacity-50"
-                                  >
-                                    {cleaningJobs ? (
-                                      <Loader2 className="h-3 w-3 animate-spin" />
-                                    ) : (
-                                      <Trash2 className="h-3 w-3" />
+                            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2">
+                                <span className="text-xs font-semibold text-[var(--text-primary)]">
+                                  本机作业记录 ({visibleJobs.length})
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => setJobOnlyRunning((v) => !v)}
+                                  className={`rounded-full border px-2 py-0.5 text-[10px] font-medium transition ${
+                                    jobOnlyRunning
+                                      ? 'border-amber-400/50 bg-amber-500/20 text-amber-200'
+                                      : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                                  }`}
+                                >
+                                  仅运行中 ({runningCount})
+                                </button>
+                              </div>
+                              <div className="flex items-center gap-2">
+                                {cleanableCount > 0 && (
+                                  <div className="relative" onClick={(e) => e.stopPropagation()}>
+                                    <button
+                                      type="button"
+                                      disabled={cleaningJobs}
+                                      onClick={() => setCleanupMenuOpen((v) => !v)}
+                                      className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 px-2 py-0.5 text-[11px] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                                    >
+                                      {cleaningJobs ? (
+                                        <Loader2 className="h-3 w-3 animate-spin" />
+                                      ) : (
+                                        <Trash2 className="h-3 w-3 text-rose-300" />
+                                      )}
+                                      <span>清理</span>
+                                      <ChevronDown className="h-3 w-3" />
+                                    </button>
+                                    {cleanupMenuOpen && (
+                                      <div className="absolute right-0 top-full z-30 mt-1 w-48 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-popover)] p-1 text-[11px] shadow-2xl">
+                                        <button
+                                          type="button"
+                                          disabled={failedOrKilledCount === 0}
+                                          onClick={() => void handleCleanupJobs(['failed', 'killed'])}
+                                          className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-rose-300 hover:bg-rose-500/15 disabled:opacity-40"
+                                        >
+                                          <span>清理失败 / 已终止</span>
+                                          <span className="font-mono text-[10px]">{failedOrKilledCount}</span>
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={completedCount === 0}
+                                          onClick={() => void handleCleanupJobs(['completed'])}
+                                          className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                                        >
+                                          <span>清理已完成</span>
+                                          <span className="font-mono text-[10px]">{completedCount}</span>
+                                        </button>
+                                        <div className="my-1 border-t border-[var(--border-subtle)]" />
+                                        <button
+                                          type="button"
+                                          onClick={() => void handleCleanupJobs(['failed', 'killed', 'completed'])}
+                                          className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-amber-300 hover:bg-amber-500/15"
+                                        >
+                                          <span>清理全部历史</span>
+                                          <span className="font-mono text-[10px]">{cleanableCount}</span>
+                                        </button>
+                                      </div>
                                     )}
-                                    清理失败 ({failedOrKilledCount})
-                                  </button>
+                                  </div>
                                 )}
                                 <button
                                   type="button"
@@ -1670,12 +1766,12 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                               }}
                               className="max-h-64 space-y-1.5 overflow-y-auto"
                             >
-                              {jobs.length === 0 ? (
+                              {visibleJobs.length === 0 ? (
                                 <div className="py-8 text-center text-[11px] text-[var(--text-muted)]">
-                                  暂无本机后台作业记录
+                                  {jobOnlyRunning ? '当前没有运行中的本机作业' : '暂无本机后台作业记录'}
                                 </div>
                               ) : (
-                                jobs.map((job) => (
+                                visibleJobs.map((job) => (
                                   <div
                                     key={job.id}
                                     title="左键查看日志 · 右键删除或管理记录"
@@ -2220,32 +2316,98 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
 
                     {/* Jobs List + Live Log */}
                     {(() => {
-                      const failedOrKilledCount = jobs.filter(
+                      const isAdminNode = selectedNode.role !== 'member';
+                      const otherMembers = isAdminNode
+                        ? Array.from(
+                            new Set(
+                              jobs
+                                .map((j) => j.owner)
+                                .filter((o): o is string => Boolean(o && o !== 'admin')),
+                            ),
+                          )
+                        : [];
+                      const otherRunningCount = isAdminNode
+                        ? jobs.filter((j) => j.owner && j.owner !== 'admin' && j.status === 'running').length
+                        : 0;
+                      const ownerScopedJobs = !isAdminNode || jobOwnerFilter === 'all'
+                        ? jobs
+                        : jobOwnerFilter === 'mine'
+                          ? jobs.filter((j) => !j.owner || j.owner === 'admin')
+                          : jobs.filter((j) => j.owner === jobOwnerFilter);
+                      const runningCount = ownerScopedJobs.filter((j) => j.status === 'running').length;
+                      const failedOrKilledCount = ownerScopedJobs.filter(
                         (j) => j.status === 'failed' || j.status === 'killed',
                       ).length;
+                      const completedCount = ownerScopedJobs.filter((j) => j.status === 'completed').length;
+                      const cleanableCount = failedOrKilledCount + completedCount;
+                      const visibleJobs = jobOnlyRunning
+                        ? ownerScopedJobs.filter((j) => j.status === 'running')
+                        : ownerScopedJobs;
+                      const activeCleanupScope = isAdminNode ? jobOwnerFilter : undefined;
+
                       return (
                         <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
                           <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)]/60 p-3">
-                            <div className="mb-2 flex items-center justify-between gap-2">
+                            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                               <span className="text-xs font-semibold text-[var(--text-primary)]">
-                                作业记录 ({jobs.length})
+                                作业记录 ({visibleJobs.length})
                               </span>
-                              <div className="flex items-center gap-2.5">
-                                {failedOrKilledCount > 0 && (
-                                  <button
-                                    type="button"
-                                    disabled={cleaningJobs}
-                                    onClick={() => void handleCleanupJobs(['failed', 'killed'])}
-                                    title="一键清理所有失败与已终止的作业记录"
-                                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-rose-300/85 transition hover:bg-rose-500/15 hover:text-rose-200 disabled:opacity-50"
-                                  >
-                                    {cleaningJobs ? (
-                                      <Loader2 className="h-3 w-3 animate-spin" />
-                                    ) : (
-                                      <Trash2 className="h-3 w-3" />
+                              <div className="flex items-center gap-2">
+                                {cleanableCount > 0 && (
+                                  <div className="relative" onClick={(e) => e.stopPropagation()}>
+                                    <button
+                                      type="button"
+                                      disabled={cleaningJobs}
+                                      onClick={() => setCleanupMenuOpen((v) => !v)}
+                                      className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 px-2 py-0.5 text-[11px] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                                    >
+                                      {cleaningJobs ? (
+                                        <Loader2 className="h-3 w-3 animate-spin" />
+                                      ) : (
+                                        <Trash2 className="h-3 w-3 text-rose-300" />
+                                      )}
+                                      <span>清理</span>
+                                      <ChevronDown className="h-3 w-3" />
+                                    </button>
+                                    {cleanupMenuOpen && (
+                                      <div className="absolute right-0 top-full z-30 mt-1 w-52 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-popover)] p-1 text-[11px] shadow-2xl">
+                                        <button
+                                          type="button"
+                                          disabled={failedOrKilledCount === 0}
+                                          onClick={() => void handleCleanupJobs(['failed', 'killed'], activeCleanupScope)}
+                                          className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-rose-300 hover:bg-rose-500/15 disabled:opacity-40"
+                                        >
+                                          <span>清理失败 / 已终止</span>
+                                          <span className="font-mono text-[10px]">{failedOrKilledCount}</span>
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={completedCount === 0}
+                                          onClick={() => void handleCleanupJobs(['completed'], activeCleanupScope)}
+                                          className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                                        >
+                                          <span>清理已完成</span>
+                                          <span className="font-mono text-[10px]">{completedCount}</span>
+                                        </button>
+                                        <div className="my-1 border-t border-[var(--border-subtle)]" />
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            void handleCleanupJobs(['failed', 'killed', 'completed'], activeCleanupScope)
+                                          }
+                                          className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-amber-300 hover:bg-amber-500/15"
+                                        >
+                                          <span>清理全部历史</span>
+                                          <span className="font-mono text-[10px]">{cleanableCount}</span>
+                                        </button>
+                                        {isAdminNode && jobOwnerFilter !== 'all' && (
+                                          <div className="mt-1 border-t border-[var(--border-subtle)] px-2.5 pt-1 text-[10px] text-[var(--text-muted)]">
+                                            范围：{jobOwnerFilter === 'mine' ? '仅清理我的记录' : `仅清理 @${jobOwnerFilter}`}
+                                          </div>
+                                        )}
+                                      </div>
                                     )}
-                                    清理失败 ({failedOrKilledCount})
-                                  </button>
+                                  </div>
                                 )}
                                 <button
                                   type="button"
@@ -2257,18 +2419,81 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                                 </button>
                               </div>
                             </div>
+
+                            {/* Filter Strip: Owner Scope + Running Only */}
+                            <div className="mb-2 flex flex-wrap items-center gap-1.5">
+                              {isAdminNode && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => setJobOwnerFilter('mine')}
+                                    className={`rounded-full border px-2 py-0.5 text-[10px] font-medium transition ${
+                                      jobOwnerFilter === 'mine'
+                                        ? 'border-[#5CC6FC]/55 bg-[#5CC6FC]/18 text-[#7AD3FF]'
+                                        : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                                    }`}
+                                  >
+                                    仅我的任务
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setJobOwnerFilter('all')}
+                                    className={`rounded-full border px-2 py-0.5 text-[10px] font-medium transition ${
+                                      jobOwnerFilter === 'all'
+                                        ? 'border-[#5CC6FC]/55 bg-[#5CC6FC]/18 text-[#7AD3FF]'
+                                        : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                                    }`}
+                                  >
+                                    全部成员 ({jobs.length})
+                                    {otherRunningCount > 0 && jobOwnerFilter === 'mine' && (
+                                      <span className="ml-1 text-amber-300">· 他人 {otherRunningCount} 运行中</span>
+                                    )}
+                                  </button>
+                                  {otherMembers.map((uid) => (
+                                    <button
+                                      key={uid}
+                                      type="button"
+                                      onClick={() => setJobOwnerFilter(uid)}
+                                      className={`rounded-full border px-2 py-0.5 font-mono text-[10px] transition ${
+                                        jobOwnerFilter === uid
+                                          ? 'border-sky-400/55 bg-sky-500/20 text-sky-200'
+                                          : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                                      }`}
+                                    >
+                                      @{uid}
+                                    </button>
+                                  ))}
+                                </>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setJobOnlyRunning((v) => !v)}
+                                className={`ml-auto rounded-full border px-2 py-0.5 text-[10px] font-medium transition ${
+                                  jobOnlyRunning
+                                    ? 'border-amber-400/50 bg-amber-500/20 text-amber-200'
+                                    : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                                }`}
+                              >
+                                仅运行中 ({runningCount})
+                              </button>
+                            </div>
+
                             <div
                               onScroll={() => {
                                 if (jobContextMenu) setJobContextMenu(null);
                               }}
                               className="max-h-64 space-y-1.5 overflow-y-auto"
                             >
-                              {jobs.length === 0 ? (
+                              {visibleJobs.length === 0 ? (
                                 <div className="py-8 text-center text-[11px] text-[var(--text-muted)]">
-                                  暂无远程作业记录
+                                  {jobOnlyRunning
+                                    ? '当前筛选范围内没有运行中的作业'
+                                    : isAdminNode && jobOwnerFilter === 'mine' && jobs.length > 0
+                                      ? '你暂无作业记录（可切换「全部成员」查看他人任务）'
+                                      : '暂无远程作业记录'}
                                 </div>
                               ) : (
-                                jobs.map((job) => (
+                                visibleJobs.map((job) => (
                                   <div
                                     key={job.id}
                                     title="左键查看日志 · 右键删除或管理记录"
@@ -2704,18 +2929,34 @@ function renderMetricsCards(metrics: ComputeNodeMetrics | null) {
                     )}
                   </div>
                 </div>
-                <div className="mt-3">
-                  <div className="mb-1 flex items-center justify-between text-[11px]">
-                    <span className="text-[var(--text-muted)]">显存占用</span>
-                    <span className="font-mono text-[var(--text-primary)]">
-                      {(gpu.memoryUsedMiB / 1024).toFixed(2)} GB / {(gpu.memoryTotalMiB / 1024).toFixed(1)} GB ({vramPct}%)
-                    </span>
+                <div className="mt-3 space-y-2.5">
+                  <div>
+                    <div className="mb-1 flex items-center justify-between text-[11px]">
+                      <span className="text-[var(--text-muted)]">GPU 使用率</span>
+                      <span className="font-mono text-[var(--text-primary)]">
+                        {Math.min(100, Math.round(gpu.utilizationPct))}%
+                      </span>
+                    </div>
+                    <div className="h-2 w-full overflow-hidden rounded-full bg-white/10">
+                      <div
+                        className="h-full rounded-full bg-gradient-to-r from-emerald-400 to-[#5CC6FC] transition-all"
+                        style={{ width: `${Math.min(100, Math.round(gpu.utilizationPct))}%` }}
+                      />
+                    </div>
                   </div>
-                  <div className="h-2 w-full overflow-hidden rounded-full bg-white/10">
-                    <div
-                      className="h-full rounded-full bg-gradient-to-r from-[#5CC6FC] to-[#9B72CB] transition-all"
-                      style={{ width: `${vramPct}%` }}
-                    />
+                  <div>
+                    <div className="mb-1 flex items-center justify-between text-[11px]">
+                      <span className="text-[var(--text-muted)]">显存占用</span>
+                      <span className="font-mono text-[var(--text-primary)]">
+                        {(gpu.memoryUsedMiB / 1024).toFixed(2)} GB / {(gpu.memoryTotalMiB / 1024).toFixed(1)} GB ({vramPct}%)
+                      </span>
+                    </div>
+                    <div className="h-2 w-full overflow-hidden rounded-full bg-white/10">
+                      <div
+                        className="h-full rounded-full bg-gradient-to-r from-[#5CC6FC] to-[#9B72CB] transition-all"
+                        style={{ width: `${vramPct}%` }}
+                      />
+                    </div>
                   </div>
                 </div>
               </div>
@@ -2748,6 +2989,11 @@ function renderMetricsCards(metrics: ComputeNodeMetrics | null) {
             <div className="mt-1.5 text-sm font-semibold text-[var(--text-primary)]">
               {metrics.cpuCores ?? '-'} 逻辑核心
             </div>
+            {metrics.cpuModel && (
+              <div className="mt-0.5 truncate text-[10px] text-[var(--text-muted)]" title={metrics.cpuModel}>
+                {metrics.cpuModel}
+              </div>
+            )}
             <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
               <div
                 className="h-full rounded-full bg-[#5CC6FC] transition-all"

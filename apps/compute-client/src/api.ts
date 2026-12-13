@@ -78,6 +78,54 @@ async function apiFetch<T>(urlPath: string, init?: RequestInit): Promise<T> {
   return parsed as T;
 }
 
+export async function exitComputeApp(): Promise<void> {
+  try {
+    if (window.__TAURI__?.core?.invoke) {
+      await window.__TAURI__.core.invoke('exit_app');
+      return;
+    }
+  } catch {
+    // ignore
+  }
+  window.close();
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  try {
+    if (window.__TAURI__?.core?.invoke) {
+      await window.__TAURI__.core.invoke('open_external_url', { url });
+      return;
+    }
+  } catch {
+    // fallback
+  }
+  window.open(url, '_blank', 'noopener,noreferrer');
+}
+
+export interface AppUpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseName: string;
+  releaseNotes: string;
+  releaseUrl: string;
+  publishedAt?: string;
+  downloadUrl?: string;
+  assetName?: string;
+  assetSize?: number;
+  checkedAt: string;
+}
+
+export interface AppUpdateProgress {
+  state: 'idle' | 'downloading' | 'launching' | 'launched' | 'error';
+  percent: number;
+  bytesDownloaded: number;
+  totalBytes: number;
+  assetName?: string;
+  installerPath?: string;
+  error?: string;
+}
+
 export interface ComputeClientHealth {
   ok: boolean;
   app: string;
@@ -104,6 +152,13 @@ export interface AiIntegrationKit {
 
 export const computeApi = {
   health: () => apiFetch<ComputeClientHealth>('/api/health'),
+  checkAppUpdate: () => apiFetch<AppUpdateInfo>('/api/app/check-update'),
+  startAppUpdate: (downloadUrl: string, assetName: string) =>
+    apiFetch<AppUpdateProgress>('/api/app/update/start', {
+      method: 'POST',
+      body: JSON.stringify({ downloadUrl, assetName }),
+    }),
+  getAppUpdateStatus: () => apiFetch<AppUpdateProgress>('/api/app/update/status'),
   getSettings: () => apiFetch<{ settings: ComputeClientSettings }>('/api/compute/settings'),
   saveSettings: (patch: Partial<ComputeClientSettings>) =>
     apiFetch<{ settings: ComputeClientSettings }>('/api/compute/settings', {
@@ -173,9 +228,16 @@ export const computeApi = {
       `/api/compute/nodes/${encodeURIComponent(id)}/jobs/${encodeURIComponent(jobId)}`,
       { method: 'DELETE' },
     ),
-  cleanupJobs: (id: string, statuses: Array<'failed' | 'killed' | 'completed'>) =>
+  cleanupJobs: (
+    id: string,
+    input: {
+      statuses?: Array<'failed' | 'killed' | 'completed'>;
+      jobIds?: string[];
+      ownerScope?: string;
+    },
+  ) =>
     apiFetch<{ ok: boolean; deletedIds: string[]; deletedCount: number }>(
       `/api/compute/nodes/${encodeURIComponent(id)}/jobs/cleanup`,
-      { method: 'POST', body: JSON.stringify({ statuses }) },
+      { method: 'POST', body: JSON.stringify(input) },
     ),
 };

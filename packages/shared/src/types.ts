@@ -764,6 +764,10 @@ export interface ComputeNodeMetrics {
   platform?: string;
   cpuCores?: number;
   cpuPercent?: number;
+  cpuModel?: string;
+  cpuSpeedGHz?: number;
+  cpuPerCorePercent?: number[];
+  uptimeSeconds?: number;
   memoryUsedMB?: number;
   memoryTotalMB?: number;
   diskFreeGB?: number;

@@ -901,7 +901,7 @@ export const daemonApi = {
     ),
   cleanupComputeJobs: (
     id: string,
-    input?: { statuses?: Array<'failed' | 'killed' | 'completed'>; jobIds?: string[] },
+    input?: { statuses?: Array<'failed' | 'killed' | 'completed'>; jobIds?: string[]; ownerScope?: string },
   ) =>
     apiFetch<{ ok: boolean; deletedIds: string[]; deletedCount: number }>(
       `/api/compute/nodes/${encodeURIComponent(id)}/jobs/cleanup`,

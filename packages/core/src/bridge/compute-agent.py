@@ -38,7 +38,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-AGENT_VERSION = "1.2.0"
+AGENT_VERSION = "1.3.0"
 USER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
 ADMIN_IDENTITY: Dict[str, str] = {"userId": "admin", "role": "admin", "label": "管理员"}
 IS_WINDOWS = os.name == "nt"
@@ -130,11 +130,76 @@ def get_memory_mb() -> Tuple[Optional[int], Optional[int]]:
     return None, None
 
 
+def get_cpu_hardware_info() -> Tuple[Optional[str], Optional[float]]:
+    """Returns (cpu_model_name, base_speed_ghz) using stdlib only."""
+    model: Optional[str] = None
+    speed_ghz: Optional[float] = None
+    if IS_WINDOWS:
+        try:
+            import winreg  # type: ignore
+
+            with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+            ) as key:
+                try:
+                    raw_name, _ = winreg.QueryValueEx(key, "ProcessorNameString")
+                    if raw_name:
+                        model = " ".join(str(raw_name).split())
+                except Exception:
+                    pass
+                try:
+                    mhz, _ = winreg.QueryValueEx(key, "~MHz")
+                    if isinstance(mhz, (int, float)) and mhz > 0:
+                        speed_ghz = round(float(mhz) / 1000.0, 2)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    else:
+        try:
+            with open("/proc/cpuinfo", "r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    if not model and line.lower().startswith("model name") and ":" in line:
+                        model = " ".join(line.split(":", 1)[1].split())
+                    elif speed_ghz is None and line.lower().startswith("cpu mhz") and ":" in line:
+                        val = float(line.split(":", 1)[1].strip())
+                        if val > 0:
+                            speed_ghz = round(val / 1000.0, 2)
+                    if model and speed_ghz is not None:
+                        break
+        except Exception:
+            pass
+    if not model:
+        proc = platform.processor().strip()
+        if proc:
+            model = proc
+    return model, speed_ghz
+
+
+def get_uptime_seconds() -> Optional[int]:
+    if IS_WINDOWS:
+        try:
+            get_tick = ctypes.windll.kernel32.GetTickCount64
+            get_tick.restype = ctypes.c_uint64
+            return int(get_tick() // 1000)
+        except Exception:
+            return None
+    try:
+        with open("/proc/uptime", "r", encoding="utf-8") as fh:
+            first = fh.read().strip().split()[0]
+        return max(0, int(float(first)))
+    except Exception:
+        return None
+
+
 class CpuSampler:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._last_sample: Optional[Tuple[int, int, int]] = None
         self._last_pct: Optional[float] = None
+        self._last_cores: Optional[List[Tuple[int, int, int]]] = None
+        self._last_core_pcts: Optional[List[float]] = None
 
     def _read_windows_times(self) -> Optional[Tuple[int, int, int]]:
         try:
@@ -154,6 +219,51 @@ class CpuSampler:
         except Exception:
             return None
 
+    def _read_windows_per_core_times(self) -> Optional[List[Tuple[int, int, int]]]:
+        try:
+            class SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("IdleTime", ctypes.c_int64),
+                    ("KernelTime", ctypes.c_int64),
+                    ("UserTime", ctypes.c_int64),
+                    ("DpcTime", ctypes.c_int64),
+                    ("InterruptTime", ctypes.c_int64),
+                    ("InterruptCount", ctypes.c_uint32),
+                    ("Reserved", ctypes.c_uint32),
+                ]
+
+            ntdll = ctypes.windll.ntdll
+            struct_size = ctypes.sizeof(SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION)
+            slots = max(os.cpu_count() or 1, 64)
+            arr_type = SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION * slots
+            buf = arr_type()
+            ret_len = ctypes.c_ulong(0)
+            status = ntdll.NtQuerySystemInformation(
+                8,  # SystemProcessorPerformanceInformation
+                ctypes.byref(buf),
+                ctypes.sizeof(buf),
+                ctypes.byref(ret_len),
+            )
+            if status != 0 and ret_len.value > ctypes.sizeof(buf):
+                slots = max(1, (ret_len.value + struct_size - 1) // struct_size)
+                arr_type = SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION * slots
+                buf = arr_type()
+                ret_len = ctypes.c_ulong(0)
+                status = ntdll.NtQuerySystemInformation(
+                    8,
+                    ctypes.byref(buf),
+                    ctypes.sizeof(buf),
+                    ctypes.byref(ret_len),
+                )
+            if status != 0:
+                return None
+            count = ret_len.value // struct_size
+            if count <= 0:
+                return None
+            return [(buf[i].IdleTime, buf[i].KernelTime, buf[i].UserTime) for i in range(count)]
+        except Exception:
+            return None
+
     def _read_linux_times(self) -> Optional[Tuple[int, int, int]]:
         try:
             with open("/proc/stat", "r", encoding="utf-8") as fh:
@@ -167,30 +277,74 @@ class CpuSampler:
             return None
         return None
 
-    def sample_percent(self) -> Optional[float]:
+    def _read_linux_per_core_times(self) -> Optional[List[Tuple[int, int, int]]]:
+        try:
+            rows: List[Tuple[int, int, int]] = []
+            with open("/proc/stat", "r", encoding="utf-8") as fh:
+                for line in fh:
+                    parts = line.strip().split()
+                    if not parts:
+                        continue
+                    if parts[0].startswith("cpu") and len(parts[0]) > 3 and parts[0][3:].isdigit():
+                        nums = [int(x) for x in parts[1:9]]
+                        idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
+                        total = sum(nums)
+                        rows.append((idle, total, 0))
+            return rows if rows else None
+        except Exception:
+            return None
+
+    def sample(self) -> Tuple[Optional[float], Optional[List[float]]]:
         with self._lock:
             now_sample = self._read_windows_times() if IS_WINDOWS else self._read_linux_times()
-            if now_sample is None:
-                return self._last_pct
+            now_cores = self._read_windows_per_core_times() if IS_WINDOWS else self._read_linux_per_core_times()
+            if now_sample is None and now_cores is None:
+                return self._last_pct, self._last_core_pcts
             if self._last_sample is None:
                 self._last_sample = now_sample
+                self._last_cores = now_cores
                 time.sleep(0.12)
                 now_sample = self._read_windows_times() if IS_WINDOWS else self._read_linux_times()
-                if now_sample is None:
-                    return self._last_pct
+                now_cores = self._read_windows_per_core_times() if IS_WINDOWS else self._read_linux_per_core_times()
 
-            prev = self._last_sample
-            self._last_sample = now_sample
-            if IS_WINDOWS:
-                idle_d = now_sample[0] - prev[0]
-                total_d = (now_sample[1] - prev[1]) + (now_sample[2] - prev[2])
-            else:
-                idle_d = now_sample[0] - prev[0]
-                total_d = now_sample[1] - prev[1]
-            if total_d > 0:
-                pct = max(0.0, min(100.0, round((1.0 - idle_d / total_d) * 100.0, 1)))
-                self._last_pct = pct
-            return self._last_pct
+            if now_sample is not None and self._last_sample is not None:
+                prev = self._last_sample
+                self._last_sample = now_sample
+                if IS_WINDOWS:
+                    idle_d = now_sample[0] - prev[0]
+                    total_d = (now_sample[1] - prev[1]) + (now_sample[2] - prev[2])
+                else:
+                    idle_d = now_sample[0] - prev[0]
+                    total_d = now_sample[1] - prev[1]
+                if total_d > 0:
+                    self._last_pct = max(0.0, min(100.0, round((1.0 - idle_d / total_d) * 100.0, 1)))
+
+            if now_cores is not None and self._last_cores is not None and len(now_cores) == len(self._last_cores):
+                prev_cores = self._last_cores
+                self._last_cores = now_cores
+                core_pcts: List[float] = []
+                for idx, cur in enumerate(now_cores):
+                    prv = prev_cores[idx]
+                    if IS_WINDOWS:
+                        idle_d = cur[0] - prv[0]
+                        total_d = (cur[1] - prv[1]) + (cur[2] - prv[2])
+                    else:
+                        idle_d = cur[0] - prv[0]
+                        total_d = cur[1] - prv[1]
+                    if total_d > 0:
+                        core_pcts.append(max(0.0, min(100.0, round((1.0 - idle_d / total_d) * 100.0, 1))))
+                    else:
+                        core_pcts.append(0.0)
+                if core_pcts:
+                    self._last_core_pcts = core_pcts
+            elif now_cores is not None:
+                self._last_cores = now_cores
+
+            return self._last_pct, self._last_core_pcts
+
+    def sample_percent(self) -> Optional[float]:
+        pct, _ = self.sample()
+        return pct
 
 
 def query_nvidia_gpus() -> List[Dict[str, Any]]:
@@ -608,7 +762,9 @@ class ComputeAgentState:
         usage = shutil.disk_usage(self.work_root)
         uid = str(identity.get("userId") or "admin")
         role = str(identity.get("role") or "admin")
-        return {
+        cpu_pct, cpu_per_core = self.cpu_sampler.sample()
+        cpu_model, cpu_speed_ghz = get_cpu_hardware_info()
+        payload: Dict[str, Any] = {
             "online": True,
             "agentVersion": AGENT_VERSION,
             "role": role,
@@ -616,7 +772,7 @@ class ComputeAgentState:
             "hostname": socket.gethostname(),
             "platform": f"{platform.system()} {platform.release()} ({platform.machine()})",
             "cpuCores": os.cpu_count() or 0,
-            "cpuPercent": self.cpu_sampler.sample_percent(),
+            "cpuPercent": cpu_pct,
             "memoryUsedMB": used_mb,
             "memoryTotalMB": total_mb,
             "diskFreeGB": round(usage.free / (1024 ** 3), 1),
@@ -628,6 +784,16 @@ class ComputeAgentState:
             "myActiveJobsCount": self.active_jobs_count(owner=uid),
             "checkedAt": utc_now_iso(),
         }
+        if cpu_model:
+            payload["cpuModel"] = cpu_model
+        if cpu_speed_ghz is not None:
+            payload["cpuSpeedGHz"] = cpu_speed_ghz
+        if cpu_per_core:
+            payload["cpuPerCorePercent"] = cpu_per_core
+        uptime = get_uptime_seconds()
+        if uptime is not None:
+            payload["uptimeSeconds"] = uptime
+        return payload
 
     def start_job(
         self,
@@ -862,6 +1028,7 @@ class ComputeAgentState:
         self,
         statuses: Optional[List[str]] = None,
         job_ids: Optional[List[str]] = None,
+        owner_scope: Optional[str] = None,
         auth: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         self._reconcile_adopted_jobs(force=True)
@@ -878,11 +1045,20 @@ class ComputeAgentState:
         if not target_statuses and not target_ids:
             target_statuses = {"failed", "killed"}
 
+        scope = str(owner_scope or "").strip()
         deleted: List[str] = []
         with self._jobs_lock:
             for jid, meta in list(self._jobs.items()):
-                if not is_admin and str(meta.get("owner") or "admin") != uid:
-                    continue
+                job_owner = str(meta.get("owner") or "admin")
+                if not is_admin:
+                    if job_owner != uid:
+                        continue
+                elif scope == "mine":
+                    if job_owner != uid:
+                        continue
+                elif scope and scope != "all":
+                    if job_owner != scope:
+                        continue
                 status = str(meta.get("status") or "").lower()
                 if status == "running":
                     continue
@@ -1154,6 +1330,7 @@ def make_handler(state: ComputeAgentState):
                     res = state.cleanup_jobs(
                         statuses=body.get("statuses") if isinstance(body.get("statuses"), list) else None,
                         job_ids=body.get("jobIds") if isinstance(body.get("jobIds"), list) else None,
+                        owner_scope=str(body.get("ownerScope") or "").strip() or None,
                         auth=identity,
                     )
                     self._send_json(HTTPStatus.OK, res)

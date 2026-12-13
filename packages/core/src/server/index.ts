@@ -1574,6 +1574,7 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         const body = await readJsonBody<{
           statuses?: Array<'failed' | 'killed' | 'completed'>;
           jobIds?: string[];
+          ownerScope?: string;
         }>(req);
         const result = await computeManager.cleanupNodeJobs(id, body);
         return sendJson(res, 200, result);
