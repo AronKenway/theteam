@@ -126,6 +126,11 @@ const CHAT_UI_CAPABILITIES_PROMPT = [
   '- 流程图与架构图：支持 ```mermaid 代码块自动渲染矢量图。',
   '- 可交互演示组件：当需要参数滑块、物理/数学可视化或可点击交互案例时，可直接输出单文件自包含的 ```html-widget 代码块（支持 HTML/CSS/JS/Canvas/SVG，无需外部服务器），对话框将直接渲染为可互动画布。',
   '</chat_ui_capabilities>',
+  '<tool_efficiency>',
+  '1. Every tool turn resends the entire conversation history.',
+  '2. Always batch independent read, search, and edit tool calls in parallel in a single turn.',
+  '3. Never make one tool call per turn when multiple independent calls can be batched.',
+  '</tool_efficiency>',
 ].join('\n');
 
 const PROVIDER_SHORT_LABEL: Record<string, string> = {
