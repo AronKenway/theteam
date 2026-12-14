@@ -1170,7 +1170,25 @@ export class ComputeManager {
       '}',
       '$PyBin = (Get-Command python.exe -ErrorAction SilentlyContinue).Source',
       'if (-not $PyBin) { $PyBin = (Get-Command python -ErrorAction SilentlyContinue).Source }',
+      'if (-not $PyBin) {',
+      '  $PyBin = @(',
+      '    (Get-Command py.exe -ErrorAction SilentlyContinue | ForEach-Object { & $_.Source -3 -c "import sys; print(sys.executable)" 2>$null }),',
+      '    "$env:LOCALAPPDATA\\Programs\\Python\\Python3*\\python.exe",',
+      '    "C:\\Program Files\\Python3*\\python.exe",',
+      '    "C:\\Python3*\\python.exe",',
+      '    "$env:USERPROFILE\\anaconda3\\python.exe",',
+      '    "$env:USERPROFILE\\miniconda3\\python.exe",',
+      '    "C:\\ProgramData\\anaconda3\\python.exe",',
+      '    "C:\\ProgramData\\miniconda3\\python.exe",',
+      '    "D:\\anaconda3\\python.exe",',
+      '    "D:\\miniconda3\\python.exe"',
+      '  ) | ForEach-Object { if ($_) { Get-Item $_ -ErrorAction SilentlyContinue } } | Select-Object -First 1 -ExpandProperty FullName',
+      '}',
       'if (-not $PyBin) { $PyBin = "python.exe" }',
+      'if ($PyBin -and (Test-Path $PyBin)) {',
+      '  $PyDir = Split-Path $PyBin -Parent',
+      '  $env:Path = "$PyDir;$PyDir\\Library\\bin;$PyDir\\Scripts;" + $env:Path',
+      '}',
       '$SshBin = "$env:WINDIR\\System32\\OpenSSH\\ssh.exe"',
       'if (-not (Test-Path $SshBin)) { $SshBin = "ssh.exe" }',
       'function Test-AgentPortListening([int]$port) {',
@@ -1257,6 +1275,14 @@ export class ComputeManager {
       '  Start-Process -FilePath "wscript.exe" -ArgumentList "`"$VbsFile`""',
       '}',
       'Start-Sleep -Seconds 2',
+      ...(node.connectionMode === 'direct' || Boolean(node.directHost)
+        ? [
+            'try {',
+            `  Remove-NetFirewallRule -DisplayName "TheTeam Compute Agent ${node.agentPort}" -ErrorAction SilentlyContinue`,
+            `  New-NetFirewallRule -DisplayName "TheTeam Compute Agent ${node.agentPort}" -Direction Inbound -Protocol TCP -LocalPort ${node.agentPort} -Action Allow -Profile Any | Out-Null`,
+            '} catch {}',
+          ]
+        : []),
       'Write-Host "============================================================" -ForegroundColor Green',
       'if ($TaskRegistered) {',
       `  Write-Host "部署成功！已注册开机/登录后台静默自启服务 (${taskName}) 并立即启动！" -ForegroundColor Green`,
@@ -1497,6 +1523,16 @@ export class ComputeManager {
     } finally {
       this.tunnelOpenLocks.delete(node.id);
     }
+  }
+
+  async requestNode<T>(
+    nodeId: string,
+    method: 'GET' | 'POST',
+    urlPath: string,
+    body?: unknown,
+    timeoutMs = 15_000,
+  ): Promise<{ route: 'direct' | 'vps-relay'; latencyMs: number; data: T }> {
+    return await this.callNode<T>(nodeId, method, urlPath, body, timeoutMs);
   }
 
   private async callNode<T>(
@@ -2415,6 +2451,7 @@ export class ComputeManager {
       label?: string;
       rotate?: boolean;
       preferDirectOnly?: boolean;
+      includeNas?: boolean;
     },
   ): Promise<ComputeInviteResult> {
     const node = this.store.getComputeNode(nodeId);
@@ -2466,6 +2503,29 @@ export class ComputeManager {
       throw err;
     }
 
+    let nasBlock: ComputeInvitePayload['nas'];
+    if (input.includeNas) {
+      const nasCfg = this.store.getNasStorageConfig();
+      const nasSecrets = this.store.getNasStorageSecrets();
+      if (nasCfg.enabled && nasCfg.host) {
+        nasBlock = {
+          name: nasCfg.name,
+          host: nasCfg.host,
+          port: nasCfg.port,
+          username: nasCfg.username,
+          authMethod: nasCfg.authMethod,
+          ...(nasCfg.authMethod === 'key' && nasSecrets.privateKeyPem
+            ? { privateKeyPem: nasSecrets.privateKeyPem }
+            : {}),
+          ...(nasCfg.authMethod === 'password' && nasSecrets.password
+            ? { password: nasSecrets.password }
+            : {}),
+          ...(nasCfg.smbBrowsePath ? { smbBrowsePath: nasCfg.smbBrowsePath } : {}),
+          largeFileThresholdMb: nasCfg.largeFileThresholdMb,
+        };
+      }
+    }
+
     const payload: ComputeInvitePayload = {
       v: 1,
       nodeName: node.name,
@@ -2477,12 +2537,14 @@ export class ComputeManager {
       label: agentRes.data.user.label,
       token: agentRes.data.token,
       ...(relay ? { relay } : {}),
+      ...(nasBlock ? { nas: nasBlock } : {}),
     };
 
     const inviteCode = encodeComputeInviteCode(payload);
     const parts: string[] = [];
     if (payload.directHost) parts.push(`直连 ${payload.directHost}:${payload.agentPort}`);
     if (payload.relay) parts.push(`受限加密中继 ${payload.relay.host}:${payload.relay.relayPort}`);
+    if (payload.nas) parts.push(`附带 NAS 中转 ${payload.nas.host}:${payload.nas.port}`);
 
     return {
       ok: true,
@@ -2533,6 +2595,23 @@ export class ComputeManager {
       authToken: payload.token,
       inlineRelayPrivateKey: payload.relay?.clientPrivateKey ?? '',
     });
+
+    if (payload.nas && payload.nas.host) {
+      const existingNas = this.store.getNasStorageConfig();
+      this.store.saveNasStorageConfig({
+        enabled: true,
+        name: payload.nas.name || existingNas.name,
+        host: payload.nas.host,
+        port: payload.nas.port || 2222,
+        username: payload.nas.username || 'datatransfer',
+        authMethod: payload.nas.authMethod === 'password' ? 'password' : 'key',
+        privateKeyPem: payload.nas.privateKeyPem,
+        password: payload.nas.password,
+        smbBrowsePath: payload.nas.smbBrowsePath,
+        defaultMemberSlug: existingNas.defaultMemberSlug || payload.userId,
+        largeFileThresholdMb: payload.nas.largeFileThresholdMb ?? existingNas.largeFileThresholdMb,
+      });
+    }
 
     this.closeNodeTunnel(saved.id);
     this.metricsCache.delete(saved.id);

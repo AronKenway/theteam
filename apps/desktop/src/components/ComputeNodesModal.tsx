@@ -19,6 +19,7 @@ import {
   Square,
   Terminal,
   Trash2,
+  Upload,
   UserPlus,
   Users,
   Wifi,
@@ -38,10 +39,12 @@ import type {
   ComputePolicy,
   ComputeWatchNotifyMode,
   LocalComputePreferences,
+  NasStorageConfig,
   VpsProfile,
 } from '@theteam/shared';
 import { daemonApi } from '../lib/api';
 import { useCompactViewport } from '../lib/useCompactViewport';
+import { NasStoragePanel } from './NasStoragePanel';
 
 interface ComputeNodesModalProps {
   open: boolean;
@@ -165,10 +168,16 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
   const [newMemberUserId, setNewMemberUserId] = useState('');
   const [newMemberLabel, setNewMemberLabel] = useState('');
   const [inviteDirectOnly, setInviteDirectOnly] = useState(false);
+  const [inviteIncludeNas, setInviteIncludeNas] = useState(false);
   const [issuingInvite, setIssuingInvite] = useState(false);
   const [latestInvite, setLatestInvite] = useState<ComputeInviteResult | null>(null);
   const [copiedInvite, setCopiedInvite] = useState(false);
   const [revokingUserId, setRevokingUserId] = useState<string | null>(null);
+
+  // NAS Storage Hub state
+  const [nasConfig, setNasConfig] = useState<NasStorageConfig | null>(null);
+  const [pushingJobId, setPushingJobId] = useState<string | null>(null);
+  const [jobNasNotice, setJobNasNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   useEffect(() => {
     if (!jobContextMenu) return;
@@ -191,10 +200,11 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
   }, [open]);
 
   const selectedNode = useMemo(
-    () => (selectedId === 'local' ? null : nodes.find((n) => n.id === selectedId) ?? null),
+    () => (selectedId === 'local' || selectedId === 'nas' ? null : nodes.find((n) => n.id === selectedId) ?? null),
     [nodes, selectedId],
   );
-  const activeTargetId: string | null = selectedId === 'local' ? 'local' : selectedNode?.id ?? null;
+  const activeTargetId: string | null =
+    selectedId === 'local' ? 'local' : selectedId === 'nas' ? null : selectedNode?.id ?? null;
 
   useEffect(() => {
     if (!open) {
@@ -249,20 +259,48 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
 
   const refreshAll = useCallback(async () => {
     try {
-      const [localRes, nodesRes, prefsRes] = await Promise.all([
+      const [localRes, nodesRes, prefsRes, nasRes] = await Promise.all([
         daemonApi.getLocalComputeMetrics(),
         daemonApi.listComputeNodes(),
         daemonApi.getLocalComputePrefs().catch(() => null),
+        daemonApi.getNasConfig().catch(() => null),
       ]);
       setLocalMetrics(localRes.metrics);
       setNodes(nodesRes.nodes);
       if (prefsRes?.prefs) setLocalPrefs(prefsRes.prefs);
+      if (nasRes?.config) setNasConfig(nasRes.config);
       // Probe remote nodes in parallel without blocking initial render
       void Promise.all(nodesRes.nodes.map((n) => probeNode(n.id)));
     } catch {
       // ignore transient daemon error
     }
   }, [probeNode]);
+
+  const handlePushJobToNas = async (nodeId: string, job: ComputeJobRecord) => {
+    if (pushingJobId) return;
+    setPushingJobId(job.id);
+    setJobNasNotice(null);
+    try {
+      const { result } = await daemonApi.pushToNas({
+        nodeId,
+        jobId: job.id,
+        label: job.label,
+        localDir: nodeId === 'local' ? job.cwd || activeWorkspaceRoot : undefined,
+      });
+      if (result.ok) {
+        setJobNasNotice({
+          ok: true,
+          text: `已归档到 NAS ${result.remoteNasDir}（${result.transferredFiles.length} 个文件，${result.speedMBps} MB/s）`,
+        });
+      } else {
+        setJobNasNotice({ ok: false, text: `归档失败：${result.error || '未知错误'}` });
+      }
+    } catch (err) {
+      setJobNasNotice({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setPushingJobId(null);
+    }
+  };
 
   const handleChangeLocalNotifyMode = async (mode: ComputeWatchNotifyMode) => {
     if (savingLocalPrefs) return;
@@ -394,6 +432,7 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
         label: (opts?.label ?? newMemberLabel).trim() || uid,
         rotate: Boolean(opts?.rotate),
         preferDirectOnly: inviteDirectOnly,
+        includeNas: inviteIncludeNas && Boolean(nasConfig?.enabled && nasConfig.host),
       });
       setLatestInvite(invite);
       if (!opts?.rotate) {
@@ -447,6 +486,7 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
       setEditingForm(null);
       setSelectedId(node.id);
       setDetailTab('status');
+      void daemonApi.getNasConfig().then(({ config }) => setNasConfig(config)).catch(() => {});
     } catch (err) {
       setInviteImportErr(err instanceof Error ? err.message : String(err));
     } finally {
@@ -908,6 +948,28 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
         type="button"
         onClick={() => {
           setEditingForm(null);
+          setInviteImportOpen(false);
+          setSelectedId('nas');
+        }}
+        className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
+          !editingForm && !inviteImportOpen && selectedId === 'nas'
+            ? 'border-[var(--accent)]/70 bg-[var(--bg-active)] text-[var(--text-primary)]'
+            : 'border-[var(--border-subtle)] bg-[var(--bg-card)]/70 text-[var(--text-secondary)]'
+        }`}
+      >
+        <HardDrive className="h-3.5 w-3.5 text-[#5CC6FC]" />
+        <span>NAS 中转</span>
+        <span
+          className={`h-1.5 w-1.5 rounded-full ${
+            nasConfig?.enabled && nasConfig.host ? 'bg-emerald-400' : 'bg-zinc-500'
+          }`}
+        />
+      </button>
+
+      <button
+        type="button"
+        onClick={() => {
+          setEditingForm(null);
           setInviteImportOpen(true);
           setInviteImportErr(null);
         }}
@@ -1208,6 +1270,44 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                   );
                 })
               )}
+            </div>
+
+            <div className="mt-2.5 border-t border-[var(--border-subtle)] pt-2.5">
+              <div className="mb-1.5 px-1 text-[11px] font-medium text-[var(--text-muted)]">共享存储中转</div>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingForm(null);
+                  setInviteImportOpen(false);
+                  setSelectedId('nas');
+                }}
+                className={`flex w-full items-center justify-between gap-2 rounded-xl border p-2.5 text-left transition ${
+                  !editingForm && !inviteImportOpen && selectedId === 'nas'
+                    ? 'border-[var(--accent)]/60 bg-[var(--bg-active)]'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-card)]/70 hover:bg-[var(--bg-hover)]'
+                }`}
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <HardDrive className="h-4 w-4 shrink-0 text-[#5CC6FC]" />
+                  <div className="min-w-0">
+                    <div className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                      {nasConfig?.name || 'NAS 共享中转'}
+                    </div>
+                    <div className="truncate font-mono text-[10px] text-[var(--text-muted)]">
+                      {nasConfig?.host ? `${nasConfig.host}:${nasConfig.port} · datatransfer` : '未配置 SFTP 中转'}
+                    </div>
+                  </div>
+                </div>
+                <span
+                  className={`shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-medium ${
+                    nasConfig?.enabled && nasConfig.host
+                      ? 'bg-emerald-500/15 text-emerald-400'
+                      : 'bg-zinc-500/15 text-[var(--text-muted)]'
+                  }`}
+                >
+                  {nasConfig?.enabled && nasConfig.host ? '已启用' : '待配置'}
+                </span>
+              </button>
             </div>
 
             <div className="mt-3 space-y-1.5">
@@ -1541,6 +1641,13 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                   </button>
                 </div>
               </form>
+            ) : selectedId === 'nas' ? (
+              <NasStoragePanel
+                nodes={nodes}
+                metricsByNode={metricsByNode}
+                activeWorkspaceRoot={activeWorkspaceRoot}
+                onConfigChange={(cfg) => setNasConfig(cfg)}
+              />
             ) : selectedId === 'local' ? (
               <div className="space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] pb-3">
@@ -1830,19 +1937,40 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                                       <span className="font-mono uppercase">
                                         {job.kind} · {formatTimeShort(job.startedAt)}
                                       </span>
-                                      {job.status === 'running' && (
-                                        <button
-                                          type="button"
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            void handleKillJob(job.id);
-                                          }}
-                                          className="inline-flex items-center gap-0.5 rounded bg-rose-500/15 px-1.5 py-0.5 text-rose-300 hover:bg-rose-500/25"
-                                        >
-                                          <Square className="h-2.5 w-2.5 fill-current" />
-                                          终止
-                                        </button>
-                                      )}
+                                      <div className="flex items-center gap-1">
+                                        {job.status !== 'running' && nasConfig?.enabled && nasConfig.host && (
+                                          <button
+                                            type="button"
+                                            disabled={pushingJobId !== null}
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              void handlePushJobToNas(activeTargetId ?? 'local', job);
+                                            }}
+                                            title="将此任务输出归档至 NAS datatransfer"
+                                            className="inline-flex items-center gap-0.5 rounded bg-[#5CC6FC]/15 px-1.5 py-0.5 text-[#7AD3FF] hover:bg-[#5CC6FC]/25 disabled:opacity-45"
+                                          >
+                                            {pushingJobId === job.id ? (
+                                              <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                                            ) : (
+                                              <Upload className="h-2.5 w-2.5" />
+                                            )}
+                                            推到 NAS
+                                          </button>
+                                        )}
+                                        {job.status === 'running' && (
+                                          <button
+                                            type="button"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              void handleKillJob(job.id);
+                                            }}
+                                            className="inline-flex items-center gap-0.5 rounded bg-rose-500/15 px-1.5 py-0.5 text-rose-300 hover:bg-rose-500/25"
+                                          >
+                                            <Square className="h-2.5 w-2.5 fill-current" />
+                                            终止
+                                          </button>
+                                        )}
+                                      </div>
                                     </div>
                                   </div>
                                 ))
@@ -1854,6 +1982,17 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                             <div className="mb-1.5 flex items-center justify-between text-[11px] text-zinc-400">
                               <span>实时输出日志 {activeLogJobId ? `(#${activeLogJobId})` : ''}</span>
                             </div>
+                            {jobNasNotice && (
+                              <div
+                                className={`mb-2 rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                                  jobNasNotice.ok
+                                    ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
+                                    : 'border-rose-500/35 bg-rose-500/10 text-rose-300'
+                                }`}
+                              >
+                                {jobNasNotice.text}
+                              </div>
+                            )}
                             <pre
                               ref={logBoxRef}
                               className="h-64 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-zinc-200"
@@ -2552,19 +2691,40 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                                       <span className="font-mono uppercase">
                                         {job.kind} · {formatTimeShort(job.startedAt)}
                                       </span>
-                                      {job.status === 'running' && (
-                                        <button
-                                          type="button"
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            void handleKillJob(job.id);
-                                          }}
-                                          className="inline-flex items-center gap-0.5 rounded bg-rose-500/15 px-1.5 py-0.5 text-rose-300 hover:bg-rose-500/25"
-                                        >
-                                          <Square className="h-2.5 w-2.5 fill-current" />
-                                          终止
-                                        </button>
-                                      )}
+                                      <div className="flex items-center gap-1">
+                                        {job.status !== 'running' && nasConfig?.enabled && nasConfig.host && (
+                                          <button
+                                            type="button"
+                                            disabled={pushingJobId !== null}
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              void handlePushJobToNas(activeTargetId ?? 'local', job);
+                                            }}
+                                            title="将此任务输出归档至 NAS datatransfer"
+                                            className="inline-flex items-center gap-0.5 rounded bg-[#5CC6FC]/15 px-1.5 py-0.5 text-[#7AD3FF] hover:bg-[#5CC6FC]/25 disabled:opacity-45"
+                                          >
+                                            {pushingJobId === job.id ? (
+                                              <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                                            ) : (
+                                              <Upload className="h-2.5 w-2.5" />
+                                            )}
+                                            推到 NAS
+                                          </button>
+                                        )}
+                                        {job.status === 'running' && (
+                                          <button
+                                            type="button"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              void handleKillJob(job.id);
+                                            }}
+                                            className="inline-flex items-center gap-0.5 rounded bg-rose-500/15 px-1.5 py-0.5 text-rose-300 hover:bg-rose-500/25"
+                                          >
+                                            <Square className="h-2.5 w-2.5 fill-current" />
+                                            终止
+                                          </button>
+                                        )}
+                                      </div>
                                     </div>
                                   </div>
                                 ))
@@ -2576,6 +2736,17 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                             <div className="mb-1.5 flex items-center justify-between text-[11px] text-zinc-400">
                               <span>实时输出日志 {activeLogJobId ? `(#${activeLogJobId})` : ''}</span>
                             </div>
+                            {jobNasNotice && (
+                              <div
+                                className={`mb-2 rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                                  jobNasNotice.ok
+                                    ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
+                                    : 'border-rose-500/35 bg-rose-500/10 text-rose-300'
+                                }`}
+                              >
+                                {jobNasNotice.text}
+                              </div>
+                            )}
                             <pre
                               ref={logBoxRef}
                               className="h-64 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-zinc-200"
@@ -2642,23 +2813,36 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                         </div>
                       </div>
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        {selectedNode.connectionMode === 'vps-relay' && selectedNode.directHost ? (
-                          <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
-                            <input
-                              type="checkbox"
-                              checked={inviteDirectOnly}
-                              onChange={(e) => setInviteDirectOnly(e.target.checked)}
-                              className="h-3.5 w-3.5 accent-[#5CC6FC]"
-                            />
-                            <span>仅局域网直连（不附带受限中继密钥）</span>
-                          </label>
-                        ) : (
-                          <span className="text-[11px] text-[var(--text-muted)]">
-                            {selectedNode.connectionMode === 'vps-relay'
-                              ? '将自动签发无 Shell 仅允许单端口转发（permitopen）的受限中继密钥'
-                              : `将使用局域网/公网直连地址 ${selectedNode.directHost}:${selectedNode.agentPort}`}
-                          </span>
-                        )}
+                        <div className="flex flex-wrap items-center gap-3">
+                          {selectedNode.connectionMode === 'vps-relay' && selectedNode.directHost ? (
+                            <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
+                              <input
+                                type="checkbox"
+                                checked={inviteDirectOnly}
+                                onChange={(e) => setInviteDirectOnly(e.target.checked)}
+                                className="h-3.5 w-3.5 accent-[#5CC6FC]"
+                              />
+                              <span>仅局域网直连（不附带受限中继密钥）</span>
+                            </label>
+                          ) : (
+                            <span className="text-[11px] text-[var(--text-muted)]">
+                              {selectedNode.connectionMode === 'vps-relay'
+                                ? '将自动签发无 Shell 仅允许单端口转发（permitopen）的受限中继密钥'
+                                : `将使用局域网/公网直连地址 ${selectedNode.directHost}:${selectedNode.agentPort}`}
+                            </span>
+                          )}
+                          {nasConfig?.enabled && nasConfig.host && (
+                            <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[#7AD3FF]">
+                              <input
+                                type="checkbox"
+                                checked={inviteIncludeNas}
+                                onChange={(e) => setInviteIncludeNas(e.target.checked)}
+                                className="h-3.5 w-3.5 accent-[#5CC6FC]"
+                              />
+                              <span>同时附带 NAS 中转配置（datatransfer）</span>
+                            </label>
+                          )}
+                        </div>
                         <button
                           type="button"
                           disabled={issuingInvite || !newMemberUserId.trim()}

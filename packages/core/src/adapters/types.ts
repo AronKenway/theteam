@@ -74,6 +74,20 @@ export interface ComputeToolBridge {
   getJobLogs: (req: { nodeId?: string; jobId: string; offset?: number }) => Promise<string>;
   killJob: (req: { nodeId?: string; jobId: string }) => Promise<string>;
   syncPull: (req: { nodeId?: string; paths: string[]; destDir?: string }) => Promise<string>;
+  nasList?: (req: { path?: string }) => Promise<string>;
+  nasPush?: (req: {
+    nodeId?: string;
+    jobId?: string;
+    paths?: string[];
+    label?: string;
+    remoteDir?: string;
+    minFileSizeMb?: number;
+  }) => Promise<string>;
+  nasPull?: (req: {
+    remotePath: string;
+    nodeId?: string;
+    destDir?: string;
+  }) => Promise<string>;
 }
 
 export interface RunExecutionContext {

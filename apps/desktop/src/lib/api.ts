@@ -58,6 +58,12 @@ import type {
   MiracleSopUpdateInput,
   MiracleTelemetryInput,
   MiracleUpdatedEvent,
+  NasEntry,
+  NasPullInput,
+  NasPushInput,
+  NasStorageConfig,
+  NasTestResult,
+  NasTransferResult,
   NormalizedEvent,
   ResearchUpdatedEvent,
   ParallelReviewInput,
@@ -67,6 +73,7 @@ import type {
   RunComputeJobInput,
   RunRecord,
   SaveComputeNodeInput,
+  SaveNasStorageInput,
   SaveVpsProfileInput,
   SideAskInput,
   SkillItem,
@@ -862,7 +869,7 @@ export const daemonApi = {
     ),
   createComputeMemberInvite: (
     id: string,
-    input: { userId: string; label?: string; rotate?: boolean; preferDirectOnly?: boolean },
+    input: { userId: string; label?: string; rotate?: boolean; preferDirectOnly?: boolean; includeNas?: boolean },
   ) =>
     apiFetch<{ invite: ComputeInviteResult }>(
       `/api/compute/nodes/${encodeURIComponent(id)}/users/invite`,
@@ -895,6 +902,37 @@ export const daemonApi = {
     apiFetch<{ jobs: ComputeJobRecord[] }>(`/api/compute/nodes/${encodeURIComponent(id)}/jobs`),
   runComputeJob: (id: string, input: RunComputeJobInput) =>
     apiFetch<{ job: ComputeJobRecord }>(`/api/compute/nodes/${encodeURIComponent(id)}/jobs/run`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+
+  // NAS Shared Transfer & Archive Storage Hub
+  getNasConfig: () => apiFetch<{ config: NasStorageConfig }>('/api/nas'),
+  saveNasConfig: (input: SaveNasStorageInput) =>
+    apiFetch<{ config: NasStorageConfig }>('/api/nas', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  testNasConnection: (nodeId = 'local') =>
+    apiFetch<{ result: NasTestResult }>('/api/nas/test', {
+      method: 'POST',
+      body: JSON.stringify({ nodeId }),
+    }),
+  listNasEntries: (remotePath = '/') =>
+    apiFetch<{ path: string; entries: NasEntry[] }>(
+      `/api/nas/list?path=${encodeURIComponent(remotePath)}`,
+    ),
+  readNasManifest: (remotePath: string) =>
+    apiFetch<{ manifest: Record<string, unknown> | null }>(
+      `/api/nas/manifest?path=${encodeURIComponent(remotePath)}`,
+    ),
+  pushToNas: (input: NasPushInput) =>
+    apiFetch<{ result: NasTransferResult }>('/api/nas/push', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  pullFromNas: (input: NasPullInput) =>
+    apiFetch<{ result: NasTransferResult }>('/api/nas/pull', {
       method: 'POST',
       body: JSON.stringify(input),
     }),

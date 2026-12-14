@@ -7,6 +7,7 @@ import {
   Download,
   ExternalLink,
   FolderOpen,
+  HardDrive,
   KeyRound,
   Laptop,
   LayoutGrid,
@@ -25,6 +26,7 @@ import {
   Sun,
   Terminal,
   Trash2,
+  Upload,
   UserPlus,
   Users,
   Wifi,
@@ -40,6 +42,7 @@ import type {
   ComputeNodeMetrics,
   ComputeOsHint,
   ComputeInviteResult,
+  NasStorageConfig,
 } from '@theteam/shared';
 import {
   computeApi,
@@ -58,8 +61,9 @@ import {
   Win11PerCoreGrid,
   Win11ProgressBar,
 } from './components/Win11Charts';
+import { NasStorageView } from './components/NasStorageView';
 
-type NavTab = 'tasks' | 'performance' | 'ai-connect' | 'nodes' | 'members' | 'settings';
+type NavTab = 'tasks' | 'performance' | 'ai-connect' | 'nodes' | 'nas' | 'members' | 'settings';
 type PerfResource = 'cpu' | 'memory' | 'disk' | 'runtimes' | `gpu-${number}`;
 type AiKitTab = 'prompt' | 'mcp' | 'skill';
 
@@ -236,9 +240,15 @@ export default function App() {
   const [membersErr, setMembersErr] = useState<string | null>(null);
   const [newMemberId, setNewMemberId] = useState('');
   const [newMemberLabel, setNewMemberLabel] = useState('');
+  const [inviteIncludeNas, setInviteIncludeNas] = useState(false);
   const [issuingInvite, setIssuingInvite] = useState(false);
   const [latestInvite, setLatestInvite] = useState<ComputeInviteResult | null>(null);
   const [revokingUserId, setRevokingUserId] = useState<string | null>(null);
+
+  // NAS Shared Storage Hub state
+  const [nasConfig, setNasConfig] = useState<NasStorageConfig | null>(null);
+  const [pushingJobToNas, setPushingJobToNas] = useState(false);
+  const [jobNasNotice, setJobNasNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   // Settings / Auto-Updater state
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -328,11 +338,12 @@ export default function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [h, localRes, nodesRes, setRes] = await Promise.all([
+      const [h, localRes, nodesRes, setRes, nasRes] = await Promise.all([
         computeApi.health(),
         computeApi.getLocalMetrics(),
         computeApi.listNodes(),
         computeApi.getSettings(),
+        computeApi.getNasConfig().catch(() => null),
       ]);
       setHealth(h);
       setDaemonError(null);
@@ -341,6 +352,7 @@ export default function App() {
       setNodes(nodesRes.nodes);
       setSettings(setRes.settings);
       setWorkspaceInput(setRes.settings.defaultWorkspaceDir || '');
+      if (nasRes?.config) setNasConfig(nasRes.config);
 
       setSelectedNodeId((prev) => {
         if (prev !== 'local' && nodesRes.nodes.some((n) => n.id === prev)) return prev;
@@ -571,6 +583,7 @@ export default function App() {
       setInviteCode('');
       setInviteName('');
       setNodeSubView('list');
+      await computeApi.getNasConfig().then(({ config }) => setNasConfig(config)).catch(() => {});
       await refreshAiKit(settings.defaultWorkspaceDir, node.id);
     } catch (err) {
       setImportErr(err instanceof Error ? err.message : String(err));
@@ -719,6 +732,7 @@ export default function App() {
         userId: uid,
         label: (opts?.label ?? newMemberLabel).trim() || undefined,
         rotate: opts?.rotate,
+        includeNas: inviteIncludeNas && Boolean(nasConfig?.enabled && nasConfig.host),
       });
       setLatestInvite(invite);
       if (!opts?.userId) {
@@ -843,6 +857,7 @@ export default function App() {
     { id: 'performance', label: '性能', icon: <Activity className="h-[17px] w-[17px]" /> },
     { id: 'ai-connect', label: 'AI 接入', icon: <Sparkles className="h-[17px] w-[17px]" /> },
     { id: 'nodes', label: '算力节点', icon: <Server className="h-[17px] w-[17px]" />, badge: nodes.length || undefined },
+    { id: 'nas', label: 'NAS 中转', icon: <HardDrive className="h-[17px] w-[17px]" /> },
     { id: 'members', label: '成员与邀请', icon: <Users className="h-[17px] w-[17px]" /> },
   ];
 
@@ -1616,6 +1631,47 @@ export default function App() {
                     <XCircle className="h-3.5 w-3.5 text-rose-500" />
                     <span>结束任务</span>
                   </button>
+                  {nasConfig?.enabled && nasConfig.host && (
+                    <button
+                      type="button"
+                      disabled={!selectedJob || selectedJob.status === 'running' || pushingJobToNas}
+                      onClick={() => {
+                        if (!selectedJob) return;
+                        setPushingJobToNas(true);
+                        setJobNasNotice(null);
+                        void computeApi
+                          .pushToNas({
+                            nodeId: activeTargetId,
+                            jobId: selectedJob.id,
+                            label: selectedJob.label,
+                            localDir: activeTargetId === 'local' ? selectedJob.cwd || settings.defaultWorkspaceDir : undefined,
+                          })
+                          .then(({ result }) => {
+                            setJobNasNotice(
+                              result.ok
+                                ? {
+                                    ok: true,
+                                    text: `已归档到 NAS ${result.remoteNasDir}（${result.transferredFiles.length} 个文件，${result.speedMBps} MB/s）`,
+                                  }
+                                : { ok: false, text: `归档失败：${result.error || '未知错误'}` },
+                            );
+                          })
+                          .catch((err) => {
+                            setJobNasNotice({ ok: false, text: err instanceof Error ? err.message : String(err) });
+                          })
+                          .finally(() => setPushingJobToNas(false));
+                      }}
+                      title="将选中的已完成任务直接归档推送至 NAS datatransfer"
+                      className="inline-flex items-center gap-1.5 rounded-md border border-[var(--tm-border-strong)] bg-[var(--tm-card)] px-2.5 py-1.5 text-xs font-medium text-[var(--tm-text)] transition hover:bg-[var(--tm-hover)] disabled:opacity-40"
+                    >
+                      {pushingJobToNas ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--tm-accent)]" />
+                      ) : (
+                        <Upload className="h-3.5 w-3.5 text-[var(--tm-accent)]" />
+                      )}
+                      <span>推到 NAS</span>
+                    </button>
+                  )}
 
                   {/* Unified Cleanup Dropdown */}
                   <div className="relative" onClick={(e) => e.stopPropagation()}>
@@ -1676,6 +1732,17 @@ export default function App() {
               </div>
 
               {/* Filter Strip (Owner filter for Admin + Running Only toggle) */}
+              {jobNasNotice && (
+                <div
+                  className={`border-b px-5 py-2 text-xs ${
+                    jobNasNotice.ok
+                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                      : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                  }`}
+                >
+                  {jobNasNotice.text}
+                </div>
+              )}
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--tm-border)] bg-[var(--tm-card-subtle)] px-5 py-2 text-xs">
                 <div className="flex flex-wrap items-center gap-1.5">
                   {isAdminRemoteNode ? (
@@ -2500,6 +2567,17 @@ export default function App() {
                           <span>生成邀请码</span>
                         </button>
                       </div>
+                      {nasConfig?.enabled && nasConfig.host && (
+                        <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[var(--tm-accent)]">
+                          <input
+                            type="checkbox"
+                            checked={inviteIncludeNas}
+                            onChange={(e) => setInviteIncludeNas(e.target.checked)}
+                            className="h-3.5 w-3.5 accent-[var(--tm-accent)]"
+                          />
+                          <span>邀请码同时附带实验室 NAS 中转配置（datatransfer）</span>
+                        </label>
+                      )}
                       {membersErr && <div className="text-xs text-rose-600 dark:text-rose-400">{membersErr}</div>}
 
                       {latestInvite && (
@@ -2584,6 +2662,16 @@ export default function App() {
                 )}
               </div>
             </div>
+          )}
+
+          {/* ==================== TAB 5.5: NAS 中转存储 (datatransfer) ==================== */}
+          {activeNav === 'nas' && (
+            <NasStorageView
+              nodes={nodes}
+              metricsByNode={metricsByNode}
+              defaultWorkspaceDir={settings.defaultWorkspaceDir}
+              onConfigChange={(cfg) => setNasConfig(cfg)}
+            />
           )}
 
           {/* ==================== TAB 6: 设置 (Win11 Settings + Auto Updater) ==================== */}

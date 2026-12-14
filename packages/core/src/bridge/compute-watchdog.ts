@@ -7,6 +7,7 @@ import type { ComputeManager } from './compute-manager.js';
 export interface ComputeWatchdogCallbacks {
   onWatchUpdated?: (event: ComputeWatchUpdatedEvent) => void;
   onFilesPulled?: (watch: ComputeWatchRecord, localHostPaths: string[]) => void;
+  onJobCompleted?: (watch: ComputeWatchRecord) => Promise<string | null>;
   onAutoWakeAi?: (watch: ComputeWatchRecord) => Promise<void>;
 }
 
@@ -236,6 +237,17 @@ export class ComputeWatchdog {
               // non-fatal: user/AI can still pull files manually
             }
           }
+        }
+      }
+
+      if (remoteStatus === 'completed' && this.callbacks.onJobCompleted) {
+        try {
+          const archiveNote = await this.callbacks.onJobCompleted(watch);
+          if (archiveNote) {
+            fullTail = `${fullTail}\n\n${archiveNote}`;
+          }
+        } catch {
+          // non-fatal: compute job already succeeded on local/remote SSD
         }
       }
 

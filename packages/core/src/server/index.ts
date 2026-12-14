@@ -19,6 +19,8 @@ import type {
   MiracleSopUpdateInput,
   MiracleTelemetryInput,
   MiracleUpdatedEvent,
+  NasPullInput,
+  NasPushInput,
   NormalizedEvent,
   ParallelReviewInput,
   ProviderId,
@@ -30,6 +32,7 @@ import type {
   RunComputeJobInput,
   SaveComputeNodeInput,
   SaveLabEntryInput,
+  SaveNasStorageInput,
   SaveVpsProfileInput,
   RemoteAccessConfig,
   SideAskInput,
@@ -1532,12 +1535,14 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
           label?: string;
           rotate?: boolean;
           preferDirectOnly?: boolean;
+          includeNas?: boolean;
         }>(req);
         const invite = await computeManager.createMemberInvite(id, {
           userId: String(body.userId ?? ''),
           label: body.label,
           rotate: Boolean(body.rotate),
           preferDirectOnly: Boolean(body.preferDirectOnly),
+          includeNas: Boolean(body.includeNas),
         });
         return sendJson(res, 201, { invite });
       }
@@ -1648,6 +1653,43 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         const mode = body.notifyMode === 'wake-ai' ? 'wake-ai' : 'notify';
         const watch = orchestrator.computeWatchdog.updateWatchNotifyMode(id, mode);
         return sendJson(res, watch ? 200 : 404, { ok: Boolean(watch), watch });
+      }
+
+      // ---- NAS Shared Transfer & Archive Storage Hub (SFTP datatransfer) ----
+      if (method === 'GET' && pathname === '/api/nas') {
+        return sendJson(res, 200, { config: orchestrator.nasStorage.getConfig() });
+      }
+      if (method === 'POST' && pathname === '/api/nas') {
+        const body = await readJsonBody<SaveNasStorageInput>(req);
+        const config = orchestrator.nasStorage.saveConfig(body);
+        return sendJson(res, 200, { config });
+      }
+      if (method === 'POST' && pathname === '/api/nas/test') {
+        const body = await readJsonBody<{ nodeId?: string }>(req).catch(() => ({}));
+        const result = await orchestrator.nasStorage.testConnection(
+          (body as { nodeId?: string }).nodeId?.trim() || 'local',
+        );
+        return sendJson(res, 200, { result });
+      }
+      if (method === 'GET' && pathname === '/api/nas/list') {
+        const remotePath = url.searchParams.get('path') || '/';
+        const listing = await orchestrator.nasStorage.listEntries(remotePath);
+        return sendJson(res, 200, listing);
+      }
+      if (method === 'GET' && pathname === '/api/nas/manifest') {
+        const remotePath = url.searchParams.get('path') || '';
+        const manifest = await orchestrator.nasStorage.readManifest(remotePath);
+        return sendJson(res, 200, { manifest });
+      }
+      if (method === 'POST' && pathname === '/api/nas/push') {
+        const body = await readJsonBody<NasPushInput>(req);
+        const result = await orchestrator.nasStorage.pushToNas(body);
+        return sendJson(res, result.ok ? 200 : 500, { result });
+      }
+      if (method === 'POST' && pathname === '/api/nas/pull') {
+        const body = await readJsonBody<NasPullInput>(req);
+        const result = await orchestrator.nasStorage.pullFromNas(body);
+        return sendJson(res, result.ok ? 200 : 500, { result });
       }
 
       // ---- Local CLI 1-Click Install / Update (agy / codex) ----

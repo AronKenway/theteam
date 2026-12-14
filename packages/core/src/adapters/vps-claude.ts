@@ -17,7 +17,7 @@ import { killProcessTree } from '../process-utils.js';
 
 const DISABLED_VPS_TOOLS = 'Bash,Read,Edit,Write,Glob,Grep,NotebookEdit,TodoWrite';
 const READONLY_DISABLED_MCP_TOOLS =
-  'mcp__myharness__workspace_write,mcp__myharness__workspace_edit,mcp__myharness__workspace_shell,mcp__myharness__compute_run,mcp__myharness__compute_kill_job,mcp__myharness__compute_sync_pull';
+  'mcp__myharness__workspace_write,mcp__myharness__workspace_edit,mcp__myharness__workspace_shell,mcp__myharness__compute_run,mcp__myharness__compute_kill_job,mcp__myharness__compute_sync_pull,mcp__myharness__compute_nas_push,mcp__myharness__compute_nas_pull';
 
 function formatCompactContextTokens(tokens: number): string {
   if (tokens >= 1000) {
@@ -46,6 +46,9 @@ function formatClaudeToolPrepLabel(rawName: string): string {
     compute_job_logs: '查看远程算力任务日志',
     compute_kill_job: '终止远程算力任务',
     compute_sync_pull: '拉取远程计算结果',
+    compute_nas_list: '浏览 NAS 中转目录',
+    compute_nas_push: '归档计算结果到 NAS',
+    compute_nas_pull: '从 NAS 拉取数据',
     WebSearch: '联网搜索',
     WebFetch: '抓取网页内容',
     ToolSearch: '检索可用工具',

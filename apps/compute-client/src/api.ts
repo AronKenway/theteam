@@ -7,8 +7,15 @@ import type {
   ComputeMemberRecord,
   ComputeNode,
   ComputeNodeMetrics,
+  NasEntry,
+  NasPullInput,
+  NasPushInput,
+  NasStorageConfig,
+  NasTestResult,
+  NasTransferResult,
   RunComputeJobInput,
   SaveComputeNodeInput,
+  SaveNasStorageInput,
 } from '@theteam/shared';
 
 declare global {
@@ -197,7 +204,10 @@ export const computeApi = {
     }),
   listUsers: (id: string) =>
     apiFetch<{ users: ComputeMemberRecord[] }>(`/api/compute/nodes/${encodeURIComponent(id)}/users`),
-  createInvite: (id: string, input: { userId: string; label?: string; rotate?: boolean; preferDirectOnly?: boolean }) =>
+  createInvite: (
+    id: string,
+    input: { userId: string; label?: string; rotate?: boolean; preferDirectOnly?: boolean; includeNas?: boolean },
+  ) =>
     apiFetch<{ invite: ComputeInviteResult }>(`/api/compute/nodes/${encodeURIComponent(id)}/users/invite`, {
       method: 'POST',
       body: JSON.stringify(input),
@@ -240,4 +250,35 @@ export const computeApi = {
       `/api/compute/nodes/${encodeURIComponent(id)}/jobs/cleanup`,
       { method: 'POST', body: JSON.stringify(input) },
     ),
+
+  // NAS Shared Transfer & Archive Storage Hub
+  getNasConfig: () => apiFetch<{ config: NasStorageConfig }>('/api/nas'),
+  saveNasConfig: (input: SaveNasStorageInput) =>
+    apiFetch<{ config: NasStorageConfig }>('/api/nas', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  testNasConnection: (nodeId = 'local') =>
+    apiFetch<{ result: NasTestResult }>('/api/nas/test', {
+      method: 'POST',
+      body: JSON.stringify({ nodeId }),
+    }),
+  listNasEntries: (remotePath = '/') =>
+    apiFetch<{ path: string; entries: NasEntry[] }>(
+      `/api/nas/list?path=${encodeURIComponent(remotePath)}`,
+    ),
+  readNasManifest: (remotePath: string) =>
+    apiFetch<{ manifest: Record<string, unknown> | null }>(
+      `/api/nas/manifest?path=${encodeURIComponent(remotePath)}`,
+    ),
+  pushToNas: (input: NasPushInput) =>
+    apiFetch<{ result: NasTransferResult }>('/api/nas/push', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  pullFromNas: (input: NasPullInput) =>
+    apiFetch<{ result: NasTransferResult }>('/api/nas/pull', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
 };

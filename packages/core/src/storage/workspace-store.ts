@@ -20,6 +20,9 @@ import type {
   DailyDigestRecord,
   DailyDigestStats,
   LocalComputePreferences,
+  NasAuthMethod,
+  NasAutoSyncMode,
+  NasStorageConfig,
   NormalizedEvent,
   PermissionTier,
   ProviderId,
@@ -33,6 +36,7 @@ import type {
   ResearchStage,
   RunRecord,
   SaveComputeNodeInput,
+  SaveNasStorageInput,
   SaveVpsProfileInput,
   StorageMode,
   TaskState,
@@ -939,6 +943,219 @@ export class HarnessStore {
       )
       .run('local_compute_prefs', JSON.stringify(next), new Date().toISOString());
     return next;
+  }
+
+  private readRawNasRecord(): {
+    enabled: boolean;
+    name: string;
+    host: string;
+    port: number;
+    username: string;
+    authMethod: NasAuthMethod;
+    privateKeyPath?: string;
+    encryptedPrivateKeyPem?: string;
+    encryptedPassword?: string;
+    smbBrowsePath?: string;
+    defaultMemberSlug?: string;
+    largeFileThresholdMb: number;
+    autoSyncMode: NasAutoSyncMode;
+    nodeSyncModes: Record<string, NasAutoSyncMode>;
+    updatedAt?: string;
+  } {
+    const row = this.db
+      .prepare('SELECT value_json, updated_at FROM app_settings WHERE key = ?')
+      .get('nas_storage_config') as { value_json: string; updated_at: string } | undefined;
+    const defaults = {
+      enabled: false,
+      name: '实验室 NAS (datatransfer)',
+      host: '',
+      port: 2222,
+      username: 'datatransfer',
+      authMethod: 'key' as NasAuthMethod,
+      largeFileThresholdMb: 5,
+      autoSyncMode: 'off' as NasAutoSyncMode,
+      nodeSyncModes: {} as Record<string, NasAutoSyncMode>,
+    };
+    if (!row) return defaults;
+    try {
+      const p = JSON.parse(row.value_json) as Record<string, unknown>;
+      const authMethod: NasAuthMethod = p.authMethod === 'password' ? 'password' : 'key';
+      const autoSyncMode: NasAutoSyncMode =
+        p.autoSyncMode === 'all' || p.autoSyncMode === 'large-only' ? p.autoSyncMode : 'off';
+      const nodeSyncModes: Record<string, NasAutoSyncMode> = {};
+      if (p.nodeSyncModes && typeof p.nodeSyncModes === 'object') {
+        for (const [k, v] of Object.entries(p.nodeSyncModes as Record<string, unknown>)) {
+          if (v === 'off' || v === 'large-only' || v === 'all') {
+            nodeSyncModes[k] = v;
+          }
+        }
+      }
+      const rawPort = Number(p.port);
+      const rawThresh = Number(p.largeFileThresholdMb);
+      return {
+        enabled: Boolean(p.enabled),
+        name: typeof p.name === 'string' && p.name.trim() ? p.name.trim() : defaults.name,
+        host: typeof p.host === 'string' ? p.host.trim() : '',
+        port: Number.isFinite(rawPort) && rawPort > 0 && rawPort <= 65535 ? Math.round(rawPort) : 2222,
+        username: typeof p.username === 'string' && p.username.trim() ? p.username.trim() : 'datatransfer',
+        authMethod,
+        privateKeyPath:
+          typeof p.privateKeyPath === 'string' && p.privateKeyPath.trim() ? p.privateKeyPath.trim() : undefined,
+        encryptedPrivateKeyPem: typeof p.encryptedPrivateKeyPem === 'string' ? p.encryptedPrivateKeyPem : undefined,
+        encryptedPassword: typeof p.encryptedPassword === 'string' ? p.encryptedPassword : undefined,
+        smbBrowsePath:
+          typeof p.smbBrowsePath === 'string' && p.smbBrowsePath.trim() ? p.smbBrowsePath.trim() : undefined,
+        defaultMemberSlug:
+          typeof p.defaultMemberSlug === 'string' && p.defaultMemberSlug.trim()
+            ? p.defaultMemberSlug.trim()
+            : undefined,
+        largeFileThresholdMb: Number.isFinite(rawThresh) && rawThresh >= 0 ? Math.min(2000, Math.round(rawThresh)) : 5,
+        autoSyncMode,
+        nodeSyncModes,
+        updatedAt: row.updated_at,
+      };
+    } catch {
+      return defaults;
+    }
+  }
+
+  getNasStorageConfig(): NasStorageConfig {
+    const rec = this.readRawNasRecord();
+    const hasKeyFile = Boolean(rec.privateKeyPath && fs.existsSync(rec.privateKeyPath));
+    return {
+      enabled: rec.enabled,
+      name: rec.name,
+      host: rec.host,
+      port: rec.port,
+      username: rec.username,
+      authMethod: rec.authMethod,
+      privateKeyPath: rec.privateKeyPath,
+      hasPrivateKey: Boolean(rec.encryptedPrivateKeyPem) || hasKeyFile,
+      hasPassword: Boolean(rec.encryptedPassword),
+      smbBrowsePath: rec.smbBrowsePath,
+      defaultMemberSlug: rec.defaultMemberSlug,
+      largeFileThresholdMb: rec.largeFileThresholdMb,
+      autoSyncMode: rec.autoSyncMode,
+      nodeSyncModes: rec.nodeSyncModes,
+      updatedAt: rec.updatedAt,
+    };
+  }
+
+  getNasStorageSecrets(): {
+    privateKeyPath?: string;
+    privateKeyPem?: string;
+    password?: string;
+  } {
+    const rec = this.readRawNasRecord();
+    let privateKeyPem = rec.encryptedPrivateKeyPem
+      ? this.secrets.decrypt(rec.encryptedPrivateKeyPem) ?? undefined
+      : undefined;
+    if (!privateKeyPem && rec.privateKeyPath && fs.existsSync(rec.privateKeyPath)) {
+      try {
+        privateKeyPem = fs.readFileSync(rec.privateKeyPath, 'utf8');
+      } catch {
+        // fallback to path only
+      }
+    }
+    const password = rec.encryptedPassword ? this.secrets.decrypt(rec.encryptedPassword) ?? undefined : undefined;
+    return {
+      privateKeyPath: rec.privateKeyPath,
+      privateKeyPem,
+      password,
+    };
+  }
+
+  saveNasStorageConfig(input: SaveNasStorageInput): NasStorageConfig {
+    const cur = this.readRawNasRecord();
+    const host = input.host !== undefined ? input.host.trim() : cur.host;
+    if (host && !/^[A-Za-z0-9._-]+$/.test(host)) {
+      throw new Error(`无效的 NAS 主机地址：${host}`);
+    }
+    const username = input.username !== undefined ? input.username.trim() || 'datatransfer' : cur.username;
+    if (!/^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$/.test(username)) {
+      throw new Error(`无效的 SFTP 用户名：${username}`);
+    }
+    const port =
+      input.port !== undefined && Number.isFinite(Number(input.port))
+        ? Math.min(65535, Math.max(1, Math.round(Number(input.port))))
+        : cur.port;
+    const authMethod: NasAuthMethod =
+      input.authMethod === 'password' || input.authMethod === 'key' ? input.authMethod : cur.authMethod;
+    const privateKeyPath =
+      input.privateKeyPath !== undefined
+        ? input.privateKeyPath.trim().replace(/^["']+|["']+$/g, '') || undefined
+        : cur.privateKeyPath;
+
+    let encryptedPrivateKeyPem = cur.encryptedPrivateKeyPem;
+    if (input.privateKeyPem !== undefined) {
+      const cleanPem = input.privateKeyPem.trim();
+      encryptedPrivateKeyPem = cleanPem ? this.secrets.encrypt(`${cleanPem}\n`) : undefined;
+    } else if (privateKeyPath && fs.existsSync(privateKeyPath)) {
+      try {
+        const rawPem = fs.readFileSync(privateKeyPath, 'utf8').trim();
+        if (rawPem.includes('PRIVATE KEY')) {
+          encryptedPrivateKeyPem = this.secrets.encrypt(`${rawPem}\n`);
+        }
+      } catch {
+        // ignore if unreadable
+      }
+    }
+
+    let encryptedPassword = cur.encryptedPassword;
+    if (input.password !== undefined) {
+      const cleanPw = input.password;
+      encryptedPassword = cleanPw ? this.secrets.encrypt(cleanPw) : undefined;
+    }
+
+    const nodeSyncModes: Record<string, NasAutoSyncMode> = { ...cur.nodeSyncModes };
+    if (input.nodeSyncModes && typeof input.nodeSyncModes === 'object') {
+      for (const [k, v] of Object.entries(input.nodeSyncModes)) {
+        if (v === 'off' || v === 'large-only' || v === 'all') {
+          nodeSyncModes[k] = v;
+        }
+      }
+    }
+
+    const next = {
+      enabled: input.enabled !== undefined ? Boolean(input.enabled) : cur.enabled,
+      name: input.name !== undefined ? input.name.trim() || '实验室 NAS (datatransfer)' : cur.name,
+      host,
+      port,
+      username,
+      authMethod,
+      privateKeyPath,
+      encryptedPrivateKeyPem,
+      encryptedPassword,
+      smbBrowsePath:
+        input.smbBrowsePath !== undefined
+          ? input.smbBrowsePath.trim().replace(/^["']+|["']+$/g, '') || undefined
+          : cur.smbBrowsePath,
+      defaultMemberSlug:
+        input.defaultMemberSlug !== undefined
+          ? input.defaultMemberSlug.trim().replace(/[^a-zA-Z0-9._-]/g, '') || undefined
+          : cur.defaultMemberSlug,
+      largeFileThresholdMb:
+        input.largeFileThresholdMb !== undefined && Number.isFinite(Number(input.largeFileThresholdMb))
+          ? Math.min(2000, Math.max(0, Math.round(Number(input.largeFileThresholdMb))))
+          : cur.largeFileThresholdMb,
+      autoSyncMode:
+        input.autoSyncMode === 'all' || input.autoSyncMode === 'large-only' || input.autoSyncMode === 'off'
+          ? input.autoSyncMode
+          : cur.autoSyncMode,
+      nodeSyncModes,
+    };
+
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO app_settings (key, value_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           value_json = excluded.value_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run('nas_storage_config', JSON.stringify(next), now);
+    return this.getNasStorageConfig();
   }
 
   // ---- Workspaces ----

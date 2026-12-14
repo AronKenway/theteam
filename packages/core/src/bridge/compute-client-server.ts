@@ -6,14 +6,19 @@ import type {
   ComputeJobKind,
   ComputeNode,
   ComputeNodeMetrics,
+  NasPullInput,
+  NasPushInput,
+  NasStorageConfig,
   RunComputeJobInput,
   SaveComputeNodeInput,
+  SaveNasStorageInput,
 } from '@theteam/shared';
 import {
   ComputeManager,
   computeWorkspaceSubdir,
   getBundledComputeAgentVersion,
 } from './compute-manager.js';
+import { NasStorageManager } from './nas-storage.js';
 import { HarnessStore } from '../storage/workspace-store.js';
 import {
   checkForAppUpdate,
@@ -44,6 +49,7 @@ export interface ComputeClientServerHandle {
   url: string;
   store: HarnessStore;
   compute: ComputeManager;
+  nasStorage: NasStorageManager;
   close: () => Promise<void>;
 }
 
@@ -124,6 +130,7 @@ export function buildAiIntegrationKit(params: {
   preferredNodeId?: string;
   cliScriptPath?: string;
   nodeExecPath?: string;
+  nasConfig?: NasStorageConfig;
 }): {
   bridgeUrl: string;
   mcpUrl: string;
@@ -244,6 +251,14 @@ export function buildAiIntegrationKit(params: {
     '2. 提交任务前先检查 CPU / 显存占用，避免和实验室其他同学正在跑的大任务撞车。',
     '3. 若 `execute` 返回 `status: "running"`，说明任务已在算力机后台脱离运行，请告知我 `jobId` 并停止高频轮询；如需查看进展再按需查一次日志。',
     '4. 共享大型只读数据集位于算力机环境变量 `THETEAM_DATASETS_DIR` 中，切勿把大数据集复制到代码目录里同步上传。',
+    ...(params.nasConfig?.enabled && params.nasConfig.host
+      ? [
+          '',
+          `## NAS 共享中转与结果归档（${params.nasConfig.name} · SFTP ${params.nasConfig.host}:${params.nasConfig.port}）`,
+          `- 本算力桥已接入实验室 NAS 中转目录（\`/_inbox\` 放跨机共享输入数据，\`/projects\` 放按项目/成员归档的计算结果，\`/_staging\` 临时中转）${params.nasConfig.smbBrowsePath ? `；Windows 文件资源管理器可直接打开 \`${params.nasConfig.smbBrowsePath}\`` : ''}。`,
+          '- 可用 MCP 工具 / HTTP 接口：`compute_nas_list`（`GET /api/nas/list?path=/`）、`compute_nas_push`（`POST /api/nas/push`，支持直接从算力机直推大结果上 NAS）、`compute_nas_pull`（`POST /api/nas/pull`，支持把 NAS 数据集直接拉到本机或指定算力机）。',
+        ]
+      : []),
   ];
 
   const promptText = promptLines.join('\n');
@@ -396,6 +411,51 @@ const MCP_TOOLS_SPEC = [
       },
     },
   },
+  {
+    name: 'compute_nas_list',
+    description:
+      'List directories and files inside the configured lab NAS SFTP transfer hub (chroot roots: /_inbox, /projects, /_staging).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: {
+          type: 'string',
+          description: 'Remote NAS path (default "/").',
+        },
+      },
+    },
+  },
+  {
+    name: 'compute_nas_push',
+    description:
+      'Archive compute job outputs or local/remote workspace files directly to the lab NAS SFTP transfer hub with atomic upload and manifest.json.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        nodeId: { type: 'string', description: 'Source node ("local" or remote compute nodeId, default "local").' },
+        jobId: { type: 'string', description: 'Optional completed jobId to archive directly from that node.' },
+        workspaceDir: { type: 'string', description: 'Local project directory (when nodeId is "local").' },
+        paths: { type: 'array', items: { type: 'string' }, description: 'Optional relative paths to upload.' },
+        label: { type: 'string', description: 'Short descriptive archive label.' },
+        remoteDir: { type: 'string', description: 'Optional explicit NAS destination path under /_inbox, /projects, or /_staging.' },
+        minFileSizeMb: { type: 'number', description: 'Minimum file size filter in MB (default 0).' },
+      },
+    },
+  },
+  {
+    name: 'compute_nas_pull',
+    description:
+      'Download a file or folder from the lab NAS SFTP transfer hub directly onto the local PC or a remote compute node.',
+    inputSchema: {
+      type: 'object',
+      required: ['remotePath'],
+      properties: {
+        remotePath: { type: 'string', description: 'Remote NAS file or directory path.' },
+        nodeId: { type: 'string', description: 'Target node ("local" or remote compute nodeId, default "local").' },
+        destDir: { type: 'string', description: 'Optional destination folder.' },
+      },
+    },
+  },
 ];
 
 export async function startComputeClientServer(
@@ -405,6 +465,7 @@ export async function startComputeClientServer(
   const port = options.port ?? Number(process.env.THETEAM_COMPUTE_PORT ?? DEFAULT_COMPUTE_CLIENT_PORT);
   const store = new HarnessStore(options.dataDir);
   const compute = new ComputeManager(store);
+  const nasStorage = new NasStorageManager(store, compute);
 
   const readSettings = (): ComputeClientSettings => {
     const raw = store.getAppSetting<ComputeClientSettings>(COMPUTE_CLIENT_SETTINGS_KEY);
@@ -616,6 +677,35 @@ export async function startComputeClientServer(
       const destDir = typeof args.destDir === 'string' && args.destDir.trim() ? args.destDir.trim() : 'compute_outputs';
       return compute.pullFilesFromNode(targetNodeId, wsDir, remoteSubdir, paths, destDir);
     }
+    if (toolName === 'compute_nas_list') {
+      const p = typeof args.path === 'string' && args.path.trim() ? args.path.trim() : '/';
+      return nasStorage.listEntries(p);
+    }
+    if (toolName === 'compute_nas_push') {
+      const rawNode = typeof args.nodeId === 'string' && args.nodeId.trim() ? args.nodeId.trim() : 'local';
+      const targetNodeId = rawNode === 'local' ? 'local' : resolveTargetNodeId(store, rawNode, settings.defaultNodeId);
+      const wsDir =
+        (typeof args.workspaceDir === 'string' && args.workspaceDir.trim()) ||
+        settings.defaultWorkspaceDir?.trim();
+      return nasStorage.pushToNas({
+        nodeId: targetNodeId,
+        jobId: typeof args.jobId === 'string' && args.jobId.trim() ? args.jobId.trim() : undefined,
+        localDir: targetNodeId === 'local' ? wsDir : undefined,
+        paths: Array.isArray(args.paths) ? args.paths.map(String) : undefined,
+        label: typeof args.label === 'string' && args.label.trim() ? args.label.trim() : undefined,
+        remoteDir: typeof args.remoteDir === 'string' && args.remoteDir.trim() ? args.remoteDir.trim() : undefined,
+        minFileSizeMb: typeof args.minFileSizeMb === 'number' ? args.minFileSizeMb : undefined,
+      });
+    }
+    if (toolName === 'compute_nas_pull') {
+      const rawNode = typeof args.nodeId === 'string' && args.nodeId.trim() ? args.nodeId.trim() : 'local';
+      const targetNodeId = rawNode === 'local' ? 'local' : resolveTargetNodeId(store, rawNode, settings.defaultNodeId);
+      return nasStorage.pullFromNas({
+        remotePath: String(args.remotePath ?? ''),
+        nodeId: targetNodeId,
+        destDir: typeof args.destDir === 'string' && args.destDir.trim() ? args.destDir.trim() : undefined,
+      });
+    }
     throw new Error(`Unknown MCP tool: ${toolName}`);
   };
 
@@ -682,10 +772,15 @@ export async function startComputeClientServer(
             return sendJson(res, 200, { jsonrpc: '2.0', id, result: {} });
           }
           if (rpc.method === 'tools/list') {
+            const nasCfg = nasStorage.getConfig();
+            const visibleTools =
+              nasCfg.enabled && nasCfg.host
+                ? MCP_TOOLS_SPEC
+                : MCP_TOOLS_SPEC.filter((t) => !t.name.startsWith('compute_nas_'));
             return sendJson(res, 200, {
               jsonrpc: '2.0',
               id,
-              result: { tools: MCP_TOOLS_SPEC },
+              result: { tools: visibleTools },
             });
           }
           if (rpc.method === 'tools/call') {
@@ -825,6 +920,7 @@ export async function startComputeClientServer(
           preferredNodeId: prefNode,
           cliScriptPath: options.cliScriptPath,
           nodeExecPath: options.nodeExecPath ?? process.execPath,
+          nasConfig: nasStorage.getConfig(),
         });
         return sendJson(res, 200, { kit });
       }
@@ -891,12 +987,14 @@ export async function startComputeClientServer(
           label?: string;
           rotate?: boolean;
           preferDirectOnly?: boolean;
+          includeNas?: boolean;
         }>(req);
         const invite = await compute.createMemberInvite(id, {
           userId: String(body.userId ?? ''),
           label: body.label,
           rotate: Boolean(body.rotate),
           preferDirectOnly: Boolean(body.preferDirectOnly),
+          includeNas: Boolean(body.includeNas),
         });
         return sendJson(res, 201, { invite });
       }
@@ -988,6 +1086,40 @@ export async function startComputeClientServer(
         return sendJson(res, 200, await compute.deleteNodeJob(id, jobId));
       }
 
+      // ---- NAS Shared Transfer & Archive Storage Hub (SFTP datatransfer) ----
+      if (method === 'GET' && pathname === '/api/nas') {
+        return sendJson(res, 200, { config: nasStorage.getConfig() });
+      }
+      if (method === 'POST' && pathname === '/api/nas') {
+        const body = await readJsonBody<SaveNasStorageInput>(req);
+        return sendJson(res, 200, { config: nasStorage.saveConfig(body) });
+      }
+      if (method === 'POST' && pathname === '/api/nas/test') {
+        const body = await readJsonBody<{ nodeId?: string }>(req).catch(() => ({}));
+        const result = await nasStorage.testConnection(
+          (body as { nodeId?: string }).nodeId?.trim() || 'local',
+        );
+        return sendJson(res, 200, { result });
+      }
+      if (method === 'GET' && pathname === '/api/nas/list') {
+        const remotePath = url.searchParams.get('path') || '/';
+        return sendJson(res, 200, await nasStorage.listEntries(remotePath));
+      }
+      if (method === 'GET' && pathname === '/api/nas/manifest') {
+        const remotePath = url.searchParams.get('path') || '';
+        return sendJson(res, 200, { manifest: await nasStorage.readManifest(remotePath) });
+      }
+      if (method === 'POST' && pathname === '/api/nas/push') {
+        const body = await readJsonBody<NasPushInput>(req);
+        const result = await nasStorage.pushToNas(body);
+        return sendJson(res, result.ok ? 200 : 500, { result });
+      }
+      if (method === 'POST' && pathname === '/api/nas/pull') {
+        const body = await readJsonBody<NasPullInput>(req);
+        const result = await nasStorage.pullFromNas(body);
+        return sendJson(res, result.ok ? 200 : 500, { result });
+      }
+
       return sendJson(res, 404, { error: `Route not found: ${method} ${pathname}` });
     } catch (err) {
       return sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
@@ -1011,6 +1143,7 @@ export async function startComputeClientServer(
     url: `http://${host}:${actualPort}`,
     store,
     compute,
+    nasStorage,
     close: async () => {
       compute.closeAll();
       await new Promise<void>((resolve) => server.close(() => resolve()));

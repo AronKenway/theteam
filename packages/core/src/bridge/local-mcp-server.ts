@@ -437,6 +437,83 @@ const ALL_TOOLS: McpToolDef[] = [
       required: ['paths'],
     },
   },
+  {
+    name: 'compute_nas_list',
+    description:
+      'List files and directories inside the configured lab NAS SFTP transfer hub (chroot roots: /_inbox, /projects, /_staging).',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: {
+          type: 'string',
+          default: '/',
+          description: 'Remote NAS path to browse (e.g. "/", "/projects", "/_inbox").',
+        },
+      },
+    },
+  },
+  {
+    name: 'compute_nas_push',
+    description:
+      'Archive/upload compute job outputs or local/remote workspace files directly to the lab NAS SFTP transfer hub (/projects/... or /_inbox/... or /_staging/...) with atomic upload and manifest.json.',
+    readOnly: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        nodeId: {
+          type: 'string',
+          description: 'Source node ("local" for local workspace, or remote compute nodeId). Defaults to "local".',
+        },
+        jobId: {
+          type: 'string',
+          description: 'Optional completed jobId whose workspace/log should be archived directly from that node to NAS.',
+        },
+        paths: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional relative file or directory paths to push (omit to archive job outputs / workspace files).',
+        },
+        label: {
+          type: 'string',
+          description: 'Short descriptive label for the auto-generated archive directory name.',
+        },
+        remoteDir: {
+          type: 'string',
+          description: 'Optional explicit destination NAS directory (must start with /_inbox, /projects, or /_staging).',
+        },
+        minFileSizeMb: {
+          type: 'number',
+          minimum: 0,
+          description: 'Optional minimum file size filter in MB (0 = push all matched files).',
+        },
+      },
+    },
+  },
+  {
+    name: 'compute_nas_pull',
+    description:
+      'Download a file or directory from the lab NAS SFTP transfer hub directly onto the local workspace (/workspace/nas_downloads or custom subdir) or directly onto a remote compute node (datasets/from-nas).',
+    readOnly: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        remotePath: {
+          type: 'string',
+          description: 'Remote NAS file or directory path (e.g. "/_inbox/mesh_v2" or "/projects/non-vision/aron/...").',
+        },
+        nodeId: {
+          type: 'string',
+          description: 'Target node ("local" or remote compute nodeId). Defaults to "local".',
+        },
+        destDir: {
+          type: 'string',
+          description: 'Optional destination subdirectory (relative to /workspace for local, or under workRoot for remote node).',
+        },
+      },
+      required: ['remotePath'],
+    },
+  },
 ];
 
 /**
@@ -487,6 +564,8 @@ export class LocalMcpBridgeHandler {
     }
     if (!this.ctx.computeBridge) {
       tools = tools.filter((t) => !t.name.startsWith('compute_'));
+    } else if (!this.ctx.computeBridge.nasList) {
+      tools = tools.filter((t) => !t.name.startsWith('compute_nas_'));
     }
     return tools;
   }
@@ -758,6 +837,34 @@ export class LocalMcpBridgeHandler {
           result = await this.ctx.computeBridge.syncPull({
             nodeId: typeof args.nodeId === 'string' && args.nodeId.trim() ? args.nodeId.trim() : undefined,
             paths: Array.isArray(args.paths) ? args.paths.map((x) => String(x)) : [],
+            destDir: typeof args.destDir === 'string' && args.destDir.trim() ? args.destDir.trim() : undefined,
+          });
+          break;
+        case 'compute_nas_list':
+          if (!this.ctx.computeBridge?.nasList) throw new Error('NAS shared storage is not enabled.');
+          result = await this.ctx.computeBridge.nasList({
+            path: typeof args.path === 'string' && args.path.trim() ? args.path.trim() : '/',
+          });
+          break;
+        case 'compute_nas_push':
+          if (!this.ctx.computeBridge?.nasPush) throw new Error('NAS shared storage is not enabled.');
+          result = await this.ctx.computeBridge.nasPush({
+            nodeId: typeof args.nodeId === 'string' && args.nodeId.trim() ? args.nodeId.trim() : undefined,
+            jobId: typeof args.jobId === 'string' && args.jobId.trim() ? args.jobId.trim() : undefined,
+            paths: Array.isArray(args.paths) ? args.paths.map((x) => String(x)) : undefined,
+            label: typeof args.label === 'string' && args.label.trim() ? args.label.trim() : undefined,
+            remoteDir: typeof args.remoteDir === 'string' && args.remoteDir.trim() ? args.remoteDir.trim() : undefined,
+            minFileSizeMb:
+              typeof args.minFileSizeMb === 'number' && Number.isFinite(args.minFileSizeMb)
+                ? args.minFileSizeMb
+                : undefined,
+          });
+          break;
+        case 'compute_nas_pull':
+          if (!this.ctx.computeBridge?.nasPull) throw new Error('NAS shared storage is not enabled.');
+          result = await this.ctx.computeBridge.nasPull({
+            remotePath: String(args.remotePath ?? ''),
+            nodeId: typeof args.nodeId === 'string' && args.nodeId.trim() ? args.nodeId.trim() : undefined,
             destDir: typeof args.destDir === 'string' && args.destDir.trim() ? args.destDir.trim() : undefined,
           });
           break;

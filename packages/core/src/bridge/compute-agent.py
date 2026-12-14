@@ -29,6 +29,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -38,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-AGENT_VERSION = "1.3.0"
+AGENT_VERSION = "1.4.0"
 USER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
 ADMIN_IDENTITY: Dict[str, str] = {"userId": "admin", "role": "admin", "label": "管理员"}
 IS_WINDOWS = os.name == "nt"
@@ -1204,6 +1205,451 @@ class ComputeAgentState:
             )
         return {"ok": True, "files": results}
 
+    # ---- Direct SFTP Transfer to Shared NAS (datatransfer) ----
+
+    @staticmethod
+    def _find_sftp_bin() -> str:
+        if IS_WINDOWS:
+            win_sftp = Path(os.environ.get("WINDIR", r"C:\Windows")) / "System32" / "OpenSSH" / "sftp.exe"
+            if win_sftp.is_file():
+                return str(win_sftp)
+        found = shutil.which("sftp.exe" if IS_WINDOWS else "sftp")
+        if found:
+            return found
+        raise RuntimeError("未找到系统自带的 sftp 客户端（请确认已启用 OpenSSH Client）")
+
+    @staticmethod
+    def _sanitize_nas_path(raw_path: str, allow_root: bool = False) -> str:
+        text = str(raw_path or "").strip().replace("\\", "/")
+        if not text:
+            text = "/"
+        if not text.startswith("/"):
+            text = "/" + text
+        if any(ch in text for ch in ("\r", "\n", '"', "'", "\x00")):
+            raise ValueError(f"非法的 NAS 路径字符: {raw_path}")
+        parts = [p for p in text.split("/") if p]
+        if any(p in (".", "..") for p in parts):
+            raise ValueError(f"禁止目录穿越的 NAS 路径: {raw_path}")
+        norm = "/" + "/".join(parts)
+        if allow_root and norm == "/":
+            return "/"
+        allowed_roots = ("/_inbox", "/projects", "/_staging")
+        if not any(norm == root or norm.startswith(root + "/") for root in allowed_roots):
+            raise ValueError(f"NAS 路径必须位于 /_inbox、/projects 或 /_staging 下：{norm}")
+        return norm
+
+    @staticmethod
+    def _sftp_quote(val: str) -> str:
+        clean = str(val).replace('"', "")
+        return f'"{clean}"'
+
+    def _run_sftp_batch(
+        self,
+        nas_cfg: Dict[str, Any],
+        batch_lines: List[str],
+        timeout: float = 300.0,
+    ) -> Tuple[int, str, str]:
+        host = str(nas_cfg.get("host") or "").strip()
+        port = int(nas_cfg.get("port") or 2222)
+        username = str(nas_cfg.get("username") or "datatransfer").strip()
+        auth_method = str(nas_cfg.get("authMethod") or "key").strip().lower()
+        private_key_pem = str(nas_cfg.get("privateKeyPem") or "")
+        password = str(nas_cfg.get("password") or "")
+
+        if not host or not re.match(r"^[A-Za-z0-9._-]+$", host):
+            raise ValueError(f"无效的 NAS 主机地址: {host}")
+        if not username or not re.match(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$", username):
+            raise ValueError(f"无效的 NAS 用户名: {username}")
+
+        sftp_bin = self._find_sftp_bin()
+        tmp_dir = Path(tempfile.mkdtemp(prefix="theteam-nas-"))
+        try:
+            batch_file = tmp_dir / "batch.txt"
+            batch_file.write_text("\n".join(batch_lines) + "\n", encoding="utf-8")
+
+            env = dict(os.environ)
+            args: List[str] = [
+                sftp_bin,
+                "-P",
+                str(port),
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+                "-o",
+                "ConnectTimeout=15",
+                "-o",
+                "ServerAliveInterval=15",
+                "-o",
+                "ServerAliveCountMax=4",
+            ]
+
+            if auth_method == "key" and private_key_pem.strip():
+                key_file = tmp_dir / "id_nas_ed25519"
+                key_text = private_key_pem.replace("\r\n", "\n").strip() + "\n"
+                key_file.write_bytes(key_text.encode("utf-8"))
+                if IS_WINDOWS:
+                    run_hidden(
+                        ["icacls", str(key_file), "/inheritance:r", "/grant:r", f"{os.environ.get('USERNAME', '')}:(R,W)"],
+                        timeout=6.0,
+                    )
+                else:
+                    os.chmod(key_file, 0o600)
+                args.extend(["-i", str(key_file), "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes"])
+            elif password:
+                ask_py = tmp_dir / "askpass.py"
+                ask_py.write_text(
+                    "import os, sys\nsys.stdout.write(os.environ.get('THETEAM_NAS_SFTP_PASS', ''))\n",
+                    encoding="utf-8",
+                )
+                if IS_WINDOWS:
+                    ask_cmd = tmp_dir / "askpass.cmd"
+                    ask_cmd.write_text(f'@echo off\r\n"{sys.executable}" "{ask_py}"\r\n', encoding="utf-8")
+                    askpass_bin = str(ask_cmd)
+                else:
+                    ask_sh = tmp_dir / "askpass.sh"
+                    ask_sh.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{ask_py}"\n', encoding="utf-8")
+                    os.chmod(ask_sh, 0o700)
+                    askpass_bin = str(ask_sh)
+                env["SSH_ASKPASS"] = askpass_bin
+                env["SSH_ASKPASS_REQUIRE"] = "force"
+                env["DISPLAY"] = "theteam:0"
+                env["THETEAM_NAS_SFTP_PASS"] = password
+                args.extend([
+                    "-o",
+                    "BatchMode=no",
+                    "-o",
+                    "PubkeyAuthentication=no",
+                    "-o",
+                    "PreferredAuthentications=password,keyboard-interactive",
+                ])
+            else:
+                raise ValueError("缺少 NAS SFTP 认证凭据（私钥或密码）")
+
+            args.extend(["-b", str(batch_file), f"{username}@{host}"])
+            kwargs: Dict[str, Any] = {
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "env": env,
+                "timeout": timeout,
+            }
+            if IS_WINDOWS:
+                kwargs["creationflags"] = CREATE_NO_WINDOW
+            proc = subprocess.run(args, **kwargs)
+            return proc.returncode, decode_mixed_bytes(proc.stdout), decode_mixed_bytes(proc.stderr)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def nas_test(self, nas_cfg: Dict[str, Any]) -> Dict[str, Any]:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="theteam-nas-bench-"))
+        try:
+            blob_size = 8 * 1024 * 1024  # 8 MiB speed probe for realistic LAN MB/s
+            blob_file = tmp_dir / "probe.bin"
+            blob_file.write_bytes(os.urandom(blob_size))
+            probe_name = f".tt_probe_{uuid.uuid4().hex[:10]}"
+            part_remote = f"/_staging/{probe_name}.part"
+            final_remote = f"/_staging/{probe_name}.bin"
+            batch = [
+                "ls -1 /",
+                f"put {self._sftp_quote(str(blob_file))} {self._sftp_quote(part_remote)}",
+                f"rename {self._sftp_quote(part_remote)} {self._sftp_quote(final_remote)}",
+                f"-rm {self._sftp_quote(final_remote)}",
+            ]
+            t0 = time.monotonic()
+            code, out, err = self._run_sftp_batch(nas_cfg, batch, timeout=45.0)
+            elapsed_ms = max(1, int((time.monotonic() - t0) * 1000))
+            if code != 0:
+                msg = (err or out or f"sftp exit {code}").strip().splitlines()[-3:]
+                return {
+                    "ok": False,
+                    "latencyMs": elapsed_ms,
+                    "detail": " | ".join(msg),
+                    "checkedAt": utc_now_iso(),
+                }
+            dirs: List[str] = []
+            for line in out.splitlines():
+                s = line.strip().lstrip("/")
+                if s in ("_inbox", "projects", "_staging") and s not in dirs:
+                    dirs.append(s)
+            upload_mbps = round((blob_size / (1024 * 1024)) / max(0.05, elapsed_ms / 1000.0), 2)
+            return {
+                "ok": True,
+                "latencyMs": elapsed_ms,
+                "uploadMBps": upload_mbps,
+                "directories": dirs,
+                "detail": f"直连 NAS SFTP 正常（实测 {upload_mbps} MB/s，目录：{', '.join(dirs) or '已验证'}）",
+                "checkedAt": utc_now_iso(),
+            }
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    @staticmethod
+    def _build_mkdir_lines(remote_dir: str) -> List[str]:
+        parts = [p for p in remote_dir.split("/") if p]
+        lines: List[str] = []
+        cur = ""
+        for idx, p in enumerate(parts):
+            cur = f"{cur}/{p}"
+            if idx == 0:
+                # Top-level chroot subdirs (_inbox, projects, _staging) already exist
+                continue
+            lines.append(f'-mkdir "{cur}"')
+        return lines
+
+    def nas_push(
+        self,
+        nas_cfg: Dict[str, Any],
+        payload: Dict[str, Any],
+        auth: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        remote_dir = self._sanitize_nas_path(str(payload.get("remoteDir") or ""), allow_root=False)
+        min_mb = float(payload.get("minFileSizeMb") or 0)
+        min_bytes = int(max(0.0, min_mb) * 1024 * 1024)
+        job_id = str(payload.get("jobId") or "").strip()
+        req_paths = payload.get("paths") if isinstance(payload.get("paths"), list) else []
+        subdir = str(payload.get("subdir") or "").strip()
+
+        job_meta: Optional[Dict[str, Any]] = None
+        job_log_path: Optional[Path] = None
+        base_dir: Optional[Path] = None
+
+        if job_id:
+            with self._jobs_lock:
+                meta = self._jobs.get(job_id)
+                if not meta:
+                    raise KeyError(f"Job not found: {job_id}")
+                self._assert_job_access(meta, auth)
+                job_meta = dict(meta)
+            cwd_str = str(job_meta.get("cwd") or "")
+            if cwd_str:
+                base_dir = self.safe_resolve(cwd_str)
+            lp = self.jobs_dir / job_id / "output.log"
+            if lp.is_file():
+                job_log_path = lp
+
+        if base_dir is None:
+            base_dir = self.resolve_scoped_subdir(subdir or "workspaces/default", auth)
+
+        skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache"}
+        candidates: List[Tuple[str, Path, int]] = []
+        seen_rels: set[str] = set()
+
+        def add_file(fp: Path, rel_root: Path) -> None:
+            if not fp.is_file():
+                return
+            try:
+                rel = fp.relative_to(rel_root).as_posix()
+            except ValueError:
+                rel = fp.name
+            if rel in seen_rels:
+                return
+            st = fp.stat()
+            if min_bytes > 0 and st.st_size < min_bytes:
+                return
+            seen_rels.add(rel)
+            candidates.append((rel, fp, st.st_size))
+
+        if req_paths:
+            for raw_rel in req_paths:
+                clean = str(raw_rel or "").strip()
+                if not clean:
+                    continue
+                target = self.safe_resolve(clean, must_stay_under=base_dir)
+                if target.is_file():
+                    add_file(target, base_dir)
+                elif target.is_dir():
+                    for root, dirnames, filenames in os.walk(target):
+                        dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+                        for fn in filenames:
+                            add_file(Path(root) / fn, base_dir)
+        else:
+            if base_dir.exists():
+                for root, dirnames, filenames in os.walk(base_dir):
+                    dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+                    for fn in filenames:
+                        add_file(Path(root) / fn, base_dir)
+
+        if not candidates and job_log_path is None:
+            return {
+                "ok": True,
+                "direction": "push",
+                "remoteNasDir": remote_dir,
+                "transferredFiles": [],
+                "failedFiles": [],
+                "totalBytes": 0,
+                "durationMs": 0,
+                "speedMBps": 0.0,
+                "error": "未找到满足条件的可同步文件",
+            }
+
+        # Cap file count per push batch for safety
+        candidates = candidates[:500]
+        transferred_meta: List[Dict[str, Any]] = []
+        total_bytes = 0
+        mkdir_set: List[str] = []
+        seen_dirs: set[str] = set()
+
+        def register_dir(d: str) -> None:
+            for line in self._build_mkdir_lines(d):
+                if line not in seen_dirs:
+                    seen_dirs.add(line)
+                    mkdir_set.append(line)
+
+        register_dir(remote_dir)
+        outputs_root = f"{remote_dir}/outputs"
+        if candidates:
+            register_dir(outputs_root)
+
+        put_lines: List[str] = []
+        for rel, fp, size in candidates:
+            sha: Optional[str] = None
+            if size <= 100 * 1024 * 1024:
+                h = hashlib.sha256()
+                with open(fp, "rb") as fh:
+                    for blk in iter(lambda: fh.read(131072), b""):
+                        h.update(blk)
+                sha = h.hexdigest()
+            transferred_meta.append({"relPath": rel, "size": size, **({"sha256": sha} if sha else {})})
+            total_bytes += size
+            remote_file = f"{outputs_root}/{rel}"
+            parent_remote = remote_file.rsplit("/", 1)[0]
+            register_dir(parent_remote)
+            part_remote = f"{remote_file}.part"
+            put_lines.append(f"put {self._sftp_quote(str(fp))} {self._sftp_quote(part_remote)}")
+            put_lines.append(f"-rm {self._sftp_quote(remote_file)}")
+            put_lines.append(f"rename {self._sftp_quote(part_remote)} {self._sftp_quote(remote_file)}")
+
+        if job_log_path is not None and job_log_path.is_file():
+            log_size = job_log_path.stat().st_size
+            total_bytes += log_size
+            log_remote = f"{remote_dir}/job.log"
+            put_lines.append(f"put {self._sftp_quote(str(job_log_path))} {self._sftp_quote(log_remote + '.part')}")
+            put_lines.append(f"-rm {self._sftp_quote(log_remote)}")
+            put_lines.append(f"rename {self._sftp_quote(log_remote + '.part')} {self._sftp_quote(log_remote)}")
+
+        tmp_manifest_dir = Path(tempfile.mkdtemp(prefix="theteam-nas-manifest-"))
+        try:
+            manifest_obj = {
+                "schemaVersion": 1,
+                "archivedAt": utc_now_iso(),
+                "sourceHostname": socket.gethostname(),
+                "sourcePlatform": platform.system(),
+                "remoteNasDir": remote_dir,
+                "job": (
+                    {
+                        "id": job_meta.get("id"),
+                        "label": job_meta.get("label"),
+                        "kind": job_meta.get("kind"),
+                        "command": job_meta.get("command"),
+                        "status": job_meta.get("status"),
+                        "exitCode": job_meta.get("exitCode"),
+                        "startedAt": job_meta.get("startedAt"),
+                        "finishedAt": job_meta.get("finishedAt"),
+                    }
+                    if job_meta
+                    else None
+                ),
+                "totalBytes": total_bytes,
+                "fileCount": len(transferred_meta),
+                "files": transferred_meta,
+            }
+            manifest_local = tmp_manifest_dir / "manifest.json"
+            manifest_local.write_text(json.dumps(manifest_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+            manifest_remote = f"{remote_dir}/manifest.json"
+            put_lines.append(f"put {self._sftp_quote(str(manifest_local))} {self._sftp_quote(manifest_remote + '.part')}")
+            put_lines.append(f"-rm {self._sftp_quote(manifest_remote)}")
+            put_lines.append(f"rename {self._sftp_quote(manifest_remote + '.part')} {self._sftp_quote(manifest_remote)}")
+
+            t0 = time.monotonic()
+            code, out, err = self._run_sftp_batch(nas_cfg, mkdir_set + put_lines, timeout=600.0)
+            elapsed_ms = max(1, int((time.monotonic() - t0) * 1000))
+            if code != 0:
+                msg = (err or out or f"sftp exit {code}").strip().splitlines()[-4:]
+                return {
+                    "ok": False,
+                    "direction": "push",
+                    "remoteNasDir": remote_dir,
+                    "transferredFiles": [],
+                    "failedFiles": [{"relPath": "*", "error": " | ".join(msg)}],
+                    "totalBytes": 0,
+                    "durationMs": elapsed_ms,
+                    "speedMBps": 0.0,
+                    "error": " | ".join(msg),
+                }
+            speed = round((total_bytes / (1024 * 1024)) / max(0.05, elapsed_ms / 1000.0), 2)
+            return {
+                "ok": True,
+                "direction": "push",
+                "remoteNasDir": remote_dir,
+                "transferredFiles": transferred_meta,
+                "failedFiles": [],
+                "totalBytes": total_bytes,
+                "durationMs": elapsed_ms,
+                "speedMBps": speed,
+                "manifestPath": manifest_remote,
+            }
+        finally:
+            shutil.rmtree(tmp_manifest_dir, ignore_errors=True)
+
+    def nas_pull(
+        self,
+        nas_cfg: Dict[str, Any],
+        payload: Dict[str, Any],
+        auth: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        remote_path = self._sanitize_nas_path(str(payload.get("remotePath") or ""), allow_root=False)
+        dest_subdir = str(payload.get("destSubdir") or "datasets/from-nas").strip()
+        dest_dir = self.resolve_scoped_subdir(dest_subdir, auth, require_workspaces=False)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+
+        # First probe whether remote_path is a directory or file by trying `get -r` then fallback `get`
+        t0 = time.monotonic()
+        batch_dir = [f"get -r {self._sftp_quote(remote_path)} {self._sftp_quote(str(dest_dir))}"]
+        code, out, err = self._run_sftp_batch(nas_cfg, batch_dir, timeout=600.0)
+        if code != 0:
+            batch_file = [f"get {self._sftp_quote(remote_path)} {self._sftp_quote(str(dest_dir))}"]
+            code, out, err = self._run_sftp_batch(nas_cfg, batch_file, timeout=600.0)
+        elapsed_ms = max(1, int((time.monotonic() - t0) * 1000))
+        if code != 0:
+            msg = (err or out or f"sftp exit {code}").strip().splitlines()[-4:]
+            return {
+                "ok": False,
+                "direction": "pull",
+                "remoteNasDir": remote_path,
+                "localTargetDir": str(dest_dir),
+                "transferredFiles": [],
+                "failedFiles": [{"relPath": remote_path, "error": " | ".join(msg)}],
+                "totalBytes": 0,
+                "durationMs": elapsed_ms,
+                "speedMBps": 0.0,
+                "error": " | ".join(msg),
+            }
+
+        leaf_name = remote_path.rsplit("/", 1)[-1]
+        pulled_root = dest_dir / leaf_name
+        files_out: List[Dict[str, Any]] = []
+        total_bytes = 0
+        if pulled_root.is_file():
+            sz = pulled_root.stat().st_size
+            total_bytes = sz
+            files_out.append({"relPath": leaf_name, "size": sz})
+        elif pulled_root.is_dir():
+            for fp in pulled_root.rglob("*"):
+                if fp.is_file():
+                    sz = fp.stat().st_size
+                    total_bytes += sz
+                    files_out.append({"relPath": fp.relative_to(dest_dir).as_posix(), "size": sz})
+        speed = round((total_bytes / (1024 * 1024)) / max(0.05, elapsed_ms / 1000.0), 2)
+        return {
+            "ok": True,
+            "direction": "pull",
+            "remoteNasDir": remote_path,
+            "localTargetDir": str(dest_dir),
+            "transferredFiles": files_out[:500],
+            "failedFiles": [],
+            "totalBytes": total_bytes,
+            "durationMs": elapsed_ms,
+            "speedMBps": speed,
+        }
+
 
 # ---- HTTP Server ----
 
@@ -1388,6 +1834,21 @@ def make_handler(state: ComputeAgentState):
                         str(body.get("sourceBase64") or ""),
                         str(body.get("sha256") or ""),
                     )
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+                if path == "/nas/test":
+                    nas_cfg = body.get("nas") if isinstance(body.get("nas"), dict) else {}
+                    res = state.nas_test(nas_cfg)
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+                if path == "/nas/push":
+                    nas_cfg = body.get("nas") if isinstance(body.get("nas"), dict) else {}
+                    res = state.nas_push(nas_cfg, body, auth=identity)
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+                if path == "/nas/pull":
+                    nas_cfg = body.get("nas") if isinstance(body.get("nas"), dict) else {}
+                    res = state.nas_pull(nas_cfg, body, auth=identity)
                     self._send_json(HTTPStatus.OK, res)
                     return
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})

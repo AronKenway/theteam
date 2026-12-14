@@ -727,6 +727,17 @@ export interface ComputeInvitePayload {
     relayPort: number;
     clientPrivateKey: string;
   };
+  nas?: {
+    name: string;
+    host: string;
+    port: number;
+    username: string;
+    authMethod: NasAuthMethod;
+    privateKeyPem?: string;
+    password?: string;
+    smbBrowsePath?: string;
+    largeFileThresholdMb?: number;
+  };
 }
 
 export interface ComputeInviteResult {
@@ -855,6 +866,124 @@ export interface ComputeDeployBundle {
   /** Copy-pasteable Bash script for Linux/macOS compute hosts. */
   posixInstallScript: string;
   notes: string[];
+}
+
+// ---- NAS Shared Transfer & Archive Storage (SFTP datatransfer) ----
+
+export type NasAuthMethod = 'key' | 'password';
+export type NasAutoSyncMode = 'off' | 'large-only' | 'all';
+
+export interface NasStorageConfig {
+  enabled: boolean;
+  name: string;
+  host: string;
+  port: number;
+  username: string;
+  authMethod: NasAuthMethod;
+  /** Optional local private key path (e.g. ~/.ssh/theteam_datatransfer_ed25519). */
+  privateKeyPath?: string;
+  hasPrivateKey?: boolean;
+  hasPassword?: boolean;
+  /** Optional Windows SMB share path for quick Explorer viewing (e.g. \\10.101.8.6\datatransfer). */
+  smbBrowsePath?: string;
+  /** Folder slug under /projects/<project>/<member>/ (e.g. 'aron'). */
+  defaultMemberSlug?: string;
+  /** Minimum file size in MB when a node's sync mode is 'large-only' (default 5). */
+  largeFileThresholdMb: number;
+  /** Default auto-sync mode for nodes without an explicit per-node override. */
+  autoSyncMode: NasAutoSyncMode;
+  /** Per-node sync policy override (key: 'local' or compute node id). */
+  nodeSyncModes: Record<string, NasAutoSyncMode>;
+  updatedAt?: string;
+}
+
+export interface SaveNasStorageInput {
+  enabled?: boolean;
+  name?: string;
+  host?: string;
+  port?: number;
+  username?: string;
+  authMethod?: NasAuthMethod;
+  privateKeyPath?: string;
+  privateKeyPem?: string;
+  password?: string;
+  smbBrowsePath?: string;
+  defaultMemberSlug?: string;
+  largeFileThresholdMb?: number;
+  autoSyncMode?: NasAutoSyncMode;
+  nodeSyncModes?: Record<string, NasAutoSyncMode>;
+}
+
+export interface NasTestResult {
+  ok: boolean;
+  nodeId: string;
+  nodeName: string;
+  latencyMs?: number;
+  uploadMBps?: number;
+  directories?: string[];
+  detail: string;
+  vpnRouteHint?: string;
+  checkedAt: string;
+}
+
+export interface NasEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+  size: number;
+  mtime?: string;
+}
+
+export interface NasTransferFileRecord {
+  relPath: string;
+  size: number;
+  sha256?: string;
+}
+
+export interface NasTransferResult {
+  ok: boolean;
+  direction: 'push' | 'pull';
+  nodeId: string;
+  nodeName: string;
+  remoteNasDir: string;
+  localTargetDir?: string;
+  transferredFiles: NasTransferFileRecord[];
+  failedFiles: Array<{ relPath: string; error: string }>;
+  totalBytes: number;
+  durationMs: number;
+  speedMBps: number;
+  manifestPath?: string;
+  error?: string;
+}
+
+export interface NasPushInput {
+  /** 'local' or a compute node id */
+  nodeId: string;
+  /** Optional job id (reads job cwd + log on the node) */
+  jobId?: string;
+  /** Workspace / project name used to construct /projects/<project>/<member>/<run>/ */
+  projectName?: string;
+  /** Optional label for the archive folder */
+  label?: string;
+  /** Explicit files or relative paths under workspace/workRoot to push */
+  paths?: string[];
+  /** Explicit local directory (for 'local' node or workspace) */
+  localDir?: string;
+  /** Optional explicit destination directory under /_inbox, /projects, or /_staging */
+  remoteDir?: string;
+  /** Optional minimum file size threshold in MB (0 = all files) */
+  minFileSizeMb?: number;
+  /** Optional member slug override */
+  memberSlug?: string;
+}
+
+export interface NasPullInput {
+  /** Source file or directory path on NAS (must start with /_inbox, /projects, or /_staging) */
+  remotePath: string;
+  /** Destination node ('local' or a compute node id) */
+  nodeId: string;
+  /** Destination local directory (when nodeId === 'local') or relative subdir under workRoot (for remote node) */
+  destDir?: string;
 }
 
 // ---- Daily Work Digest & Research Lab Notebook (今日工作 & 科研实验记录本) ----

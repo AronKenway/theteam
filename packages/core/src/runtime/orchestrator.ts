@@ -60,6 +60,7 @@ import type {
 } from '../adapters/types.js';
 import { ComputeManager, computeWorkspaceSubdir } from '../bridge/compute-manager.js';
 import { ComputeWatchdog } from '../bridge/compute-watchdog.js';
+import { NasStorageManager } from '../bridge/nas-storage.js';
 import { LocalCodexAdapter } from '../adapters/local-codex.js';
 import { LocalGeminiAdapter } from '../adapters/local-gemini.js';
 import { VpsClaudeAdapter } from '../adapters/vps-claude.js';
@@ -483,6 +484,7 @@ export class HarnessOrchestrator extends EventEmitter {
   readonly context: ContextEngine;
   readonly skills: SkillRegistry;
   readonly compute: ComputeManager;
+  readonly nasStorage: NasStorageManager;
   readonly computeWatchdog: ComputeWatchdog;
   readonly concurrency = new ConcurrencyController();
   readonly approvals = new ApprovalGate();
@@ -574,6 +576,7 @@ export class HarnessOrchestrator extends EventEmitter {
     this.context = new ContextEngine(this.store);
     this.skills = new SkillRegistry(this.store);
     this.compute = new ComputeManager(this.store);
+    this.nasStorage = new NasStorageManager(this.store, this.compute);
     this.computeWatchdog = new ComputeWatchdog(this.store, this.compute, {
       onWatchUpdated: (ev) => {
         this.emit('compute-watch', ev);
@@ -582,6 +585,29 @@ export class HarnessOrchestrator extends EventEmitter {
         for (const hostPath of localHostPaths) {
           const art = detectArtifactFromPath(hostPath, `compute-${watch.jobId}`, watch.workspaceId);
           if (art) this.store.saveArtifact(art);
+        }
+      },
+      onJobCompleted: async (watch) => {
+        const mode = this.nasStorage.getEffectiveNodeSyncMode(watch.nodeId);
+        if (mode === 'off') return null;
+        const cfg = this.nasStorage.getConfig();
+        const ws = this.store.getWorkspace(watch.workspaceId);
+        try {
+          const res = await this.nasStorage.pushToNas({
+            nodeId: watch.nodeId,
+            jobId: watch.jobId,
+            projectName: ws?.name,
+            label: watch.label,
+            localDir: watch.nodeId === 'local' ? ws?.rootPath : undefined,
+            minFileSizeMb: mode === 'large-only' ? cfg.largeFileThresholdMb : 0,
+          });
+          if (res.ok) {
+            return `[NAS 已自动归档] ${res.remoteNasDir}（${res.transferredFiles.length} 个文件，${res.speedMBps} MB/s）`;
+          }
+          return `[NAS 自动归档未执行] ${res.error ?? '未连通'}（计算结果已安全保留在节点本地盘）`;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return `[NAS 自动归档跳过] ${msg}（计算结果已安全保留在节点本地盘）`;
         }
       },
       onAutoWakeAi: async (watch) => {
@@ -3324,7 +3350,7 @@ export class HarnessOrchestrator extends EventEmitter {
         (this.store.listComputeNodes().length > 0 ? 'ask' : 'local-only');
       if (!request.noSessionPersistence) {
         try {
-          request.computeContextSummary =
+          const computeSummary =
             (await this.compute.buildSanitizedComputeSummary({
               policy: effectiveComputePolicy,
               preferredNodeId: request.preferredComputeNodeId,
@@ -3333,6 +3359,14 @@ export class HarnessOrchestrator extends EventEmitter {
               runId: request.runId,
               workspaceId: request.workspaceId,
             })) ?? undefined;
+          const nasSummary = this.nasStorage.buildSanitizedPromptSummary();
+          if (computeSummary && nasSummary) {
+            request.computeContextSummary = `${computeSummary}\n\n<nas_storage>\n${nasSummary}\n</nas_storage>`;
+          } else if (computeSummary) {
+            request.computeContextSummary = computeSummary;
+          } else if (nasSummary) {
+            request.computeContextSummary = `<nas_storage>\n${nasSummary}\n</nas_storage>`;
+          }
         } catch {
           // non-fatal if telemetry probe fails
         }
@@ -4096,6 +4130,62 @@ export class HarnessOrchestrator extends EventEmitter {
           2,
         );
       },
+
+      ...(this.nasStorage.getConfig().enabled && this.nasStorage.getConfig().host
+        ? {
+            nasList: async (req: { path?: string }) => {
+              const listing = await this.nasStorage.listEntries(req.path || '/');
+              return JSON.stringify(listing, null, 2);
+            },
+            nasPush: async (req: {
+              nodeId?: string;
+              jobId?: string;
+              paths?: string[];
+              label?: string;
+              remoteDir?: string;
+              minFileSizeMb?: number;
+            }) => {
+              const targetNodeId = req.nodeId
+                ? resolveNode(req.nodeId, req.jobId).id
+                : req.jobId && !req.jobId.startsWith('loc-')
+                  ? resolveNode(undefined, req.jobId).id
+                  : 'local';
+              const res = await this.nasStorage.pushToNas({
+                nodeId: targetNodeId,
+                jobId: req.jobId,
+                paths: req.paths,
+                label: req.label,
+                remoteDir: req.remoteDir,
+                projectName: workspace.name,
+                localDir: targetNodeId === 'local' ? workspace.rootPath : undefined,
+                minFileSizeMb: req.minFileSizeMb,
+              });
+              return JSON.stringify(res, null, 2);
+            },
+            nasPull: async (req: { remotePath: string; nodeId?: string; destDir?: string }) => {
+              const targetNodeId = req.nodeId ? resolveNode(req.nodeId).id : 'local';
+              let resolvedDestDir = req.destDir?.trim();
+              if (targetNodeId === 'local') {
+                const wsRoot = path.resolve(workspace.rootPath);
+                const cleanSub = (resolvedDestDir || 'nas_downloads')
+                  .replace(/\\/g, '/')
+                  .replace(/^\/+/, '')
+                  .replace(/^workspace\//, '');
+                const abs = path.resolve(wsRoot, cleanSub || 'nas_downloads');
+                if (!abs.startsWith(wsRoot)) {
+                  throw new Error('Local NAS pull destination must stay inside /workspace.');
+                }
+                resolvedDestDir = abs;
+              }
+              const res = await this.nasStorage.pullFromNas({
+                remotePath: req.remotePath,
+                nodeId: targetNodeId,
+                destDir: resolvedDestDir,
+              });
+              return JSON.stringify(res, null, 2);
+            },
+          }
+        : {}),
     };
   }
 
