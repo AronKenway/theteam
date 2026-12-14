@@ -327,7 +327,7 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
           .getLocalComputeMetrics()
           .then(({ metrics }) => setLocalMetrics(metrics))
           .catch(() => {});
-      } else if (selectedId) {
+      } else if (selectedId && selectedId !== 'nas') {
         const cur = metricsByNode[selectedId];
         if (cur?.online) {
           void probeNode(selectedId, true);
@@ -1646,7 +1646,7 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                 nodes={nodes}
                 metricsByNode={metricsByNode}
                 activeWorkspaceRoot={activeWorkspaceRoot}
-                onConfigChange={(cfg) => setNasConfig(cfg)}
+                onConfigChange={setNasConfig}
               />
             ) : selectedId === 'local' ? (
               <div className="space-y-4">

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
   ChevronRight,
@@ -109,18 +109,21 @@ export const NasStoragePanel: React.FC<NasStoragePanelProps> = ({
     setPassword('');
   }, []);
 
+  const onConfigChangeRef = useRef(onConfigChange);
+  onConfigChangeRef.current = onConfigChange;
+
   const loadConfig = useCallback(async () => {
     setLoading(true);
     try {
       const { config: cfg } = await daemonApi.getNasConfig();
       hydrateForm(cfg);
-      onConfigChange?.(cfg);
+      onConfigChangeRef.current?.(cfg);
     } catch {
       // ignore
     } finally {
       setLoading(false);
     }
-  }, [hydrateForm, onConfigChange]);
+  }, [hydrateForm]);
 
   useEffect(() => {
     void loadConfig();
@@ -433,7 +436,7 @@ export const NasStoragePanel: React.FC<NasStoragePanelProps> = ({
                   className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-1.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
                 />
               </div>
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-[84px_1fr] gap-2">
                 <div>
                   <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">SFTP 端口</label>
                   <input

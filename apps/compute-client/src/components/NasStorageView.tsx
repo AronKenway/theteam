@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
   ChevronRight,
@@ -107,17 +107,20 @@ export const NasStorageView: React.FC<NasStorageViewProps> = ({
     setPassword('');
   }, []);
 
+  const onConfigChangeRef = useRef(onConfigChange);
+  onConfigChangeRef.current = onConfigChange;
+
   useEffect(() => {
     setLoading(true);
     void computeApi
       .getNasConfig()
       .then(({ config: cfg }) => {
         hydrate(cfg);
-        onConfigChange?.(cfg);
+        onConfigChangeRef.current?.(cfg);
       })
       .catch(() => {})
       .finally(() => setLoading(false));
-  }, [hydrate, onConfigChange]);
+  }, [hydrate]);
 
   const handleSave = async (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -407,7 +410,7 @@ export const NasStorageView: React.FC<NasStorageViewProps> = ({
                     className="h-8 w-full rounded-md border border-[var(--tm-border-strong)] bg-[var(--tm-surface)] px-2.5 font-mono text-xs text-[var(--tm-text)] outline-none focus:border-[var(--tm-accent)]"
                   />
                 </div>
-                <div className="grid grid-cols-2 gap-2">
+                <div className="grid grid-cols-[84px_1fr] gap-2">
                   <div>
                     <label className="mb-1 block text-[11px] text-[var(--tm-text-secondary)]">端口</label>
                     <input

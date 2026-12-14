@@ -2670,7 +2670,7 @@ export default function App() {
               nodes={nodes}
               metricsByNode={metricsByNode}
               defaultWorkspaceDir={settings.defaultWorkspaceDir}
-              onConfigChange={(cfg) => setNasConfig(cfg)}
+              onConfigChange={setNasConfig}
             />
           )}
 
