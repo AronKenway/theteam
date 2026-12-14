@@ -1081,6 +1081,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </section>
               </form>
               <section className="mt-5">
+                <h3 className="mb-3 text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                  撤回对话时的文件还原策略
+                </h3>
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4 text-xs">
+                  <div className="space-y-0.5">
+                    <div className="font-medium text-[var(--text-primary)]">撤回包含文件改动的对话轮次时</div>
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      若之前勾选过「不再提示」，可随时在这里切回每次询问或修改默认行为。
+                    </div>
+                  </div>
+                  <select
+                    defaultValue={window.localStorage.getItem('myharness.rewindFilePref') || 'ask'}
+                    onChange={(e) => window.localStorage.setItem('myharness.rewindFilePref', e.target.value)}
+                    className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-3 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                  >
+                    <option value="ask">每次询问（默认）</option>
+                    <option value="revert">自动同时撤销代码和文件</option>
+                    <option value="keep">仅撤回对话，保留文件</option>
+                  </select>
+                </div>
+              </section>
+              <section className="mt-5">
                 <div className="mb-3 flex items-center justify-between">
                   <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
                     <Download className="h-3.5 w-3.5 text-[var(--accent)]" />

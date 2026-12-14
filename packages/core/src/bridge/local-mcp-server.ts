@@ -7,6 +7,9 @@ import type {
   ApprovalRequest,
   AttachmentItem,
   ComputeJobKind,
+  InteractiveQuestionItem,
+  InteractiveQuestionRequest,
+  InteractiveQuestionResolution,
   NormalizedEvent,
   PermissionTier,
   ProviderId,
@@ -40,6 +43,9 @@ export interface McpBridgeContext {
   requestApproval: (
     req: Omit<ApprovalRequest, 'approvalId' | 'createdAt'>,
   ) => Promise<ApprovalDecision>;
+  askUserQuestion?: (
+    req: Omit<InteractiveQuestionRequest, 'questionId' | 'createdAt'>,
+  ) => Promise<InteractiveQuestionResolution>;
   consultPeer?: PeerConsultHandler;
   maxPeerConsults?: number;
   dispatchPeer?: PeerDispatchHandler;
@@ -309,6 +315,43 @@ const ALL_TOOLS: McpToolDef[] = [
     },
   },
   {
+    name: 'ask_user_question',
+    description:
+      'Present 1-4 structured multiple-choice questions to the user as an interactive card mid-turn and wait for their selections. Put your recommended option first prefixed with "(推荐)". The UI automatically numbers choices and adds an "其他" free-text input — do NOT include "其他" or "Other" in options. Use proactively for genuine design/parameter/path forks (or during /grill-me), never for trivial yes/no checks.',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: 'Optional short header for the question card.' },
+        questions: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 4,
+          items: {
+            type: 'object',
+            properties: {
+              question: { type: 'string', description: 'Concise question text.' },
+              options: {
+                type: 'array',
+                minItems: 2,
+                maxItems: 6,
+                items: { type: 'string' },
+                description: 'Unnumbered options without an "Other" entry. Prefix the recommended choice with "(推荐) ".',
+              },
+              isMultiSelect: {
+                type: 'boolean',
+                default: false,
+                description: 'Whether the user may pick multiple options.',
+              },
+            },
+            required: ['question', 'options'],
+          },
+        },
+      },
+      required: ['questions'],
+    },
+  },
+  {
     name: 'compute_status',
     description:
       'Query live sanitized hardware telemetry (CPU cores/utilization, RAM, GPU VRAM/utilization, MATLAB/Python runtimes, active jobs) for the local workstation and configured remote compute nodes.',
@@ -562,6 +605,9 @@ export class LocalMcpBridgeHandler {
     if (!this.ctx.dispatchPeer || !this.ctx.getPeerRunStatus) {
       tools = tools.filter((t) => t.name !== 'peer_dispatch' && t.name !== 'peer_dispatch_status');
     }
+    if (!this.ctx.askUserQuestion) {
+      tools = tools.filter((t) => t.name !== 'ask_user_question');
+    }
     if (!this.ctx.computeBridge) {
       tools = tools.filter((t) => !t.name.startsWith('compute_'));
     } else if (!this.ctx.computeBridge.nasList) {
@@ -779,6 +825,9 @@ export class LocalMcpBridgeHandler {
         case 'peer_dispatch_status':
           result = this.toolPeerDispatchStatus(args);
           break;
+        case 'ask_user_question':
+          result = await this.toolAskUserQuestion(args);
+          break;
         case 'compute_status':
           if (!this.ctx.computeBridge) throw new Error('Compute nodes are not enabled for this run.');
           result = await this.ctx.computeBridge.getStatus(
@@ -896,6 +945,61 @@ export class LocalMcpBridgeHandler {
       });
       throw err;
     }
+  }
+
+  private async toolAskUserQuestion(args: Record<string, unknown>): Promise<string> {
+    if (!this.ctx.askUserQuestion) {
+      throw new Error('ask_user_question is not enabled for this run.');
+    }
+    const rawList = Array.isArray(args.questions) ? args.questions : [];
+    const questions: InteractiveQuestionItem[] = [];
+    for (const item of rawList.slice(0, 4)) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const q = String(rec.question ?? '').trim();
+      const opts = Array.isArray(rec.options)
+        ? rec.options
+            .map((o) => String(o ?? '').trim())
+            .filter((o) => Boolean(o) && !/^(其他|其它|other)$/i.test(o))
+            .slice(0, 6)
+        : [];
+      if (!q || opts.length < 2) continue;
+      questions.push({
+        question: q,
+        options: opts,
+        isMultiSelect: Boolean(rec.isMultiSelect ?? rec.is_multi_select),
+      });
+    }
+    if (questions.length === 0) {
+      throw new Error('questions must contain at least 1 valid question with 2+ options.');
+    }
+    const title = typeof args.title === 'string' && args.title.trim() ? args.title.trim().slice(0, 80) : undefined;
+    const resolution = await this.ctx.askUserQuestion({
+      runId: this.ctx.runId,
+      provider: this.ctx.provider,
+      title,
+      questions,
+    });
+    if (resolution.cancelled) {
+      return JSON.stringify({
+        cancelled: true,
+        message: '用户取消了交互选择卡片，请简洁总结当前分岔点并等待用户自由回复。',
+      });
+    }
+    const summaryLines = resolution.answers.map((a, idx) => {
+      const chosen = [...a.selectedOptions];
+      if (a.otherText?.trim()) chosen.push(`其他：${a.otherText.trim()}`);
+      return `Q${idx + 1} (${a.question}): ${chosen.join('；') || '未选择'}`;
+    });
+    return JSON.stringify(
+      {
+        cancelled: false,
+        answers: resolution.answers,
+        summary: summaryLines.join('\n'),
+      },
+      null,
+      2,
+    );
   }
 
   private async toolTree(args: Record<string, unknown>): Promise<string> {

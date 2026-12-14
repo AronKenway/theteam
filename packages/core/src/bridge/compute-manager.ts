@@ -576,7 +576,6 @@ export class ComputeManager {
   private readonly tunnelOpenLocks = new Map<string, Promise<ActiveForwardTunnel>>();
   private readonly metricsCache = new Map<string, { ts: number; metrics: ComputeNodeMetrics }>();
   private readonly localJobProcs = new Map<string, ChildProcess>();
-  private readonly localJobLogStreams = new Map<string, fs.WriteStream>();
   private readonly localJobExitListeners = new Set<(jobId: string) => void>();
   private localRuntimesCache: { ts: number; runtimes: ComputeNodeMetrics['runtimes'] } | null = null;
   private lastLocalCpuSample: {
@@ -631,23 +630,63 @@ export class ComputeManager {
 
   private readLocalJobMeta(jobId: string): ComputeJobRecord | null {
     try {
-      const metaPath = path.join(this.getLocalJobDir(jobId), 'meta.json');
+      const jobDir = this.getLocalJobDir(jobId);
+      const metaPath = path.join(jobDir, 'meta.json');
       if (!fs.existsSync(metaPath)) return null;
       const job = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as ComputeJobRecord;
       if (job.status === 'running' && !this.localJobProcs.has(job.id)) {
-        if (!this.isPidAlive(job.pid)) {
+        const exitFile = path.join(jobDir, 'exit.code');
+        const tryReadExitFile = (): { code: number; finishedAt: string } | null => {
+          try {
+            if (!fs.existsSync(exitFile)) return null;
+            const raw = fs.readFileSync(exitFile, 'utf8').trim();
+            const parsed = Number.parseInt(raw, 10);
+            if (!Number.isFinite(parsed)) return null;
+            const st = fs.statSync(exitFile);
+            return { code: parsed, finishedAt: st.mtime.toISOString() };
+          } catch {
+            return null;
+          }
+        };
+
+        const recorded = tryReadExitFile();
+        if (recorded) {
           const reconciled: ComputeJobRecord = {
             ...job,
-            status: 'failed',
-            exitCode: job.exitCode ?? -1,
-            finishedAt: job.finishedAt ?? new Date().toISOString(),
+            status: recorded.code === 0 ? 'completed' : 'failed',
+            exitCode: recorded.code,
+            finishedAt: job.finishedAt ?? recorded.finishedAt,
           };
           try {
             this.writeLocalJobMeta(reconciled);
           } catch {
             // ignore write error
           }
-          return reconciled;
+          return { ...reconciled, nodeId: 'local' };
+        }
+
+        if (!this.isPidAlive(job.pid)) {
+          // Re-check exit.code once in case the wrapper wrote it right before exiting
+          const late = tryReadExitFile();
+          const reconciled: ComputeJobRecord = late
+            ? {
+                ...job,
+                status: late.code === 0 ? 'completed' : 'failed',
+                exitCode: late.code,
+                finishedAt: job.finishedAt ?? late.finishedAt,
+              }
+            : {
+                ...job,
+                status: 'failed',
+                exitCode: job.exitCode ?? -1,
+                finishedAt: job.finishedAt ?? new Date().toISOString(),
+              };
+          try {
+            this.writeLocalJobMeta(reconciled);
+          } catch {
+            // ignore write error
+          }
+          return { ...reconciled, nodeId: 'local' };
         }
       }
       return { ...job, nodeId: 'local' };
@@ -745,34 +784,154 @@ export class ComputeManager {
       exitCode: null,
     };
 
-    const logStream = fs.createWriteStream(logPath, { flags: 'a' });
-    this.localJobLogStreams.set(jobId, logStream);
+    // Spawn with ZERO Node in-memory stdio pipes: all stdout/stderr goes directly to output.log on disk
+    // via OS file redirection, and exact exit code is persisted to exit.code.
+    // On Windows we use detached=false + windowsHide=true (CREATE_NO_WINDOW) because Node's libuv
+    // detached=true+windowsHide=true sets DETACHED_PROCESS which causes powershell.exe 5.1 to exit silently;
+    // with stdio:'ignore' + disk redirection, the child still survives parent daemon restarts cleanly
+    // without ever hitting a broken/full pipe!
+    const exitPath = path.join(jobDir, 'exit.code');
+    let spawnBin = bin;
+    let spawnArgs = args;
+    let useDirectFd = false;
+    if (process.platform === 'win32') {
+      const quoteWinArg = (arg: string): string => {
+        if (!arg) return '""';
+        if (!/[\s"&|<>^()]/.test(arg)) return arg;
+        return `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
+      };
+      const specPath = path.join(jobDir, 'spec.json');
+      const runnerPs1 = path.join(jobDir, 'run-job.ps1');
+      const runnerCmd = path.join(jobDir, 'run-job.cmd');
+      if (input.kind === 'shell') {
+        // Write user PowerShell script with UTF-8 BOM so Windows PowerShell 5.1 preserves CJK cleanly
+        const userPs1 = path.join(jobDir, 'user-cmd.ps1');
+        const userBody = [
+          'try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}',
+          "$env:PYTHONUTF8 = '1'",
+          "$env:PYTHONIOENCODING = 'utf-8'",
+          cmdText,
+          '',
+        ].join('\r\n');
+        fs.writeFileSync(userPs1, `\uFEFF${userBody}`, 'utf8');
+        const psRunner = [
+          'param([string]$UserScript, [string]$ExitPath)',
+          "$ErrorActionPreference = 'Continue'",
+          'try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}',
+          '$global:LASTEXITCODE = 0',
+          '$code = 0',
+          'try {',
+          '  & $UserScript',
+          '  if ($null -ne $LASTEXITCODE) { $code = [int]$LASTEXITCODE }',
+          '} catch {',
+          '  [Console]::Error.WriteLine("[Local Compute Error] $($_.Exception.Message)")',
+          '  $code = 1',
+          '}',
+          'try { [System.IO.File]::WriteAllText($ExitPath, "$code", [System.Text.UTF8Encoding]::new($false)) } catch {}',
+          'exit $code',
+          '',
+        ].join('\r\n');
+        fs.writeFileSync(runnerPs1, psRunner, 'utf8');
+        const bat = [
+          '@echo off',
+          `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${runnerPs1}" -UserScript "${userPs1}" -ExitPath "${exitPath}" >> "${logPath}" 2>&1`,
+          'exit /b %errorlevel%',
+          '',
+        ].join('\r\n');
+        fs.writeFileSync(runnerCmd, bat, 'utf8');
+      } else {
+        const argLine = args.map(quoteWinArg).join(' ');
+        fs.writeFileSync(specPath, JSON.stringify({ bin, argLine }), 'utf8');
+        const psRunner = [
+          'param([string]$SpecPath, [string]$ExitPath)',
+          "$ErrorActionPreference = 'Stop'",
+          'try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}',
+          "$env:PYTHONUTF8 = '1'",
+          "$env:PYTHONIOENCODING = 'utf-8'",
+          '$code = 1',
+          'try {',
+          '  $spec = Get-Content -LiteralPath $SpecPath -Raw -Encoding UTF8 | ConvertFrom-Json',
+          '  $resolvedBin = $spec.bin',
+          '  $cmdInfo = Get-Command $resolvedBin -ErrorAction SilentlyContinue | Select-Object -First 1',
+          '  if ($cmdInfo -and $cmdInfo.Source) { $resolvedBin = $cmdInfo.Source }',
+          '  $psi = [System.Diagnostics.ProcessStartInfo]::new($resolvedBin)',
+          '  $psi.Arguments = [string]$spec.argLine',
+          '  $psi.UseShellExecute = $false',
+          '  $psi.CreateNoWindow = $false',
+          '  $psi.WorkingDirectory = (Get-Location).Path',
+          '  $proc = [System.Diagnostics.Process]::Start($psi)',
+          '  $proc.WaitForExit()',
+          '  $code = [int]$proc.ExitCode',
+          '} catch {',
+          '  [Console]::Error.WriteLine("[Local Compute Error] $($_.Exception.Message)")',
+          '  $code = 1',
+          '}',
+          'try { [System.IO.File]::WriteAllText($ExitPath, "$code", [System.Text.UTF8Encoding]::new($false)) } catch {}',
+          'exit $code',
+          '',
+        ].join('\r\n');
+        fs.writeFileSync(runnerPs1, psRunner, 'utf8');
+        const bat = [
+          '@echo off',
+          `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${runnerPs1}" -SpecPath "${specPath}" -ExitPath "${exitPath}" >> "${logPath}" 2>&1`,
+          'exit /b %errorlevel%',
+          '',
+        ].join('\r\n');
+        fs.writeFileSync(runnerCmd, bat, 'utf8');
+      }
+      spawnBin = 'cmd.exe';
+      spawnArgs = ['/d', '/c', runnerCmd];
+    } else {
+      useDirectFd = true;
+      const runnerPath = path.join(jobDir, 'run-job.sh');
+      const shRunner = [
+        '#!/bin/sh',
+        'EXIT_PATH="$1"',
+        'shift',
+        '"$@"',
+        'code=$?',
+        'printf "%s" "$code" > "$EXIT_PATH"',
+        'exit "$code"',
+        '',
+      ].join('\n');
+      fs.writeFileSync(runnerPath, shRunner, { encoding: 'utf8', mode: 0o755 });
+      spawnBin = '/bin/sh';
+      spawnArgs = [runnerPath, exitPath, bin, ...args];
+    }
 
-    const child = spawn(bin, args, {
-      cwd,
-      env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-      detached: process.platform !== 'win32',
-    });
-    if (process.platform !== 'win32') {
+    let child: ChildProcess;
+    if (useDirectFd) {
+      const logFd = fs.openSync(logPath, 'a');
+      try {
+        child = spawn(spawnBin, spawnArgs, {
+          cwd,
+          env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+          stdio: ['ignore', logFd, logFd],
+          windowsHide: true,
+          detached: true,
+        });
+      } finally {
+        try {
+          fs.closeSync(logFd);
+        } catch {
+          // ignore
+        }
+      }
+      child.unref();
+    } else {
+      child = spawn(spawnBin, spawnArgs, {
+        cwd,
+        env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+        stdio: 'ignore',
+        windowsHide: true,
+        detached: false,
+      });
       child.unref();
     }
 
     record.pid = child.pid;
     this.localJobProcs.set(jobId, child);
     this.writeLocalJobMeta(record);
-
-    const appendChunk = (chunk: Buffer) => {
-      try {
-        const text = decodeMixedBuffer(chunk);
-        if (text) logStream.write(text, 'utf8');
-      } catch {
-        // ignore stream write failure
-      }
-    };
-    child.stdout?.on('data', appendChunk);
-    child.stderr?.on('data', appendChunk);
 
     let finalized = false;
     const finalize = (code: number | null, errMsg?: string) => {
@@ -781,25 +940,29 @@ export class ComputeManager {
       this.localJobProcs.delete(jobId);
       if (errMsg) {
         try {
-          logStream.write(`\n[Local Compute Error] ${errMsg}\n`, 'utf8');
+          fs.appendFileSync(logPath, `\n[Local Compute Error] ${errMsg}\n`, 'utf8');
         } catch {
           // ignore
         }
       }
-      const stream = this.localJobLogStreams.get(jobId);
-      this.localJobLogStreams.delete(jobId);
-      try {
-        stream?.end();
-      } catch {
-        // ignore
+      let effectiveCode = code;
+      if (effectiveCode === null) {
+        try {
+          if (fs.existsSync(exitPath)) {
+            const parsed = Number.parseInt(fs.readFileSync(exitPath, 'utf8').trim(), 10);
+            if (Number.isFinite(parsed)) effectiveCode = parsed;
+          }
+        } catch {
+          // ignore
+        }
       }
       const cur = this.readLocalJobMeta(jobId) ?? record;
       const nextStatus: ComputeJobRecord['status'] =
-        cur.status === 'killed' ? 'killed' : code === 0 ? 'completed' : 'failed';
+        cur.status === 'killed' ? 'killed' : effectiveCode === 0 ? 'completed' : 'failed';
       const updated: ComputeJobRecord = {
         ...cur,
         status: nextStatus,
-        exitCode: cur.status === 'killed' ? (cur.exitCode ?? 137) : (code ?? 1),
+        exitCode: cur.status === 'killed' ? (cur.exitCode ?? 137) : (effectiveCode ?? 1),
         finishedAt: cur.finishedAt ?? new Date().toISOString(),
       };
       try {
@@ -848,7 +1011,7 @@ export class ComputeManager {
       job,
       offset: safeOffset,
       nextOffset,
-      content: buf.toString('utf8'),
+      content: decodeMixedBuffer(buf),
       truncated: nextOffset < total,
     };
   }

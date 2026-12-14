@@ -6,6 +6,8 @@ import {
   ArrowUpToLine,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Copy,
   EyeOff,
@@ -18,12 +20,15 @@ import {
   MessageCircleQuestion,
   MessagesSquare,
   Minimize2,
+  Pause,
   Pencil,
+  Play,
   Plug,
   Plus,
   RotateCcw,
   Sparkles,
   Square,
+  Target,
   Terminal,
   Trash2,
   Undo2,
@@ -38,6 +43,9 @@ import type {
   ArtifactItem,
   AttachmentItem,
   ContextPack,
+  GoalSession,
+  InteractiveQuestionRequest,
+  InteractiveQuestionResolution,
   McpServerConfig,
   PermissionTier,
   ProviderHealth,
@@ -55,6 +63,7 @@ import { getProviderContextSpec } from '../lib/modelCatalog';
 import { parseTimelineMessage, stripHandoffForDisplay } from '../lib/timelineMessage';
 import { useCompactViewport } from '../lib/useCompactViewport';
 import { AmbientAuraCanvas } from './AmbientAuraCanvas';
+import { AskUserCard, formatAskUserReplyText } from './AskUserCard';
 import { ImageLightbox } from './ImageLightbox';
 import { ArtifactContextMenu, type ArtifactMenuState } from './ArtifactContextMenu';
 import { ComputeRoutingApprovalCard } from './ComputeRoutingApprovalCard';
@@ -93,6 +102,7 @@ export interface LiveRunView {
   text: string;
   tools: ToolCallView[];
   approvals: Array<{ request: ApprovalRequest; decision?: ApprovalDecision }>;
+  questions: Array<{ request: InteractiveQuestionRequest; resolution?: InteractiveQuestionResolution }>;
   artifacts: ArtifactItem[];
   handoffUpdated: boolean;
   liveStatus?: string;
@@ -344,6 +354,18 @@ interface TimelinePanelProps {
     attachments?: AttachmentItem[],
   ) => Promise<void>;
   onResolveApproval: (approvalId: string, decision: ApprovalDecision) => Promise<void>;
+  onAnswerQuestion: (questionId: string, resolution: InteractiveQuestionResolution) => Promise<void>;
+  activeGoal?: GoalSession | null;
+  onStartGoal?: (params: {
+    goalText: string;
+    provider?: ProviderId;
+    maxIterations?: number;
+    verifyPeerProvider?: ProviderId;
+    attachments?: AttachmentItem[];
+  }) => Promise<void>;
+  onPauseGoal?: (goalId: string) => Promise<void>;
+  onResumeGoal?: (goalId: string, opts?: { addIterations?: number; note?: string }) => Promise<void>;
+  onStopGoal?: (goalId: string) => Promise<void>;
   onOpenArtifact: (artifact: ArtifactItem) => void;
   onDropToArtifacts?: (paths: string[]) => Promise<void>;
   onOpenContext: () => void;
@@ -526,6 +548,9 @@ const RunBubbleRow = memo(function RunBubbleRow({
   onChangeProvider,
   onAbort,
   onResolveApproval,
+  onAnswerQuestion,
+  onSubmitAskUserBlock,
+  onLaunchGoalFromGrillMe,
   onOpenArtifact,
   onArtifactContextMenu,
   onPreviewImage,
@@ -543,6 +568,9 @@ const RunBubbleRow = memo(function RunBubbleRow({
   onChangeProvider: (p: ProviderId) => void;
   onAbort: (runId: string) => Promise<void>;
   onResolveApproval: (approvalId: string, decision: ApprovalDecision) => Promise<void>;
+  onAnswerQuestion: (questionId: string, resolution: InteractiveQuestionResolution) => Promise<void>;
+  onSubmitAskUserBlock: (provider: ProviderId, resolution: InteractiveQuestionResolution) => Promise<void>;
+  onLaunchGoalFromGrillMe?: (provider: ProviderId, conclusionText: string) => Promise<void>;
   onOpenArtifact: (artifact: ArtifactItem) => void;
   onArtifactContextMenu?: (e: React.MouseEvent, artifact: ArtifactItem) => void;
   onPreviewImage: (url: string, name: string) => void;
@@ -1036,12 +1064,64 @@ const RunBubbleRow = memo(function RunBubbleRow({
               </div>
             )}
 
-            {/* Bubble Text Content (Markdown + KaTeX + Mermaid + Inline Images + Interactive Widgets) */}
+            {/* Interactive Multiple-Choice Question Cards (mid-turn MCP ask_user_question) */}
+            {run.questions.length > 0 && (
+              <div className="space-y-2.5">
+                {run.questions.map(({ request, resolution }) => (
+                  <AskUserCard
+                    key={request.questionId}
+                    title={request.title}
+                    questions={request.questions}
+                    resolution={resolution}
+                    allowCancel
+                    onSubmit={(res) => onAnswerQuestion(request.questionId, res)}
+                  />
+                ))}
+              </div>
+            )}
+
+            {/* Bubble Text Content (Markdown + KaTeX + Mermaid + Inline Images + Interactive Widgets + ask-user) */}
             {run.text ? (
               <div data-side-ask-provider={run.record.provider} data-side-ask-run-id={run.record.id}>
-                <RichMarkdown content={run.text} workspaceId={run.record.workspaceId} />
+                <RichMarkdown
+                  content={run.text}
+                  workspaceId={run.record.workspaceId}
+                  onSubmitAskUser={(res) => onSubmitAskUserBlock(run.record.provider, res)}
+                />
               </div>
             ) : null}
+
+            {/* /grill-me Ready -> One-Click Launch Goal Mode */}
+            {!isRunning && onLaunchGoalFromGrillMe && run.text.includes('[[GRILL_ME_READY]]') && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3.5 py-2.5 text-xs">
+                <div className="flex items-center gap-2 text-emerald-300">
+                  <Target className="h-4 w-4 shrink-0" />
+                  <span className="font-medium">方案拷问已收口，可以直接交由 Goal 模式自动执行与验证</span>
+                </div>
+                <button
+                  type="button"
+                  disabled={busyAction}
+                  onClick={async () => {
+                    setBusyAction(true);
+                    try {
+                      const cleanGoal = stripHandoffForDisplay(run.text)
+                        .replace(/\[\[GRILL_ME_READY\]\]/g, '')
+                        .trim();
+                      await onLaunchGoalFromGrillMe(
+                        run.record.provider,
+                        `严格按以下已定稿的方案落地实现，并完成真实运行/测试验证：\n\n${cleanGoal.slice(0, 3500)}`,
+                      );
+                    } finally {
+                      setBusyAction(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500 px-3 py-1 text-[11px] font-semibold text-slate-950 transition hover:brightness-110 disabled:opacity-50"
+                >
+                  <Target className="h-3.5 w-3.5" />
+                  <span>启动 Goal 自动推进</span>
+                </button>
+              </div>
+            )}
 
             {/* Error */}
             {(run.error || run.record.errorMessage) && (
@@ -1273,6 +1353,12 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   onChangeCollabMode,
   onStartBlindProposal,
   onResolveApproval,
+  onAnswerQuestion,
+  activeGoal,
+  onStartGoal,
+  onPauseGoal,
+  onResumeGoal,
+  onStopGoal,
   onOpenArtifact,
   onDropToArtifacts,
   onOpenContext,
@@ -1359,6 +1445,12 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   const [pickerOpen, setPickerOpen] = useState(false);
   const [mcpOpen, setMcpOpen] = useState(false);
   const [roleMenuOpen, setRoleMenuOpen] = useState(false);
+  const [goalArmed, setGoalArmed] = useState(false);
+  const [goalConfigOpen, setGoalConfigOpen] = useState(false);
+  const [goalMaxIterations, setGoalMaxIterations] = useState<number>(8);
+  const [goalVerifyPeer, setGoalVerifyPeer] = useState<ProviderId | ''>('');
+  const [goalStepsExpanded, setGoalStepsExpanded] = useState(false);
+  const [dismissedGoalId, setDismissedGoalId] = useState<string | null>(null);
 
   // Ephemeral Side-Ask micro-thread target
   const [sideAskTarget, setSideAskTarget] = useState<SideAskTarget | null>(null);
@@ -1859,15 +1951,40 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   const skillCandidates = useMemo(() => {
     if (activeTrigger?.kind !== 'skill') return [];
     const q = activeTrigger.query.toLowerCase();
-    return skills
-      .filter((s) => s.enabled)
-      .filter(
-        (s) =>
-          !q ||
-          s.name.toLowerCase().includes(q) ||
-          s.description.toLowerCase().includes(q),
-      )
-      .slice(0, 12);
+    const builtins: SkillItem[] = [
+      {
+        id: 'builtin:grill-me',
+        name: 'grill-me',
+        description: '交互式深度拷问方案：逐分支出选择题帮你把需求和架构边界拍板定稿',
+        source: 'myharness',
+        filePath: '',
+        enabled: true,
+        editable: false,
+      },
+      {
+        id: 'builtin:goal',
+        name: 'goal',
+        description: '启动 Goal 长程自主模式：自动多轮推进、0 Token 等算力、真实验证直到全部达成',
+        source: 'myharness',
+        filePath: '',
+        enabled: true,
+        editable: false,
+      },
+    ];
+    const combined = [
+      ...builtins.filter(
+        (b) => !q || b.name.includes(q) || b.description.toLowerCase().includes(q),
+      ),
+      ...skills
+        .filter((s) => s.enabled && s.name.toLowerCase() !== 'grill-me' && s.name.toLowerCase() !== 'goal')
+        .filter(
+          (s) =>
+            !q ||
+            s.name.toLowerCase().includes(q) ||
+            s.description.toLowerCase().includes(q),
+        ),
+    ];
+    return combined.slice(0, 12);
   }, [activeTrigger, skills]);
 
   const activeMenuCount =
@@ -1922,17 +2039,33 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     setAttachments([]);
     setUploadError(null);
     try {
-      const isBlindSend =
-        targets.length === 0 && (collabMode === 'duo-blind' || collabMode === 'roundtable-blind');
-      if (isBlindSend) {
-        await onStartBlindProposal(cleaned, pendingAtts.length > 0 ? pendingAtts : undefined);
+      const isSlashGoal = /^\s*\/goal(?:\s+|$)/i.test(cleaned);
+      const goalPromptText = isSlashGoal ? cleaned.replace(/^\s*\/goal\s*/i, '').trim() : cleaned;
+      if ((goalArmed || isSlashGoal) && onStartGoal && goalPromptText) {
+        const chosenProvider = chosenProviders[0] ?? provider;
+        setGoalArmed(false);
+        setGoalConfigOpen(false);
+        await onStartGoal({
+          goalText: goalPromptText,
+          provider: chosenProvider,
+          maxIterations: goalMaxIterations,
+          verifyPeerProvider:
+            goalVerifyPeer && goalVerifyPeer !== chosenProvider ? goalVerifyPeer : undefined,
+          attachments: pendingAtts.length > 0 ? pendingAtts : undefined,
+        });
       } else {
-        await onSend(
-          cleaned,
-          chosenProviders,
-          pendingAtts.length > 0 ? pendingAtts : undefined,
-          skillNames.length > 0 ? skillNames : undefined,
-        );
+        const isBlindSend =
+          targets.length === 0 && (collabMode === 'duo-blind' || collabMode === 'roundtable-blind');
+        if (isBlindSend) {
+          await onStartBlindProposal(cleaned, pendingAtts.length > 0 ? pendingAtts : undefined);
+        } else {
+          await onSend(
+            cleaned,
+            chosenProviders,
+            pendingAtts.length > 0 ? pendingAtts : undefined,
+            skillNames.length > 0 ? skillNames : undefined,
+          );
+        }
       }
     } finally {
       setSending(false);
@@ -2108,6 +2241,25 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                   onChangeProvider={onChangeProvider}
                   onAbort={onAbort}
                   onResolveApproval={onResolveApproval}
+                  onAnswerQuestion={onAnswerQuestion}
+                  onSubmitAskUserBlock={async (targetProvider, res) => {
+                    await onSend(formatAskUserReplyText(res), [targetProvider]);
+                  }}
+                  onLaunchGoalFromGrillMe={
+                    onStartGoal
+                      ? async (targetProvider, conclusionText) => {
+                          await onStartGoal({
+                            goalText: conclusionText,
+                            provider: targetProvider,
+                            maxIterations: goalMaxIterations,
+                            verifyPeerProvider:
+                              goalVerifyPeer && goalVerifyPeer !== targetProvider
+                                ? goalVerifyPeer
+                                : undefined,
+                          });
+                        }
+                      : undefined
+                  }
                   onOpenArtifact={onOpenArtifact}
                   onArtifactContextMenu={(e, art) =>
                     setArtifactMenu({ x: e.clientX, y: e.clientY, artifact: art })
@@ -2478,6 +2630,164 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
               />
             </div>
 
+            {/* Goal Mode Live Progress Banner */}
+            {activeGoal && activeGoal.id !== dismissedGoalId && (
+              <div className="mb-2 rounded-xl border border-emerald-500/35 bg-emerald-500/[0.07] px-3 py-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setGoalStepsExpanded((v) => !v)}
+                    className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                  >
+                    <Target
+                      className={`h-3.5 w-3.5 shrink-0 ${
+                        activeGoal.status === 'running'
+                          ? 'animate-pulse text-emerald-400'
+                          : activeGoal.status === 'waiting-compute'
+                            ? 'text-sky-400'
+                            : activeGoal.status === 'waiting-user'
+                              ? 'text-amber-400'
+                              : activeGoal.status === 'failed'
+                                ? 'text-rose-400'
+                                : 'text-emerald-400'
+                      }`}
+                    />
+                    <span className="shrink-0 font-semibold text-emerald-300">
+                      Goal · 第 {activeGoal.currentIteration}/{activeGoal.maxIterations} 轮
+                    </span>
+                    <span
+                      className={`shrink-0 rounded-full px-1.5 py-0.2 text-[10px] font-medium ${
+                        activeGoal.status === 'running'
+                          ? 'bg-emerald-500/20 text-emerald-300'
+                          : activeGoal.status === 'waiting-compute'
+                            ? 'bg-sky-500/20 text-sky-300'
+                            : activeGoal.status === 'waiting-user'
+                              ? 'bg-amber-500/20 text-amber-300'
+                              : activeGoal.status === 'completed'
+                                ? 'bg-emerald-500/25 text-emerald-200'
+                                : activeGoal.status === 'failed'
+                                  ? 'bg-rose-500/20 text-rose-300'
+                                  : 'bg-[var(--bg-hover)] text-[var(--text-secondary)]'
+                      }`}
+                    >
+                      {activeGoal.status === 'running'
+                        ? '自动推进中'
+                        : activeGoal.status === 'waiting-compute'
+                          ? '0 Token 等算力'
+                          : activeGoal.status === 'waiting-user'
+                            ? '等你拍板'
+                            : activeGoal.status === 'paused'
+                              ? '已暂停'
+                              : activeGoal.status === 'completed'
+                                ? '已验收完成'
+                                : activeGoal.status === 'failed'
+                                  ? '异常熔断'
+                                  : '已终止'}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate text-[11px] text-[var(--text-secondary)]">
+                      {activeGoal.lastSummary || activeGoal.goalText}
+                    </span>
+                    {activeGoal.steps.length > 0 && (
+                      <span className="inline-flex shrink-0 items-center gap-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                        <span>
+                          {activeGoal.steps.filter((s) => s.status === 'done').length}/{activeGoal.steps.length}
+                        </span>
+                        {goalStepsExpanded ? (
+                          <ChevronDown className="h-3 w-3" />
+                        ) : (
+                          <ChevronRight className="h-3 w-3" />
+                        )}
+                      </span>
+                    )}
+                  </button>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {(activeGoal.status === 'running' || activeGoal.status === 'waiting-compute') &&
+                      onPauseGoal && (
+                        <button
+                          type="button"
+                          onClick={() => void onPauseGoal(activeGoal.id)}
+                          className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2 py-0.5 text-[10px] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                        >
+                          <Pause className="h-2.5 w-2.5" />
+                          <span>暂停</span>
+                        </button>
+                      )}
+                    {(activeGoal.status === 'paused' ||
+                      activeGoal.status === 'waiting-user' ||
+                      activeGoal.status === 'failed') &&
+                      onResumeGoal && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void onResumeGoal(activeGoal.id, {
+                              addIterations:
+                                activeGoal.currentIteration >= activeGoal.maxIterations ? 5 : 0,
+                            })
+                          }
+                          className="inline-flex items-center gap-1 rounded-md bg-emerald-500/20 px-2 py-0.5 text-[10px] font-medium text-emerald-300 hover:bg-emerald-500/30"
+                        >
+                          <Play className="h-2.5 w-2.5" />
+                          <span>
+                            {activeGoal.currentIteration >= activeGoal.maxIterations
+                              ? '继续 +5 轮'
+                              : '继续'}
+                          </span>
+                        </button>
+                      )}
+                    {!['completed', 'stopped', 'failed'].includes(activeGoal.status) && onStopGoal ? (
+                      <button
+                        type="button"
+                        onClick={() => void onStopGoal(activeGoal.id)}
+                        className="inline-flex items-center gap-1 rounded-md border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-[10px] text-rose-300 hover:bg-rose-500/20"
+                      >
+                        <Square className="h-2.5 w-2.5" />
+                        <span>终止</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setDismissedGoalId(activeGoal.id)}
+                        title="收起提示"
+                        className="rounded-md p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {goalStepsExpanded && activeGoal.steps.length > 0 && (
+                  <div className="mt-2 space-y-1 border-t border-emerald-500/20 pt-2">
+                    {activeGoal.steps.map((st, idx) => (
+                      <div key={idx} className="flex items-center gap-2 text-[11px]">
+                        <span className="font-mono text-[10px]">
+                          {st.status === 'done'
+                            ? '✓'
+                            : st.status === 'in_progress'
+                              ? '▸'
+                              : st.status === 'blocked'
+                                ? '!'
+                                : '○'}
+                        </span>
+                        <span
+                          className={
+                            st.status === 'done'
+                              ? 'text-[var(--text-muted)] line-through'
+                              : st.status === 'in_progress'
+                                ? 'font-medium text-emerald-300'
+                                : st.status === 'blocked'
+                                  ? 'text-amber-300'
+                                  : 'text-[var(--text-secondary)]'
+                          }
+                        >
+                          {st.title}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Quick @Member Group Bar */}
             <div className="mb-2 flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2">
               <div className="flex flex-wrap items-center gap-1.5">
@@ -2750,11 +3060,13 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                 }
               }}
               placeholder={
-                collabMode === 'duo-blind'
-                  ? '双核盲出融合：输入需求按 Enter 发送，Claude & Gemini 背靠背独立出方案并自动汇总融合（输入 @ 可临时单聊）...'
-                  : collabMode === 'roundtable-blind'
-                    ? '圆桌会议 · 三方盲出融合：输入需求按 Enter 发送，三家背靠背独立出方案并自动汇总融合（输入 @ 可临时单聊）...'
-                    : `在群里给 @${activeMember.shortName} 发消息（输入 @ 可点名多人，输入 / 调用 Skill，支持拖拽与 Ctrl+V 截图）...`
+                goalArmed
+                  ? `Goal 模式已开启（最多 ${goalMaxIterations} 轮 · 自动持续推进与实测验证）：输入终极目标按 Enter 启动...`
+                  : collabMode === 'duo-blind'
+                    ? '双核盲出融合：输入需求按 Enter 发送，Claude & Gemini 背靠背独立出方案并自动汇总融合（输入 @ 可临时单聊）...'
+                    : collabMode === 'roundtable-blind'
+                      ? '圆桌会议 · 三方盲出融合：输入需求按 Enter 发送，三家背靠背独立出方案并自动汇总融合（输入 @ 可临时单聊）...'
+                      : `在群里给 @${activeMember.shortName} 发消息（输入 @ 可点名多人，输入 / 调用 /grill-me、/goal 或 Skill，支持拖拽与 Ctrl+V 截图）...`
               }
               autoGrow={{ minHeight: COMPOSER_MIN_HEIGHT, maxHeight: COMPOSER_AUTO_MAX_HEIGHT }}
               style={
@@ -2871,6 +3183,109 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                     setPickerOpen(false);
                     setVialOpen(false);
                     setRoleMenuOpen(false);
+                    setMcpOpen(false);
+                    setGoalConfigOpen((v) => !v);
+                  }}
+                  title="Goal 长程自主模式：模型持续多轮推进、自动等算力、实测验证直到目标达成"
+                  className={`inline-flex h-7 items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium transition ${
+                    goalArmed
+                      ? 'border-emerald-400/60 bg-emerald-500/18 text-emerald-300 shadow-[0_0_12px_rgba(16,185,129,0.2)]'
+                      : 'border-[var(--border-subtle)] text-[var(--text-muted)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <Target className="h-3 w-3" />
+                  <span>{goalArmed ? `Goal · ${goalMaxIterations}轮` : 'Goal'}</span>
+                </button>
+
+                {goalConfigOpen && (
+                  <>
+                    <div className="fixed inset-0 z-30" onClick={() => setGoalConfigOpen(false)} />
+                    <div className="prism-popover animate-prism-pop absolute bottom-full left-16 z-40 mb-2 w-[300px] space-y-2.5 rounded-2xl p-3 text-xs">
+                      <div className="flex items-center justify-between">
+                        <span className="flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
+                          <Target className="h-3.5 w-3.5 text-emerald-400" />
+                          Goal 长程自主模式
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setGoalArmed((v) => !v)}
+                          className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold transition ${
+                            goalArmed
+                              ? 'bg-emerald-500 text-slate-950'
+                              : 'border border-[var(--border-strong)] bg-[var(--bg-hover)] text-[var(--text-secondary)]'
+                          }`}
+                        >
+                          {goalArmed ? '已开启' : '点击开启'}
+                        </button>
+                      </div>
+                      <p className="text-[10px] leading-relaxed text-[var(--text-muted)]">
+                        开启后发送即启动自主推进循环：未实测完工前自动续推；遇选择题暂停等你；派出长算力时 0 Token 挂起并在算完后自动续推。
+                      </p>
+                      <div className="space-y-1">
+                        <div className="text-[10px] font-medium text-[var(--text-secondary)]">最大自主轮数</div>
+                        <div className="grid grid-cols-3 gap-1">
+                          {[4, 8, 15].map((n) => (
+                            <button
+                              key={n}
+                              type="button"
+                              onClick={() => {
+                                setGoalMaxIterations(n);
+                                setGoalArmed(true);
+                              }}
+                              className={`rounded-lg border py-1 text-center font-mono text-[11px] transition ${
+                                goalMaxIterations === n
+                                  ? 'border-emerald-400 bg-emerald-500/20 text-emerald-200'
+                                  : 'border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                              }`}
+                            >
+                              {n} 轮
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="space-y-1">
+                        <div className="text-[10px] font-medium text-[var(--text-secondary)]">
+                          最终交叉验收队友（可选 · 只读）
+                        </div>
+                        <div className="grid grid-cols-4 gap-1">
+                          {(
+                            [
+                              { id: '' as const, label: '关闭' },
+                              { id: 'claude-vps' as const, label: 'Claude' },
+                              { id: 'gemini-local' as const, label: 'Gemini' },
+                              { id: 'codex-local' as const, label: 'Codex' },
+                            ] as const
+                          ).map((opt) => (
+                            <button
+                              key={opt.id || 'none'}
+                              type="button"
+                              disabled={opt.id === provider}
+                              onClick={() => {
+                                setGoalVerifyPeer(opt.id);
+                                setGoalArmed(true);
+                              }}
+                              className={`rounded-lg border py-1 text-center text-[10px] transition disabled:opacity-35 ${
+                                goalVerifyPeer === opt.id
+                                  ? 'border-emerald-400 bg-emerald-500/20 text-emerald-200'
+                                  : 'border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  </>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPickerOpen(false);
+                    setVialOpen(false);
+                    setRoleMenuOpen(false);
+                    setGoalConfigOpen(false);
                     setMcpOpen((v) => !v);
                   }}
                   title="按需启停外部 MCP 服务（默认关闭重型 MCP 加速启动）"

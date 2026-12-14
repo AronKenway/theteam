@@ -27,6 +27,8 @@ import type {
   CreateWorkspaceInput,
   DailyActivityOverview,
   DailyDigestRecord,
+  GoalSession,
+  GoalUpdatedEvent,
   LabNotebookDocument,
   LabNotebookEntry,
   LabNotebookExportResult,
@@ -41,10 +43,14 @@ import type {
   ResearchOrganizeMode,
   ResearchOrganizeProposal,
   ResearchStage,
+  RewindPreviewResult,
+  RewindTaskResult,
   SaveLabEntryInput,
   UpdateResearchNodeInput,
   ImportVpsSessionInput,
   ImportVpsSessionResult,
+  InteractiveQuestionRequest,
+  InteractiveQuestionResolution,
   LocalCliInstallResult,
   LocalCliInstallTarget,
   McpProbeResult,
@@ -77,6 +83,7 @@ import type {
   SaveVpsProfileInput,
   SideAskInput,
   SkillItem,
+  StartGoalInput,
   StartMiracleSessionInput,
   StartRunInput,
   TaskState,
@@ -490,12 +497,16 @@ export const daemonApi = {
   restoreTask: (taskId: string) =>
     apiFetch<{ task: TaskState }>(`/api/tasks/${encodeURIComponent(taskId)}/restore`, { method: 'POST' }),
   emptyTrash: () => apiFetch<{ ok: boolean; deleted: number }>('/api/tasks/trash', { method: 'DELETE' }),
-  rewindTask: (taskId: string, runId: string) =>
-    apiFetch<{ deletedRunIds: string[]; remainingCount: number }>(
+  previewRewind: (taskId: string, runId: string) =>
+    apiFetch<RewindPreviewResult>(
+      `/api/tasks/${encodeURIComponent(taskId)}/rewind-preview?runId=${encodeURIComponent(runId)}`,
+    ),
+  rewindTask: (taskId: string, runId: string, revertFiles = false) =>
+    apiFetch<RewindTaskResult>(
       `/api/tasks/${encodeURIComponent(taskId)}/rewind`,
       {
         method: 'POST',
-        body: JSON.stringify({ runId }),
+        body: JSON.stringify({ runId, revertFiles }),
       },
     ),
   branchTask: (
@@ -809,6 +820,14 @@ export const daemonApi = {
       `/api/approvals/${encodeURIComponent(approvalId)}/pause`,
       { method: 'POST', body: JSON.stringify({}) },
     ),
+
+  // Interactive Questions (mid-turn ask_user_question)
+  listQuestions: () => apiFetch<{ pending: InteractiveQuestionRequest[] }>('/api/questions'),
+  answerQuestion: (questionId: string, resolution: InteractiveQuestionResolution) =>
+    apiFetch<{ ok: boolean }>(`/api/questions/${encodeURIComponent(questionId)}/answer`, {
+      method: 'POST',
+      body: JSON.stringify(resolution),
+    }),
 
   // App Version & Updater
   getAppVersion: () => apiFetch<{ version: string }>('/api/app/version'),
@@ -1190,6 +1209,35 @@ export const daemonApi = {
         body: JSON.stringify({ decision }),
       },
     ),
+
+  // Goal Mode (Long-Running Autonomous Verification Loop)
+  listGoals: (taskId?: string) =>
+    apiFetch<{ goals: GoalSession[]; active: GoalSession | null }>(
+      taskId ? `/api/goals?taskId=${encodeURIComponent(taskId)}` : '/api/goals',
+    ),
+  startGoal: (input: StartGoalInput) =>
+    apiFetch<{ goal: GoalSession; firstRun: RunRecord }>('/api/goals', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  pauseGoal: (goalId: string) =>
+    apiFetch<{ ok: boolean; goal: GoalSession | null }>(`/api/goals/${encodeURIComponent(goalId)}/pause`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  resumeGoal: (goalId: string, opts?: { addIterations?: number; note?: string }) =>
+    apiFetch<{ ok: boolean; goal?: GoalSession; run?: RunRecord }>(
+      `/api/goals/${encodeURIComponent(goalId)}/resume`,
+      {
+        method: 'POST',
+        body: JSON.stringify(opts ?? {}),
+      },
+    ),
+  stopGoal: (goalId: string) =>
+    apiFetch<{ ok: boolean; goal: GoalSession | null }>(`/api/goals/${encodeURIComponent(goalId)}/stop`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
 };
 
 export function subscribeEvents(
@@ -1198,6 +1246,7 @@ export function subscribeEvents(
   onResearch?: (ev: ResearchUpdatedEvent) => void,
   onComputeWatch?: (ev: ComputeWatchUpdatedEvent) => void,
   onMiracle?: (ev: MiracleUpdatedEvent) => void,
+  onGoalUpdated?: (ev: GoalUpdatedEvent) => void,
 ): () => void {
   let ws: WebSocket | null = null;
   let closed = false;
@@ -1225,7 +1274,8 @@ export function subscribeEvents(
             | NormalizedEvent
             | ResearchUpdatedEvent
             | ComputeWatchUpdatedEvent
-            | MiracleUpdatedEvent;
+            | MiracleUpdatedEvent
+            | GoalUpdatedEvent;
           // Non-run broadcasts stay out of the run event stream.
           if (parsed.type === 'research.updated') {
             onResearch?.(parsed);
@@ -1237,6 +1287,10 @@ export function subscribeEvents(
           }
           if (parsed.type === 'miracle.updated') {
             onMiracle?.(parsed);
+            return;
+          }
+          if (parsed.type === 'goal.updated') {
+            onGoalUpdated?.(parsed);
             return;
           }
           onEvent(parsed);

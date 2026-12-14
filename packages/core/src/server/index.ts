@@ -13,6 +13,7 @@ import type {
   CreateResearchNodeInput,
   CreateWorkspaceInput,
   ImportVpsSessionInput,
+  InteractiveQuestionResolution,
   MiracleAskInput,
   MiracleDiaryAddInput,
   MiracleScreenWatchStartInput,
@@ -36,6 +37,7 @@ import type {
   SaveVpsProfileInput,
   RemoteAccessConfig,
   SideAskInput,
+  StartGoalInput,
   StartMiracleSessionInput,
   StartRunInput,
   UpdateTaskDocsInput,
@@ -154,6 +156,8 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
   orchestrator.on('research', onResearch);
   const onComputeWatch = (payload: Record<string, unknown>) => broadcast(payload);
   orchestrator.on('compute-watch', onComputeWatch);
+  const onGoalUpdated = (payload: Record<string, unknown>) => broadcast(payload);
+  orchestrator.on('goal-updated', onGoalUpdated);
   const onMiracle = (payload: MiracleUpdatedEvent) => broadcast(payload as unknown as Record<string, unknown>);
   miracleSession.on('miracle', onMiracle);
   // Resume any unfinished long-running remote compute job watches left in SQLite across restarts
@@ -1249,15 +1253,23 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
       }
 
       // Conversation Rewind (Edit & Re-send), Branch From Here, and Single-Run Retract
+      const taskRewindPreviewMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/rewind-preview$/);
+      if (method === 'GET' && taskRewindPreviewMatch) {
+        const taskId = decodeURIComponent(taskRewindPreviewMatch[1]);
+        const runId = url.searchParams.get('runId') || '';
+        if (!runId) return sendJson(res, 400, { error: 'Missing runId' });
+        const preview = orchestrator.previewRewind(taskId, runId);
+        return sendJson(res, 200, preview);
+      }
+
       const taskRewindMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/rewind$/);
       if (method === 'POST' && taskRewindMatch) {
         const taskId = decodeURIComponent(taskRewindMatch[1]);
-        const body = await readJsonBody<{ runId: string }>(req);
+        const body = await readJsonBody<{ runId: string; revertFiles?: boolean }>(req);
         if (!body.runId) return sendJson(res, 400, { error: 'Missing runId' });
-        const result = orchestrator.store.rewindTaskFromRun(taskId, body.runId);
-        for (const delId of result.deletedRunIds) {
-          orchestrator.abortRun(delId);
-        }
+        const result = orchestrator.rewindTask(taskId, body.runId, {
+          revertFiles: Boolean(body.revertFiles),
+        });
         return sendJson(res, 200, result);
       }
 
@@ -1406,6 +1418,51 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
       if (method === 'POST' && approvalPauseMatch) {
         const request = orchestrator.pauseApprovalAutoResolve(decodeURIComponent(approvalPauseMatch[1]));
         return sendJson(res, request ? 200 : 404, { ok: Boolean(request), request });
+      }
+
+      // Interactive Questions (mid-turn ask_user_question)
+      if (method === 'GET' && pathname === '/api/questions') {
+        return sendJson(res, 200, { pending: orchestrator.questions.listPending() });
+      }
+      const questionAnswerMatch = pathname.match(/^\/api\/questions\/([^/]+)\/answer$/);
+      if (method === 'POST' && questionAnswerMatch) {
+        const body = await readJsonBody<InteractiveQuestionResolution>(req);
+        const ok = orchestrator.answerQuestion(decodeURIComponent(questionAnswerMatch[1]), {
+          cancelled: Boolean(body.cancelled),
+          answers: Array.isArray(body.answers) ? body.answers : [],
+        });
+        return sendJson(res, ok ? 200 : 404, { ok });
+      }
+
+      // Goal Mode (Long-Running Autonomous Verification Loop)
+      if (method === 'GET' && pathname === '/api/goals') {
+        const taskId = url.searchParams.get('taskId') ?? undefined;
+        const goals = orchestrator.store.listGoalSessions(taskId, 20);
+        const active = taskId ? orchestrator.store.getActiveGoalForTask(taskId) : null;
+        return sendJson(res, 200, { goals, active });
+      }
+      if (method === 'POST' && pathname === '/api/goals') {
+        const body = await readJsonBody<StartGoalInput>(req);
+        const resGoal = await orchestrator.startGoal(body);
+        return sendJson(res, 202, resGoal);
+      }
+      const goalPauseMatch = pathname.match(/^\/api\/goals\/([^/]+)\/pause$/);
+      if (method === 'POST' && goalPauseMatch) {
+        const goal = orchestrator.pauseGoal(decodeURIComponent(goalPauseMatch[1]));
+        return sendJson(res, goal ? 200 : 404, { ok: Boolean(goal), goal });
+      }
+      const goalResumeMatch = pathname.match(/^\/api\/goals\/([^/]+)\/resume$/);
+      if (method === 'POST' && goalResumeMatch) {
+        const body = await readJsonBody<{ addIterations?: number; note?: string }>(req).catch(
+          () => ({} as { addIterations?: number; note?: string }),
+        );
+        const resumed = await orchestrator.resumeGoal(decodeURIComponent(goalResumeMatch[1]), body);
+        return sendJson(res, resumed ? 200 : 404, { ok: Boolean(resumed), ...(resumed ?? {}) });
+      }
+      const goalStopMatch = pathname.match(/^\/api\/goals\/([^/]+)\/stop$/);
+      if (method === 'POST' && goalStopMatch) {
+        const goal = orchestrator.stopGoal(decodeURIComponent(goalStopMatch[1]));
+        return sendJson(res, goal ? 200 : 404, { ok: Boolean(goal), goal });
       }
 
       // Raw Workspace File Streaming (for inline Markdown images / HTML / SVG / PDF inside chat bubbles)
@@ -2133,6 +2190,7 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
       orchestrator.off('event', onEvent);
       orchestrator.off('research', onResearch);
       orchestrator.off('compute-watch', onComputeWatch);
+      orchestrator.off('goal-updated', onGoalUpdated);
       miracleSession.off('miracle', onMiracle);
       miracleSession.close();
       await remoteGateway.stop();

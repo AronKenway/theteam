@@ -14,8 +14,11 @@ import type {
   ComputeWatchRecord,
   DailyActivityOverview,
   DailyDigestRecord,
+  GoalSession,
+  GoalUpdatedEvent,
   ImportVpsSessionInput,
   ImportVpsSessionResult,
+  InteractiveQuestionResolution,
   LabEntryStatus,
   LabNotebookDocument,
   LabNotebookEntry,
@@ -30,11 +33,14 @@ import type {
   ResearchOrganizeMode,
   ResearchOrganizeProposal,
   ResearchStageProposal,
+  RewindPreviewResult,
+  RewindTaskResult,
   RoundtableInput,
   RunRecord,
   RunRequest,
   SaveLabEntryInput,
   SideAskInput,
+  StartGoalInput,
   StartRunInput,
   VpsClaudeSessionSummary,
   WorkspaceConfig,
@@ -61,6 +67,7 @@ import type {
 import { ComputeManager, computeWorkspaceSubdir } from '../bridge/compute-manager.js';
 import { ComputeWatchdog } from '../bridge/compute-watchdog.js';
 import { NasStorageManager } from '../bridge/nas-storage.js';
+import { FileCheckpointManager } from './file-checkpoint.js';
 import { LocalCodexAdapter } from '../adapters/local-codex.js';
 import { LocalGeminiAdapter } from '../adapters/local-gemini.js';
 import { VpsClaudeAdapter } from '../adapters/vps-claude.js';
@@ -70,7 +77,7 @@ import {
   formatVpsMemorySection,
   listVpsClaudeSessions,
 } from '../bridge/claudeweb-importer.js';
-import { ContextEngine } from '../context/context-engine.js';
+import { ContextEngine, GRILL_ME_PROTOCOL_PROMPT } from '../context/context-engine.js';
 import { VirtualPathMapper } from '../bridge/virtual-fs.js';
 import {
   DEFAULT_LAB_SECTION,
@@ -82,6 +89,13 @@ import {
 } from '../storage/lab-notebook-store.js';
 import { HarnessStore } from '../storage/workspace-store.js';
 import { ApprovalGate } from './approval-gate.js';
+import { QuestionGate } from './question-gate.js';
+import {
+  GOAL_VERIFY_NEEDS_FIX_MARKER,
+  buildGoalIterationHiddenContext,
+  buildGoalPeerVerifyPrompt,
+  parseGoalControlSignals,
+} from './goal-engine.js';
 import { detectArtifactFromPath, scanTextForArtifacts } from './artifact-detector.js';
 import { ConcurrencyController } from './concurrency.js';
 import { SkillRegistry } from './skill-registry.js';
@@ -486,8 +500,10 @@ export class HarnessOrchestrator extends EventEmitter {
   readonly compute: ComputeManager;
   readonly nasStorage: NasStorageManager;
   readonly computeWatchdog: ComputeWatchdog;
+  readonly fileCheckpoints: FileCheckpointManager;
   readonly concurrency = new ConcurrencyController();
   readonly approvals = new ApprovalGate();
+  readonly questions = new QuestionGate();
   private readonly adapters: Map<ProviderId, WorkerAdapter>;
   private readonly activeControllers = new Map<string, AbortController>();
   private readonly activeComputeBridges = new Map<string, ComputeToolBridge>();
@@ -573,13 +589,18 @@ export class HarnessOrchestrator extends EventEmitter {
     this.store = store ?? new HarnessStore();
     // Any row still marked `running` on a fresh orchestrator boot is an orphan from a previous process
     this.store.markStaleRunningRunsAborted();
+    this.store.pauseOrphanedRunningGoals();
     this.context = new ContextEngine(this.store);
     this.skills = new SkillRegistry(this.store);
     this.compute = new ComputeManager(this.store);
     this.nasStorage = new NasStorageManager(this.store, this.compute);
+    this.fileCheckpoints = new FileCheckpointManager(this.store.dataDir);
     this.computeWatchdog = new ComputeWatchdog(this.store, this.compute, {
       onWatchUpdated: (ev) => {
         this.emit('compute-watch', ev);
+        if (ev.watch.status !== 'watching') {
+          void this.handleGoalWatchFinished(ev.watch).catch(() => {});
+        }
       },
       onFilesPulled: (watch, localHostPaths) => {
         for (const hostPath of localHostPaths) {
@@ -620,6 +641,53 @@ export class HarnessOrchestrator extends EventEmitter {
       new LocalGeminiAdapter(),
     ];
     this.adapters = new Map(list.map((a) => [a.id, a]));
+  }
+
+  previewRewind(taskId: string, runId: string): RewindPreviewResult {
+    const runIds = this.store.listRewindRunIds(taskId, runId);
+    for (const rid of runIds) {
+      this.fileCheckpoints.finalizeAfterRun(rid);
+    }
+    return this.fileCheckpoints.previewRewind(runIds);
+  }
+
+  rewindTask(taskId: string, runId: string, opts?: { revertFiles?: boolean }): RewindTaskResult {
+    const task = this.store.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    const ws = this.store.getWorkspace(task.workspaceId);
+    const targetRunIds = this.store.listRewindRunIds(taskId, runId);
+
+    for (const rid of targetRunIds) {
+      this.abortRun(rid);
+      this.fileCheckpoints.finalizeAfterRun(rid);
+    }
+
+    let revertedFiles: string[] | undefined;
+    let failedRevertFiles: Array<{ relPath: string; error: string }> | undefined;
+    if (opts?.revertFiles && ws) {
+      const rev = this.fileCheckpoints.revertFilesForRuns(targetRunIds, ws.rootPath);
+      revertedFiles = rev.revertedFiles;
+      if (rev.failedFiles.length > 0) {
+        failedRevertFiles = rev.failedFiles;
+      }
+    }
+
+    const result = this.store.rewindTaskFromRun(taskId, runId);
+    this.fileCheckpoints.deleteRunCheckpoints(result.deletedRunIds);
+    const activeGoal = this.store.getActiveGoalForTask(taskId);
+    if (activeGoal && activeGoal.activeRunId && result.deletedRunIds.includes(activeGoal.activeRunId)) {
+      const updated = this.store.updateGoalSession(activeGoal.id, {
+        status: 'paused',
+        activeRunId: null,
+        lastSummary: '已撤回本轮对话，Goal 已自动暂停',
+      });
+      if (updated) this.emitGoalUpdated(updated);
+    }
+    return {
+      ...result,
+      ...(revertedFiles ? { revertedFiles } : {}),
+      ...(failedRevertFiles ? { failedRevertFiles } : {}),
+    };
   }
 
   listActiveRuns(): ActiveRunSummary[] {
@@ -685,9 +753,511 @@ export class HarnessOrchestrator extends EventEmitter {
         effort: input.effort,
       });
     }
+
+    // If the user sends a message starting with `/goal <text>`, launch Goal Mode directly
+    if (/^\s*\/goal(?:\s+|$)/i.test(input.userMessage)) {
+      const goalText = input.userMessage.replace(/^\s*\/goal\s*/i, '').trim();
+      if (goalText) {
+        const { firstRun } = await this.startGoal({
+          workspaceId: input.workspaceId,
+          taskId: input.taskId,
+          provider: input.provider,
+          model: input.model,
+          effort: input.effort,
+          permission: input.permission,
+          goalText,
+          computePolicy: input.computePolicy,
+          preferredComputeNodeId: input.preferredComputeNodeId,
+          attachments: input.attachments,
+        });
+        return firstRun;
+      }
+    }
+
+    // Seamless resume when user answers a waiting-user Goal (e.g. via AskUserCard or chat reply)
+    const waitingGoal = this.store.getActiveGoalForTask(input.taskId);
+    if (
+      waitingGoal &&
+      waitingGoal.status === 'waiting-user' &&
+      waitingGoal.provider === input.provider
+    ) {
+      const nextIter = waitingGoal.currentIteration + 1;
+      const bumpedMax = Math.max(waitingGoal.maxIterations, nextIter + 2);
+      const goalHidden = buildGoalIterationHiddenContext(
+        { ...waitingGoal, maxIterations: bumpedMax },
+        { iteration: nextIter, reason: 'user-reply' },
+      );
+      const effectiveInput: StartRunInput = {
+        ...input,
+        hiddenContext: [goalHidden, input.hiddenContext].filter(Boolean).join('\n\n'),
+      };
+      const { record, request, adapter, abortController } = await this.prepareRun(effectiveInput);
+      const updated = this.store.updateGoalSession(waitingGoal.id, {
+        status: 'running',
+        currentIteration: nextIter,
+        maxIterations: bumpedMax,
+        activeRunId: record.id,
+        waitingWatchId: null,
+        lastSummary: '已收到你的回复，继续推进 Goal...',
+      });
+      if (updated) this.emitGoalUpdated(updated);
+      void this.executeRun(request, adapter, abortController, { acquireLock: true, enablePeerConsult: true });
+      return record;
+    }
+
     const { record, request, adapter, abortController } = await this.prepareRun(input);
     void this.executeRun(request, adapter, abortController, { acquireLock: true, enablePeerConsult: true });
     return record;
+  }
+
+  // ---- Goal Mode (Long-Running Autonomous Verification Loop) ----
+
+  private emitGoalUpdated(goal: GoalSession): void {
+    const ev: GoalUpdatedEvent = {
+      type: 'goal.updated',
+      goal,
+      ts: Date.now(),
+    };
+    this.emit('goal-updated', ev);
+  }
+
+  async startGoal(input: StartGoalInput): Promise<{ goal: GoalSession; firstRun: RunRecord }> {
+    const goalText = input.goalText.trim();
+    if (!goalText) throw new Error('请填写 Goal 目标描述');
+    const ws = this.store.getWorkspace(input.workspaceId);
+    if (!ws) throw new Error(`Workspace not found: ${input.workspaceId}`);
+    const task = this.store.getTask(input.taskId);
+    if (!task) throw new Error(`Task not found: ${input.taskId}`);
+    if (!this.adapters.has(input.provider)) {
+      throw new Error(`Unsupported provider: ${input.provider}`);
+    }
+
+    // Stop any previous active goal in this task so there is at most one active Goal per task
+    const existing = this.store.getActiveGoalForTask(input.taskId);
+    if (existing) {
+      this.stopGoal(existing.id);
+    }
+
+    const now = new Date().toISOString();
+    const maxIterations = Math.min(30, Math.max(1, Math.round(input.maxIterations ?? 8)));
+    const prefs = this.resolvePeerModelPrefs(input.provider, input.taskId);
+    const goal = this.store.createGoalSession({
+      id: randomUUID(),
+      workspaceId: input.workspaceId,
+      taskId: input.taskId,
+      provider: input.provider,
+      model: input.model || prefs.model,
+      effort: input.effort || prefs.effort,
+      permission: input.permission ?? 'full-auto',
+      goalText,
+      maxIterations,
+      currentIteration: 0,
+      status: 'running',
+      steps: [],
+      verifyPeerProvider:
+        input.verifyPeerProvider && input.verifyPeerProvider !== input.provider && this.adapters.has(input.verifyPeerProvider)
+          ? input.verifyPeerProvider
+          : undefined,
+      verifyDone: false,
+      computePolicy: input.computePolicy,
+      preferredComputeNodeId: input.preferredComputeNodeId,
+      consecutiveErrors: 0,
+      lastSummary: 'Goal 模式已启动，正在规划并推进第 1 轮...',
+      createdAt: now,
+      updatedAt: now,
+    });
+    this.emitGoalUpdated(goal);
+
+    const firstRun = await this.launchGoalIteration(goal.id, 'start', {
+      attachments: input.attachments,
+    });
+    const latest = this.store.getGoalSession(goal.id) ?? goal;
+    return { goal: latest, firstRun };
+  }
+
+  pauseGoal(goalId: string): GoalSession | null {
+    const goal = this.store.getGoalSession(goalId);
+    if (!goal) return null;
+    if (['completed', 'failed', 'stopped'].includes(goal.status)) return goal;
+    const updated = this.store.updateGoalSession(goal.id, {
+      status: 'paused',
+      waitingWatchId: null,
+      lastSummary: goal.activeRunId ? '已暂停自动续推（当前轮结束后停下）' : '已暂停，可随时点击继续',
+    });
+    if (updated) this.emitGoalUpdated(updated);
+    return updated;
+  }
+
+  async resumeGoal(
+    goalId: string,
+    opts?: { addIterations?: number; note?: string },
+  ): Promise<{ goal: GoalSession; run?: RunRecord } | null> {
+    const goal = this.store.getGoalSession(goalId);
+    if (!goal) return null;
+    if (goal.status === 'completed' || goal.status === 'stopped') {
+      return { goal };
+    }
+    const add = Math.max(0, Math.min(20, Math.round(opts?.addIterations ?? (goal.currentIteration >= goal.maxIterations ? 5 : 0))));
+    const nextMax = Math.min(40, goal.maxIterations + add);
+    const resumed = this.store.updateGoalSession(goal.id, {
+      status: 'running',
+      maxIterations: nextMax,
+      waitingWatchId: null,
+      consecutiveErrors: 0,
+      lastSummary: opts?.note?.trim() ? `已恢复：${opts.note.trim().slice(0, 80)}` : '已恢复 Goal 自动推进...',
+    });
+    if (!resumed) return null;
+    this.emitGoalUpdated(resumed);
+    if (resumed.activeRunId && this.activeControllers.has(resumed.activeRunId)) {
+      return { goal: resumed };
+    }
+    const run = await this.launchGoalIteration(resumed.id, opts?.note?.trim() ? 'user-reply' : 'continue', {
+      userNote: opts?.note?.trim(),
+    });
+    return { goal: this.store.getGoalSession(resumed.id) ?? resumed, run };
+  }
+
+  stopGoal(goalId: string): GoalSession | null {
+    const goal = this.store.getGoalSession(goalId);
+    if (!goal) return null;
+    if (goal.activeRunId) {
+      this.abortRun(goal.activeRunId);
+    }
+    const updated = this.store.updateGoalSession(goal.id, {
+      status: 'stopped',
+      activeRunId: null,
+      waitingWatchId: null,
+      finishedAt: new Date().toISOString(),
+      lastSummary: '已手动终止 Goal',
+    });
+    if (updated) this.emitGoalUpdated(updated);
+    return updated;
+  }
+
+  private async launchGoalIteration(
+    goalId: string,
+    reason: 'start' | 'continue' | 'compute-finished' | 'user-reply' | 'verify-feedback',
+    extra?: {
+      watchSummary?: string;
+      peerFeedback?: string;
+      userNote?: string;
+      attachments?: StartGoalInput['attachments'];
+    },
+  ): Promise<RunRecord> {
+    const goal = this.store.getGoalSession(goalId);
+    if (!goal) throw new Error(`Goal not found: ${goalId}`);
+
+    const nextIter = goal.currentIteration + 1;
+    const task = this.store.getTask(goal.taskId);
+    const hasPriorSession = Boolean(task?.providerSessions?.[goal.provider]);
+
+    // Anti-context-rot auto-Fresh: if the provider's latest completed run exceeded 160k context tokens,
+    // transparently Fresh into the next iteration carrying Handoff + Spec + Goal steps.
+    let sessionStrategy: 'resume' | 'fresh' = hasPriorSession ? 'resume' : 'fresh';
+    if (nextIter > 1 && hasPriorSession) {
+      const lastOwnRun = this.store
+        .listRuns(goal.taskId)
+        .slice()
+        .reverse()
+        .find((r) => r.provider === goal.provider && r.status === 'completed');
+      const softLimit = Math.max(
+        40_000,
+        Number(process.env.THETEAM_GOAL_AUTO_FRESH_TOKENS ?? 160_000) || 160_000,
+      );
+      if (lastOwnRun?.contextTokens && lastOwnRun.contextTokens >= softLimit) {
+        sessionStrategy = 'fresh';
+      }
+    }
+
+    const userMessage =
+      reason === 'start'
+        ? `[Goal 模式 · 目标启动] ${goal.goalText}`
+        : reason === 'compute-finished'
+          ? `[Goal 自动续推 · 第 ${nextIter}/${goal.maxIterations} 轮 · 算力完成]\n${extra?.watchSummary ?? '后台算力任务已完成，请验收结果并推进剩余步骤。'}`
+          : reason === 'verify-feedback'
+            ? `[Goal 自动续推 · 第 ${nextIter}/${goal.maxIterations} 轮 · 队友复核修复]\n请核查并修复队友复核指出的问题，然后重新实测验证。`
+            : extra?.userNote
+              ? `[Goal 恢复 · 第 ${nextIter}/${goal.maxIterations} 轮] ${extra.userNote}`
+              : `[Goal 自动续推 · 第 ${nextIter}/${goal.maxIterations} 轮] 请承接上轮进度继续执行剩余步骤并做真实验证，直到目标全部达成。`;
+
+    const hiddenContext = buildGoalIterationHiddenContext(goal, {
+      iteration: nextIter,
+      reason,
+      watchSummary: extra?.watchSummary,
+      peerFeedback: extra?.peerFeedback,
+    });
+
+    const { record, request, adapter, abortController } = await this.prepareRun({
+      workspaceId: goal.workspaceId,
+      taskId: goal.taskId,
+      provider: goal.provider,
+      model: goal.model,
+      effort: goal.effort,
+      permission: goal.permission,
+      sessionStrategy,
+      userMessage,
+      hiddenContext,
+      attachments: extra?.attachments,
+      computePolicy: goal.computePolicy,
+      preferredComputeNodeId: goal.preferredComputeNodeId,
+      requireStructuredHandoff: true,
+    });
+
+    const updated = this.store.updateGoalSession(goal.id, {
+      status: 'running',
+      currentIteration: nextIter,
+      activeRunId: record.id,
+      waitingWatchId: null,
+      lastSummary:
+        sessionStrategy === 'fresh' && nextIter > 1
+          ? `第 ${nextIter}/${goal.maxIterations} 轮执行中（已自动轻装 Fresh）`
+          : `第 ${nextIter}/${goal.maxIterations} 轮执行中...`,
+    });
+    if (updated) this.emitGoalUpdated(updated);
+
+    void this.executeRun(request, adapter, abortController, {
+      acquireLock: true,
+      enablePeerConsult: true,
+    });
+    return record;
+  }
+
+  private async handleGoalWatchFinished(watch: ComputeWatchRecord): Promise<void> {
+    const goal = this.store.getActiveGoalForTask(watch.taskId);
+    if (!goal || goal.status !== 'waiting-compute') return;
+    if (goal.waitingWatchId && goal.waitingWatchId !== watch.id) return;
+
+    // Atomically claim wakeup before async work to avoid duplicate iterations
+    const claimed = this.store.updateGoalSession(goal.id, {
+      status: 'running',
+      waitingWatchId: null,
+      lastSummary: `后台算力任务「${watch.label}」已结束（${watch.status}），正在唤醒继续推进...`,
+    });
+    if (!claimed) return;
+    this.emitGoalUpdated(claimed);
+
+    const lines = [
+      `算力节点：${watch.nodeName}（jobId=${watch.jobId}）`,
+      `任务名称：${watch.label}（${watch.kind}）`,
+      `最终状态：${watch.status}${watch.exitCode !== null && watch.exitCode !== undefined ? `（exitCode=${watch.exitCode}）` : ''}`,
+    ];
+    if (watch.pulledFiles.length > 0) {
+      lines.push(`已回传文件：${watch.pulledFiles.join(', ')}`);
+    }
+    if (watch.logTail?.trim()) {
+      lines.push(`日志末尾节选：\n${watch.logTail.trim().slice(-2400)}`);
+    }
+
+    if (claimed.currentIteration >= claimed.maxIterations) {
+      // Give Goal at least 1 extra post-compute analysis turn so overnight results aren't stranded
+      this.store.updateGoalSession(claimed.id, { maxIterations: claimed.currentIteration + 2 });
+    }
+    await this.launchGoalIteration(claimed.id, 'compute-finished', {
+      watchSummary: lines.join('\n'),
+    });
+  }
+
+  private async handleGoalRunFinished(
+    request: RunRequest,
+    finalStatus: 'completed' | 'error' | 'aborted',
+    finalText: string,
+    errorMessage: string | undefined,
+    runStartedAtMs: number,
+  ): Promise<void> {
+    const goal = this.store.getActiveGoalForTask(request.taskId);
+    if (!goal || goal.activeRunId !== request.runId) return;
+
+    // If user paused/stopped the goal mid-run, honor that state without auto-advancing
+    if (goal.status !== 'running') {
+      const cleaned = this.store.updateGoalSession(goal.id, { activeRunId: null });
+      if (cleaned) this.emitGoalUpdated(cleaned);
+      return;
+    }
+
+    if (finalStatus === 'aborted') {
+      const paused = this.store.updateGoalSession(goal.id, {
+        status: 'paused',
+        activeRunId: null,
+        lastSummary: '本轮已手动中断，可点击继续恢复 Goal',
+      });
+      if (paused) this.emitGoalUpdated(paused);
+      return;
+    }
+
+    if (finalStatus === 'error') {
+      const nextErrs = goal.consecutiveErrors + 1;
+      if (nextErrs >= 2 || goal.currentIteration >= goal.maxIterations) {
+        const failed = this.store.updateGoalSession(goal.id, {
+          status: 'failed',
+          activeRunId: null,
+          consecutiveErrors: nextErrs,
+          lastSummary: errorMessage ? `连续异常已熔断：${errorMessage.slice(0, 140)}` : '连续执行异常已自动熔断',
+          finishedAt: new Date().toISOString(),
+        });
+        if (failed) this.emitGoalUpdated(failed);
+        return;
+      }
+      const retrying = this.store.updateGoalSession(goal.id, {
+        activeRunId: null,
+        consecutiveErrors: nextErrs,
+        lastSummary: `第 ${goal.currentIteration} 轮异常，正在自动重试一轮...`,
+      });
+      if (retrying) this.emitGoalUpdated(retrying);
+      await this.launchGoalIteration(goal.id, 'continue');
+      return;
+    }
+
+    const signals = parseGoalControlSignals(finalText);
+    const nextSteps = signals.steps ?? goal.steps;
+    const summaryText = signals.summary || goal.lastSummary || `已完成第 ${goal.currentIteration} 轮`;
+
+    // 1. Check if a detached background compute job was just launched during this run
+    const activeWatch = this.store
+      .listComputeWatches(30)
+      .find(
+        (w) =>
+          w.taskId === goal.taskId &&
+          w.status === 'watching' &&
+          !w.dismissed &&
+          new Date(w.startedAt).getTime() >= runStartedAtMs - 5000,
+      );
+    if (activeWatch) {
+      // Goal Mode takes ownership of wakeup so ComputeWatchdog won't fire a duplicate turn
+      if (activeWatch.notifyMode === 'wake-ai') {
+        this.computeWatchdog.updateWatchNotifyMode(activeWatch.id, 'notify');
+      }
+      const waiting = this.store.updateGoalSession(goal.id, {
+        status: 'waiting-compute',
+        steps: nextSteps,
+        activeRunId: null,
+        waitingWatchId: activeWatch.id,
+        consecutiveErrors: 0,
+        lastSummary: `0 Token 等待算力任务「${activeWatch.label}」（${activeWatch.nodeName}）完成...`,
+      });
+      if (waiting) this.emitGoalUpdated(waiting);
+      return;
+    }
+
+    // 2. Check if the model explicitly paused for user decision or emitted an ask-user card
+    if (signals.blocked) {
+      const waitingUser = this.store.updateGoalSession(goal.id, {
+        status: 'waiting-user',
+        steps: nextSteps,
+        activeRunId: null,
+        consecutiveErrors: 0,
+        lastSummary: signals.hasAskUserCard
+          ? '等待你在上方选择卡做出决策，提交后自动续推'
+          : '遇到需拍板事项已暂停，回复后自动续推',
+      });
+      if (waitingUser) this.emitGoalUpdated(waitingUser);
+      return;
+    }
+
+    // 3. Check if model declared verified completion
+    if (signals.complete) {
+      if (
+        goal.verifyPeerProvider &&
+        goal.verifyPeerProvider !== goal.provider &&
+        !goal.verifyDone &&
+        this.adapters.has(goal.verifyPeerProvider)
+      ) {
+        const verifying = this.store.updateGoalSession(goal.id, {
+          steps: nextSteps,
+          activeRunId: null,
+          consecutiveErrors: 0,
+          lastSummary: `正在请 ${PROVIDER_DISPLAY[goal.verifyPeerProvider]} 做只读最终验收...`,
+        });
+        if (verifying) this.emitGoalUpdated(verifying);
+
+        try {
+          const peerPrefs = this.resolvePeerModelPrefs(goal.verifyPeerProvider, goal.taskId);
+          const verifyPrompt = buildGoalPeerVerifyPrompt(goal, finalText);
+          const { record: verifyRec, request: verifyReq, adapter: verifyAdapter, abortController: verifyAc } =
+            await this.prepareRun(
+              {
+                workspaceId: goal.workspaceId,
+                taskId: goal.taskId,
+                provider: goal.verifyPeerProvider,
+                model: peerPrefs.model,
+                effort: peerPrefs.effort,
+                permission: 'read-only',
+                sessionStrategy: 'fresh',
+                userMessage: `[Goal 只读最终验收] ${goal.goalText.slice(0, 120)}`,
+                hiddenContext: verifyPrompt,
+                requireStructuredHandoff: false,
+              },
+              { noSessionPersistence: true },
+            );
+          this.store.updateGoalSession(goal.id, { activeRunId: verifyRec.id });
+          const outcome = await this.executeRun(verifyReq, verifyAdapter, verifyAc, {
+            acquireLock: true,
+            enablePeerConsult: false,
+            persistSession: false,
+            skipGoalHook: true,
+          });
+          const latestGoal = this.store.getGoalSession(goal.id);
+          if (!latestGoal || latestGoal.status !== 'running') return;
+
+          if (outcome.ok && outcome.finalText.includes(GOAL_VERIFY_NEEDS_FIX_MARKER)) {
+            const fixing = this.store.updateGoalSession(goal.id, {
+              verifyDone: true,
+              activeRunId: null,
+              lastSummary: '队友验收发现待修问题，正在自动退回修复...',
+            });
+            if (fixing) this.emitGoalUpdated(fixing);
+            if (latestGoal.currentIteration < latestGoal.maxIterations) {
+              await this.launchGoalIteration(goal.id, 'verify-feedback', {
+                peerFeedback: outcome.finalText,
+              });
+            } else {
+              const paused = this.store.updateGoalSession(goal.id, {
+                status: 'paused',
+                lastSummary: '队友验收发现待修项，已达最大轮数，点击继续 +5 轮修复',
+              });
+              if (paused) this.emitGoalUpdated(paused);
+            }
+            return;
+          }
+        } catch {
+          // Non-fatal: fall through to complete if peer verifier unavailable
+        }
+      }
+
+      const completed = this.store.updateGoalSession(goal.id, {
+        status: 'completed',
+        steps: nextSteps.map((s) => (s.status === 'in_progress' ? { ...s, status: 'done' } : s)),
+        verifyDone: true,
+        activeRunId: null,
+        waitingWatchId: null,
+        consecutiveErrors: 0,
+        lastSummary: summaryText,
+        finishedAt: new Date().toISOString(),
+      });
+      if (completed) this.emitGoalUpdated(completed);
+      return;
+    }
+
+    // 4. Not yet complete: check max iterations or auto-continue to next iteration
+    if (goal.currentIteration >= goal.maxIterations) {
+      const paused = this.store.updateGoalSession(goal.id, {
+        status: 'paused',
+        steps: nextSteps,
+        activeRunId: null,
+        consecutiveErrors: 0,
+        lastSummary: `已达 ${goal.maxIterations} 轮上限，点击「继续 +5 轮」可接着推进`,
+      });
+      if (paused) this.emitGoalUpdated(paused);
+      return;
+    }
+
+    const updated = this.store.updateGoalSession(goal.id, {
+      steps: nextSteps,
+      activeRunId: null,
+      consecutiveErrors: 0,
+      lastSummary: summaryText,
+    });
+    if (updated) this.emitGoalUpdated(updated);
+    await this.launchGoalIteration(goal.id, 'continue');
   }
 
   async startParallelReview(input: ParallelReviewInput): Promise<RunRecord[]> {
@@ -2428,6 +2998,10 @@ export class HarnessOrchestrator extends EventEmitter {
     return this.approvals.resolve(approvalId, decision);
   }
 
+  answerQuestion(questionId: string, resolution: InteractiveQuestionResolution): boolean {
+    return this.questions.resolve(questionId, resolution);
+  }
+
   pauseApprovalAutoResolve(approvalId: string): ApprovalRequest | null {
     return this.approvals.pauseAutoResolve(approvalId);
   }
@@ -2520,12 +3094,32 @@ export class HarnessOrchestrator extends EventEmitter {
 
     const recentCount = Math.min(20, Math.max(2, input.recentTurns ?? 8));
     const sliceStart = Math.max(0, payload.turns.length - recentCount);
-    const recentSlice = payload.turns.slice(sliceStart);
+    const rawRecentSlice = payload.turns.slice(sliceStart);
+    // Enforce strict total budget (<=24k chars) so imported-recent stays a lean hot window distinct from full transcript
+    const MAX_IMPORT_RECENT_CHARS = 24_000;
+    const recentSlice: typeof rawRecentSlice = [];
+    let recentChars = 0;
+    for (let i = rawRecentSlice.length - 1; i >= 0; i--) {
+      const t = rawRecentSlice[i];
+      const rankFromEnd = rawRecentSlice.length - 1 - i;
+      const userClip = t.userMessage.length > (rankFromEnd < 2 ? 1800 : 1000)
+        ? `${t.userMessage.slice(0, rankFromEnd < 2 ? 1800 : 1000).trimEnd()}\n…（已精简，完整原话见导入完整底稿）`
+        : t.userMessage;
+      const assistantClip = t.assistantText.length > (rankFromEnd < 2 ? 4800 : 2400)
+        ? `${t.assistantText.slice(0, rankFromEnd < 2 ? 4800 : 2400).trimEnd()}\n…（已精简，完整原话见导入完整底稿）`
+        : t.assistantText;
+      const est = userClip.length + assistantClip.length + 64;
+      if (recentSlice.length > 0 && recentChars + est > MAX_IMPORT_RECENT_CHARS) break;
+      recentSlice.push({ ...t, userMessage: userClip, assistantText: assistantClip });
+      recentChars += est;
+    }
+    recentSlice.reverse();
+    const effectiveSliceStart = Math.max(0, payload.turns.length - recentSlice.length);
     const recentMd = formatTurnsMarkdown(
       `导入对话最近 ${recentSlice.length} 轮原话（冻结缓存前缀）`,
       recentSlice,
-      `第 ${sliceStart + 1}~${payload.turns.length} 轮原汁原味对话记录（冻结不改写，确保后续多轮 Prompt Cache 稳定命中）`,
-      sliceStart + 1,
+      `第 ${effectiveSliceStart + 1}~${payload.turns.length} 轮精简原话热窗口（冻结不改写，硬上限 ≤24k 字符，完整记录见无损底稿）`,
+      effectiveSliceStart + 1,
     );
     fs.writeFileSync(recentPath, recentMd, 'utf8');
 
@@ -2677,10 +3271,19 @@ export class HarnessOrchestrator extends EventEmitter {
       }
     }
 
+    // Built-in /grill-me interview mode (1:1 Antigravity /grill-me across Claude, Gemini, Codex)
+    const isGrillMe = /^\s*\/grill-me(?:\s+|$)/i.test(input.userMessage);
+    const cleanedUserMessage = isGrillMe
+      ? input.userMessage.replace(/^\s*\/grill-me\s*/i, '').trim() || '请按 /grill-me 流程对我当前构想逐分支深入拷问，帮我敲定完整方案。'
+      : input.userMessage;
+    const effectiveHiddenContext = isGrillMe
+      ? [GRILL_ME_PROTOCOL_PROMPT, input.hiddenContext].filter(Boolean).join('\n\n')
+      : input.hiddenContext;
+
     // Resolve any explicitly passed skillNames or leading /skill-name slash invocations
-    const slashMatches = Array.from(input.userMessage.matchAll(/(?:^|\s)\/([a-zA-Z0-9\u4e00-\u9fa5_-]{2,48})\b/g)).map(
-      (m) => m[1],
-    );
+    const slashMatches = Array.from(cleanedUserMessage.matchAll(/(?:^|\s)\/([a-zA-Z0-9\u4e00-\u9fa5_-]{2,48})\b/g))
+      .map((m) => m[1])
+      .filter((name) => name.toLowerCase() !== 'grill-me' && name.toLowerCase() !== 'goal');
     const requestedSkills = Array.from(new Set([...(input.skillNames ?? []), ...slashMatches]));
     const skillInstructions =
       requestedSkills.length > 0 ? this.skills.resolveEnabledSkills(requestedSkills, ws.rootPath) : undefined;
@@ -2695,8 +3298,8 @@ export class HarnessOrchestrator extends EventEmitter {
       effort: input.effort,
       permission: input.permission,
       sessionStrategy: input.sessionStrategy,
-      userMessage: input.userMessage,
-      hiddenContext: input.hiddenContext,
+      userMessage: cleanedUserMessage,
+      hiddenContext: effectiveHiddenContext,
       attachments: input.attachments,
       skillInstructions: skillInstructions?.length ? skillInstructions : undefined,
       contextPack,
@@ -3140,6 +3743,7 @@ export class HarnessOrchestrator extends EventEmitter {
       persistSession?: boolean;
       dispatchChain?: DispatchChainState;
       dispatchDepth?: number;
+      skipGoalHook?: boolean;
     },
   ): Promise<{ ok: boolean; finalText: string; errorMessage?: string }> {
     // Per-(task, provider) lane so:
@@ -3404,6 +4008,15 @@ export class HarnessOrchestrator extends EventEmitter {
         .filter((m) => m.transport === 'http' && m.url)
         .map((m) => ({ name: m.name, url: m.url! }));
 
+      if (request.permission !== 'read-only' && !request.noSessionPersistence) {
+        this.fileCheckpoints.captureBeforeRun({
+          runId: request.runId,
+          taskId: request.taskId,
+          workspaceId: request.workspaceId,
+          workspaceRoot: ws.rootPath,
+        });
+      }
+
       const result = await adapter.run(request, {
         workspace: ws,
         attachmentsDir: this.store.getWorkspaceAttachmentsDir(ws.id),
@@ -3416,6 +4029,7 @@ export class HarnessOrchestrator extends EventEmitter {
         abortSignal: abortController.signal,
         emit,
         requestApproval: (req) => this.approvals.request(req, emit, abortController.signal),
+        askUserQuestion: (req) => this.questions.request(req, emit, abortController.signal),
         consultPeer: consultPeerFn,
         // Bounded multi-hop relay: top-level and intermediate dispatched runs can hand off up to maxDepth (3)
         // and maxDispatches (4) per chain, preventing infinite loops while letting models relay & review.
@@ -3424,6 +4038,7 @@ export class HarnessOrchestrator extends EventEmitter {
         computeBridge,
       });
 
+      this.fileCheckpoints.finalizeAfterRun(request.runId);
       const finalStatus = abortController.signal.aborted
         ? 'aborted'
         : result.exitCode === 0
@@ -3488,6 +4103,17 @@ export class HarnessOrchestrator extends EventEmitter {
         ts: Date.now(),
       });
 
+      if (!opts.skipGoalHook) {
+        const goalFinalStatus = finalStatus;
+        const goalFinalText = result.finalText;
+        const goalStartedAtMs = runStartedAtMs;
+        queueMicrotask(() => {
+          void this.handleGoalRunFinished(request, goalFinalStatus, goalFinalText, undefined, goalStartedAtMs).catch(
+            () => {},
+          );
+        });
+      }
+
       return { ok: finalStatus === 'completed', finalText: result.finalText };
     } catch (err) {
       if (this.discardedQueuedRuns.delete(request.runId)) {
@@ -3501,6 +4127,7 @@ export class HarnessOrchestrator extends EventEmitter {
         return { ok: false, finalText: '' };
       }
       const wasAborted = abortController.signal.aborted;
+      this.fileCheckpoints.finalizeAfterRun(request.runId);
       const message = err instanceof Error ? err.message : String(err);
       this.store.finishRunRecord(request.runId, {
         status: wasAborted ? 'aborted' : 'error',
@@ -3523,6 +4150,18 @@ export class HarnessOrchestrator extends EventEmitter {
         exitCode: wasAborted ? 130 : 1,
         ts: Date.now(),
       });
+      if (!opts.skipGoalHook) {
+        const errGoalStatus: 'aborted' | 'error' = wasAborted ? 'aborted' : 'error';
+        queueMicrotask(() => {
+          void this.handleGoalRunFinished(
+            request,
+            errGoalStatus,
+            '',
+            wasAborted ? undefined : message,
+            Date.now(),
+          ).catch(() => {});
+        });
+      }
       return { ok: false, finalText: '', errorMessage: wasAborted ? undefined : message };
     } finally {
       this.activeControllers.delete(request.runId);

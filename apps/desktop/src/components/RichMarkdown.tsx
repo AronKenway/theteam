@@ -17,6 +17,7 @@ import {
   X,
   ZoomIn,
 } from 'lucide-react';
+import type { InteractiveQuestionResolution } from '@theteam/shared';
 import { getCachedDaemonUrl, getDaemonUrl, openExternalPath } from '../lib/api';
 import {
   buildInteractiveWidgetSrcDoc,
@@ -25,9 +26,13 @@ import {
   resolveMarkdownImageSrc,
 } from '../lib/markdownHelpers';
 import { stripHandoffForDisplay } from '../lib/timelineMessage';
+import { AskUserCard, parseAskUserJson } from './AskUserCard';
 import { ImageLightbox } from './ImageLightbox';
 
 const WorkspaceMarkdownContext = createContext<string | undefined>(undefined);
+const AskUserSubmitContext = createContext<
+  ((resolution: InteractiveQuestionResolution) => Promise<void> | void) | undefined
+>(undefined);
 
 function isPrismDarkTheme(): boolean {
   if (typeof document === 'undefined') return true;
@@ -304,6 +309,26 @@ function WorkspaceImage({ src, alt }: { src?: string; alt?: string }) {
 
 function CodeBlock({ language, code }: { language: string; code: string }) {
   const [copied, setCopied] = useState(false);
+  const onSubmitAskUser = useContext(AskUserSubmitContext);
+
+  if (language.toLowerCase() === 'ask-user') {
+    const parsed = parseAskUserJson(code);
+    if (!parsed) {
+      return (
+        <div className="my-2.5 flex items-center gap-2 rounded-xl border border-[#5CC6FC]/30 bg-[var(--bg-card)]/70 px-3.5 py-2.5 text-xs text-[var(--text-secondary)]">
+          <Sparkles className="h-3.5 w-3.5 animate-pulse text-[#5CC6FC]" />
+          <span>正在生成交互式选择卡片...</span>
+        </div>
+      );
+    }
+    return (
+      <AskUserCard
+        title={parsed.title}
+        questions={parsed.questions}
+        onSubmit={onSubmitAskUser}
+      />
+    );
+  }
 
   if (language === 'mermaid') {
     return <MermaidBlock chart={code} />;
@@ -409,21 +434,34 @@ const MARKDOWN_COMPONENTS: Components = {
   },
 };
 
-export const RichMarkdown: React.FC<{ content: string; className?: string; workspaceId?: string }> = memo(
-  ({ content, className = '', workspaceId }) => {
-    const cleaned = normalizeMathDelimiters(stripHandoffForDisplay(content));
+export const RichMarkdown: React.FC<{
+  content: string;
+  className?: string;
+  workspaceId?: string;
+  onSubmitAskUser?: (resolution: InteractiveQuestionResolution) => Promise<void> | void;
+}> = memo(
+  ({ content, className = '', workspaceId, onSubmitAskUser }) => {
+    const cleaned = normalizeMathDelimiters(
+      stripHandoffForDisplay(content)
+        .replace(/\[\[GRILL_ME_READY\]\]/g, '')
+        .replace(/\[\[GOAL_COMPLETE\]\]/g, '')
+        .replace(/\[\[GOAL_BLOCKED\]\]/g, '')
+        .replace(/<!--\s*GOAL_STEPS_START\s*-->[\s\S]*?<!--\s*GOAL_STEPS_END\s*-->/g, ''),
+    );
 
     return (
       <WorkspaceMarkdownContext.Provider value={workspaceId}>
-        <div className={`harness-prose min-w-0 max-w-full ${className}`}>
-          <ReactMarkdown
-            remarkPlugins={REMARK_PLUGINS}
-            rehypePlugins={REHYPE_PLUGINS}
-            components={MARKDOWN_COMPONENTS}
-          >
-            {cleaned}
-          </ReactMarkdown>
-        </div>
+        <AskUserSubmitContext.Provider value={onSubmitAskUser}>
+          <div className={`harness-prose min-w-0 max-w-full ${className}`}>
+            <ReactMarkdown
+              remarkPlugins={REMARK_PLUGINS}
+              rehypePlugins={REHYPE_PLUGINS}
+              components={MARKDOWN_COMPONENTS}
+            >
+              {cleaned}
+            </ReactMarkdown>
+          </div>
+        </AskUserSubmitContext.Provider>
       </WorkspaceMarkdownContext.Provider>
     );
   },

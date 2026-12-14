@@ -3,6 +3,8 @@ import type {
   ApprovalRequest,
   ComputeJobKind,
   ComputePolicy,
+  InteractiveQuestionRequest,
+  InteractiveQuestionResolution,
   NormalizedEvent,
   ProviderHealth,
   ProviderId,
@@ -104,6 +106,9 @@ export interface RunExecutionContext {
   requestApproval: (
     req: Omit<ApprovalRequest, 'approvalId' | 'createdAt'>,
   ) => Promise<ApprovalDecision>;
+  askUserQuestion?: (
+    req: Omit<InteractiveQuestionRequest, 'questionId' | 'createdAt'>,
+  ) => Promise<InteractiveQuestionResolution>;
   consultPeer?: PeerConsultHandler;
   dispatchPeer?: PeerDispatchHandler;
   getPeerRunStatus?: PeerRunStatusHandler;

@@ -47,6 +47,9 @@ import type {
   ComputeWatchUpdatedEvent,
   ContextPack,
   DailyActivityOverview,
+  GoalSession,
+  GoalUpdatedEvent,
+  InteractiveQuestionResolution,
   LocalCliInstallTarget,
   McpServerConfig,
   MiracleSessionSnapshot,
@@ -160,6 +163,7 @@ function hydrateRunFromEvents(record: RunRecord, events: NormalizedEvent[]): Liv
     text: '',
     tools: [],
     approvals: [],
+    questions: [],
     artifacts: [],
     handoffUpdated: false,
   };
@@ -214,6 +218,14 @@ function hydrateRunFromEvents(record: RunRecord, events: NormalizedEvent[]): Liv
       case 'approval.resolved':
         view.approvals = view.approvals.map((a) =>
           a.request.approvalId === ev.approvalId ? { ...a, decision: ev.decision } : a,
+        );
+        break;
+      case 'question.required':
+        view.questions.push({ request: ev.request });
+        break;
+      case 'question.answered':
+        view.questions = view.questions.map((q) =>
+          q.request.questionId === ev.questionId ? { ...q, resolution: ev.resolution } : q,
         );
         break;
       case 'artifact.detected':
@@ -611,6 +623,7 @@ export function App() {
       // ignore
     }
   }, []);
+  const [activeGoal, setActiveGoal] = useState<GoalSession | null>(null);
   const [computeSummary, setComputeSummary] = useState<{
     total: number;
     onlineCount: number;
@@ -1191,6 +1204,7 @@ export function App() {
           text: rec.finalText,
           tools: [],
           approvals: [],
+          questions: [],
           artifacts: [],
           handoffUpdated: false,
         };
@@ -1216,6 +1230,7 @@ export function App() {
             text: rec.finalText,
             tools: [],
             approvals: [],
+            questions: [],
             artifacts: [],
             handoffUpdated: false,
           }));
@@ -1233,8 +1248,16 @@ export function App() {
     setRunsTotalCount(0);
     setRunsHasMore(false);
     setRunsOldestSeq(undefined);
+    setActiveGoal(null);
     if (activeTaskId) {
       void loadTaskRuns(activeTaskId);
+      void daemonApi
+        .listGoals(activeTaskId)
+        .then(({ active, goals }) => {
+          if (activeTaskIdRef.current !== activeTaskId) return;
+          setActiveGoal(active ?? goals[0] ?? null);
+        })
+        .catch(() => {});
     }
   }, [activeTaskId, loadTaskRuns]);
 
@@ -1299,6 +1322,7 @@ export function App() {
                 text: ev.record.finalText || '',
                 tools: [],
                 approvals: [],
+                questions: [],
                 artifacts: [],
                 handoffUpdated: false,
               },
@@ -1338,7 +1362,7 @@ export function App() {
               return { ...prev, [meta.taskId]: [...cur, ev.runId] };
             });
           }
-        } else if (ev.type === 'approval.required') {
+        } else if (ev.type === 'approval.required' || ev.type === 'question.required') {
           const meta = runTaskMapRef.current.get(ev.runId);
           if (meta && meta.taskId !== activeTaskIdRef.current) {
             setUnreadByTask((prev) => ({ ...prev, [meta.taskId]: 'waiting' }));
@@ -1457,6 +1481,20 @@ export function App() {
                     a.request.approvalId === ev.approvalId ? { ...a, decision: ev.decision } : a,
                   ),
                 };
+              case 'question.required':
+                return {
+                  ...item,
+                  questions: item.questions.some((q) => q.request.questionId === ev.request.questionId)
+                    ? item.questions
+                    : [...item.questions, { request: ev.request }],
+                };
+              case 'question.answered':
+                return {
+                  ...item,
+                  questions: item.questions.map((q) =>
+                    q.request.questionId === ev.questionId ? { ...q, resolution: ev.resolution } : q,
+                  ),
+                };
               case 'artifact.detected':
                 setArtifacts((arts) => [ev.artifact, ...arts.filter((a) => !isSameArtifact(a, ev.artifact))]);
                 return {
@@ -1563,6 +1601,11 @@ export function App() {
       },
       (ev: MiracleUpdatedEvent) => {
         setMiracleSnapshot(ev.snapshot);
+      },
+      (ev: GoalUpdatedEvent) => {
+        if (ev.goal.taskId === activeTaskIdRef.current) {
+          setActiveGoal(ev.goal);
+        }
       },
     );
   }, [remoteAuth.status]);
@@ -2087,6 +2130,7 @@ export function App() {
           text: '',
           tools: [],
           approvals: [],
+          questions: [],
           artifacts: [],
           handoffUpdated: false,
         };
@@ -2113,11 +2157,60 @@ export function App() {
     });
   };
 
-  const handleRetractFromRun = async (runId: string) => {
+  const [rewindModal, setRewindModal] = useState<{
+    runId: string;
+    preview: { runCount: number; hasFileChanges: boolean; files: Array<{ relPath: string; kind: 'modified' | 'created' | 'deleted' }> };
+    rememberChoice: boolean;
+    busy: boolean;
+    onProceed: (revertFiles: boolean) => Promise<void>;
+  } | null>(null);
+
+  const executeRewindWithOptionalFilePrompt = async (
+    runId: string,
+    afterRewind?: () => Promise<void>,
+  ) => {
     if (!activeTaskId) return;
-    await daemonApi.rewindTask(activeTaskId, runId);
-    await loadTaskRuns(activeTaskId);
-    await refreshContextPack();
+    const taskId = activeTaskId;
+    const runRewind = async (revertFiles: boolean) => {
+      await daemonApi.rewindTask(taskId, runId, revertFiles);
+      await loadTaskRuns(taskId);
+      await refreshContextPack();
+      if (afterRewind) await afterRewind();
+    };
+
+    let preview: { runCount: number; hasFileChanges: boolean; files: Array<{ relPath: string; kind: 'modified' | 'created' | 'deleted' }> } | null = null;
+    try {
+      preview = await daemonApi.previewRewind(taskId, runId);
+    } catch {
+      preview = null;
+    }
+
+    if (!preview || !preview.hasFileChanges) {
+      await runRewind(false);
+      return;
+    }
+
+    const savedPref = window.localStorage.getItem('myharness.rewindFilePref') || 'ask';
+    if (savedPref === 'revert') {
+      await runRewind(true);
+      return;
+    }
+    if (savedPref === 'keep') {
+      await runRewind(false);
+      return;
+    }
+
+    setRewindModal({
+      runId,
+      preview,
+      rememberChoice: false,
+      busy: false,
+      onProceed: runRewind,
+    });
+  };
+
+  const handleRetractFromRun = async (runId: string) => {
+    await executeRewindWithOptionalFilePrompt(runId);
   };
 
   const handleEditAndRewind = async (
@@ -2126,11 +2219,9 @@ export function App() {
     targetProviders: ProviderId[],
     attachments?: AttachmentItem[],
   ) => {
-    if (!activeTaskId) return;
-    await daemonApi.rewindTask(activeTaskId, runId);
-    await loadTaskRuns(activeTaskId);
-    await refreshContextPack();
-    await handleSend(nextMessage, targetProviders, attachments);
+    await executeRewindWithOptionalFilePrompt(runId, async () => {
+      await handleSend(nextMessage, targetProviders, attachments);
+    });
   };
 
   const handleDeleteSingleRun = async (runId: string) => {
@@ -2161,11 +2252,9 @@ export function App() {
     targetProvider: ProviderId,
     attachments?: AttachmentItem[],
   ) => {
-    if (!activeTaskId) return;
-    await daemonApi.rewindTask(activeTaskId, runId);
-    await loadTaskRuns(activeTaskId);
-    await refreshContextPack();
-    await handleSend(originalMessage, [targetProvider], attachments);
+    await executeRewindWithOptionalFilePrompt(runId, async () => {
+      await handleSend(originalMessage, [targetProvider], attachments);
+    });
   };
 
   const handleStartRoundtable = async (params: {
@@ -2223,6 +2312,7 @@ export function App() {
           text: '',
           tools: [],
           approvals: [],
+          questions: [],
           artifacts: [],
           handoffUpdated: false,
         })),
@@ -2236,6 +2326,77 @@ export function App() {
 
   const handleResolveApproval = async (approvalId: string, decision: ApprovalDecision) => {
     await daemonApi.resolveApproval(approvalId, decision);
+  };
+
+  const handleAnswerQuestion = async (
+    questionId: string,
+    resolution: InteractiveQuestionResolution,
+  ) => {
+    await daemonApi.answerQuestion(questionId, resolution);
+  };
+
+  const handleStartGoal = async (params: {
+    goalText: string;
+    provider?: ProviderId;
+    maxIterations?: number;
+    verifyPeerProvider?: ProviderId;
+    attachments?: AttachmentItem[];
+  }) => {
+    const targetTaskId = await ensureActiveTaskId();
+    if (!activeWorkspaceId || !targetTaskId) return;
+    persistTaskMemberConfigSnapshot(targetTaskId, memberConfigs);
+    const chosen = params.provider ?? provider;
+    const cfg = memberConfigs[chosen];
+    const { goal, firstRun } = await daemonApi.startGoal({
+      workspaceId: activeWorkspaceId,
+      taskId: targetTaskId,
+      provider: chosen,
+      model: cfg.model.trim() || undefined,
+      effort: cfg.effort,
+      permission,
+      goalText: params.goalText,
+      maxIterations: params.maxIterations,
+      verifyPeerProvider: params.verifyPeerProvider,
+      computePolicy,
+      preferredComputeNodeId: preferredComputeNodeId || undefined,
+      attachments: params.attachments,
+    });
+    setActiveGoal(goal);
+    setRuns((prev) => {
+      if (prev.some((r) => r.record.id === firstRun.id)) return prev;
+      setRunsTotalCount((c) => c + 1);
+      return [
+        ...prev,
+        {
+          record: firstRun,
+          thinking: '',
+          text: '',
+          tools: [],
+          approvals: [],
+          questions: [],
+          artifacts: [],
+          handoffUpdated: false,
+        },
+      ];
+    });
+  };
+
+  const handlePauseGoal = async (goalId: string) => {
+    const res = await daemonApi.pauseGoal(goalId);
+    if (res.goal) setActiveGoal(res.goal);
+  };
+
+  const handleResumeGoal = async (
+    goalId: string,
+    opts?: { addIterations?: number; note?: string },
+  ) => {
+    const res = await daemonApi.resumeGoal(goalId, opts);
+    if (res.goal) setActiveGoal(res.goal);
+  };
+
+  const handleStopGoal = async (goalId: string) => {
+    const res = await daemonApi.stopGoal(goalId);
+    if (res.goal) setActiveGoal(res.goal);
   };
 
   const handleToggleStorageMode = async () => {
@@ -2286,6 +2447,7 @@ export function App() {
           text: '',
           tools: [],
           approvals: [],
+          questions: [],
           artifacts: [],
           handoffUpdated: false,
         }));
@@ -3517,6 +3679,12 @@ export function App() {
                     onChangeCollabMode={handleChangeCollabMode}
                     onStartBlindProposal={handleStartBlindProposal}
                     onResolveApproval={handleResolveApproval}
+                    onAnswerQuestion={handleAnswerQuestion}
+                    activeGoal={activeGoal}
+                    onStartGoal={handleStartGoal}
+                    onPauseGoal={handlePauseGoal}
+                    onResumeGoal={handleResumeGoal}
+                    onStopGoal={handleStopGoal}
                     onOpenArtifact={(art) => {
                       setSelectedArtifact(art);
                       setRightTab('artifacts');
@@ -4794,6 +4962,109 @@ export function App() {
         onClose={() => setRoundtableOpen(false)}
         onStart={handleStartRoundtable}
       />
+
+      {/* Rewind File Revert Confirmation Modal (Antigravity-style, zero extra bubble buttons) */}
+      {rewindModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+          onClick={() => !rewindModal.busy && setRewindModal(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-sidebar)] p-5 shadow-2xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="space-y-1">
+              <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                是否同时撤销改动的代码和文件？
+              </h3>
+              <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+                检测到该轮及之后共改动了 <span className="font-mono font-semibold text-[var(--text-primary)]">{rewindModal.preview.files.length}</span> 个工作区文件。你可以把文件一并恢复到撤回前的状态，或仅撤回对话记录。
+              </p>
+            </div>
+
+            <div className="max-h-40 space-y-1 overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-2.5 text-[11px]">
+              {rewindModal.preview.files.slice(0, 12).map((f) => (
+                <div key={f.relPath} className="flex items-center justify-between gap-2 font-mono">
+                  <span className="truncate text-[var(--text-primary)]">{f.relPath}</span>
+                  <span
+                    className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-sans font-medium ${
+                      f.kind === 'created'
+                        ? 'bg-emerald-500/15 text-emerald-300'
+                        : f.kind === 'deleted'
+                          ? 'bg-rose-500/15 text-rose-300'
+                          : 'bg-amber-500/15 text-amber-300'
+                    }`}
+                  >
+                    {f.kind === 'created' ? '新建(将删除)' : f.kind === 'deleted' ? '删除(将还原)' : '修改(将还原)'}
+                  </span>
+                </div>
+              ))}
+              {rewindModal.preview.files.length > 12 && (
+                <div className="pt-1 text-center text-[10.5px] text-[var(--text-muted)]">
+                  还有 {rewindModal.preview.files.length - 12} 个文件未展开
+                </div>
+              )}
+            </div>
+
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-[var(--text-secondary)]">
+              <input
+                type="checkbox"
+                checked={rewindModal.rememberChoice}
+                onChange={(e) =>
+                  setRewindModal((prev) => (prev ? { ...prev, rememberChoice: e.target.checked } : null))
+                }
+                className="h-3.5 w-3.5 accent-[#5CC6FC]"
+              />
+              <span>记住我的选择，以后不再提示（可在设置中修改）</span>
+            </label>
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={rewindModal.busy}
+                onClick={() => setRewindModal(null)}
+                className="rounded-xl border border-[var(--border-subtle)] px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-45"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={rewindModal.busy}
+                onClick={() => {
+                  const cur = rewindModal;
+                  if (cur.rememberChoice) {
+                    window.localStorage.setItem('myharness.rewindFilePref', 'keep');
+                  }
+                  setRewindModal((p) => (p ? { ...p, busy: true } : null));
+                  void cur
+                    .onProceed(false)
+                    .finally(() => setRewindModal(null));
+                }}
+                className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-card)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-45"
+              >
+                仅撤回对话
+              </button>
+              <button
+                type="button"
+                disabled={rewindModal.busy}
+                onClick={() => {
+                  const cur = rewindModal;
+                  if (cur.rememberChoice) {
+                    window.localStorage.setItem('myharness.rewindFilePref', 'revert');
+                  }
+                  setRewindModal((p) => (p ? { ...p, busy: true } : null));
+                  void cur
+                    .onProceed(true)
+                    .finally(() => setRewindModal(null));
+                }}
+                className="rounded-xl bg-[var(--accent-solid)] px-3.5 py-1.5 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-45"
+              >
+                同时撤销文件改动
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Read-Only VPS ClaudeWeb Importer Modal */}
       <ClaudeWebImportModal

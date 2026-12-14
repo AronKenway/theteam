@@ -442,6 +442,8 @@ export type NormalizedEvent =
   | { type: 'approval.required'; runId: string; request: ApprovalRequest; ts: number }
   | { type: 'approval.updated'; runId: string; request: ApprovalRequest; ts: number }
   | { type: 'approval.resolved'; runId: string; approvalId: string; decision: ApprovalDecision; ts: number }
+  | { type: 'question.required'; runId: string; request: InteractiveQuestionRequest; ts: number }
+  | { type: 'question.answered'; runId: string; questionId: string; resolution: InteractiveQuestionResolution; ts: number }
   | { type: 'artifact.detected'; runId: string; artifact: ArtifactItem; ts: number }
   | { type: 'handoff.extracted'; runId: string; markdown: string; ts: number }
   | { type: 'usage.updated'; runId: string; inputTokens?: number; outputTokens?: number; cachedTokens?: number; contextTokens?: number; ts: number }
@@ -1343,4 +1345,117 @@ export interface MiracleScreenWatchStartInput {
   windowTitle?: string;
   goal: string;
   intervalSec?: number;
+}
+
+// ---- Turn File Checkpoints & Rewind File Revert ----
+
+export interface RewindFileChangeSummary {
+  relPath: string;
+  kind: 'modified' | 'created' | 'deleted';
+}
+
+export interface RewindPreviewResult {
+  runCount: number;
+  hasFileChanges: boolean;
+  files: RewindFileChangeSummary[];
+}
+
+export interface RewindTaskResult {
+  deletedRunIds: string[];
+  remainingCount: number;
+  revertedFiles?: string[];
+  failedRevertFiles?: Array<{ relPath: string; error: string }>;
+}
+
+// ---- Interactive Multiple-Choice Question Cards (Antigravity ask_question / /grill-me) ----
+
+export interface InteractiveQuestionItem {
+  question: string;
+  options: string[];
+  isMultiSelect?: boolean;
+}
+
+export interface InteractiveQuestionRequest {
+  questionId: string;
+  runId: string;
+  provider: ProviderId;
+  title?: string;
+  questions: InteractiveQuestionItem[];
+  createdAt: string;
+}
+
+export interface InteractiveQuestionAnswer {
+  questionIndex: number;
+  question: string;
+  selectedOptions: string[];
+  otherText?: string;
+}
+
+export interface InteractiveQuestionResolution {
+  cancelled?: boolean;
+  answers: InteractiveQuestionAnswer[];
+}
+
+// ---- Goal Mode (Long-Running Autonomous Verification Loop) ----
+
+export type GoalStatus =
+  | 'running'
+  | 'waiting-compute'
+  | 'waiting-user'
+  | 'paused'
+  | 'completed'
+  | 'failed'
+  | 'stopped';
+
+export interface GoalStepItem {
+  title: string;
+  status: 'pending' | 'in_progress' | 'done' | 'blocked';
+}
+
+export interface GoalSession {
+  id: string;
+  workspaceId: string;
+  taskId: string;
+  provider: ProviderId;
+  model?: string;
+  effort?: ReasoningEffort;
+  permission: PermissionTier;
+  goalText: string;
+  maxIterations: number;
+  currentIteration: number;
+  status: GoalStatus;
+  steps: GoalStepItem[];
+  /** Optional peer model for read-only final verification before declaring goal complete. */
+  verifyPeerProvider?: ProviderId;
+  verifyDone?: boolean;
+  computePolicy?: ComputePolicy;
+  preferredComputeNodeId?: string;
+  activeRunId?: string;
+  waitingWatchId?: string;
+  consecutiveErrors: number;
+  lastSummary?: string;
+  createdAt: string;
+  updatedAt: string;
+  finishedAt?: string;
+}
+
+export interface StartGoalInput {
+  workspaceId: string;
+  taskId: string;
+  provider: ProviderId;
+  model?: string;
+  effort?: ReasoningEffort;
+  permission?: PermissionTier;
+  goalText: string;
+  maxIterations?: number;
+  verifyPeerProvider?: ProviderId;
+  computePolicy?: ComputePolicy;
+  preferredComputeNodeId?: string;
+  attachments?: AttachmentItem[];
+}
+
+export interface GoalUpdatedEvent {
+  type: 'goal.updated';
+  goal: GoalSession;
+  ts: number;
 }

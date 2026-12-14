@@ -19,6 +19,9 @@ import type {
   DailyActivityOverview,
   DailyDigestRecord,
   DailyDigestStats,
+  GoalSession,
+  GoalStatus,
+  GoalStepItem,
   LocalComputePreferences,
   NasAuthMethod,
   NasAutoSyncMode,
@@ -312,6 +315,33 @@ export class HarnessStore {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS goal_sessions (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT,
+        effort TEXT,
+        permission TEXT NOT NULL DEFAULT 'full-auto',
+        goal_text TEXT NOT NULL,
+        max_iterations INTEGER NOT NULL DEFAULT 8,
+        current_iteration INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'running',
+        steps_json TEXT NOT NULL DEFAULT '[]',
+        verify_peer_provider TEXT,
+        verify_done INTEGER NOT NULL DEFAULT 0,
+        compute_policy TEXT,
+        preferred_compute_node_id TEXT,
+        active_run_id TEXT,
+        waiting_watch_id TEXT,
+        consecutive_errors INTEGER NOT NULL DEFAULT 0,
+        last_summary TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        finished_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_goal_sessions_task ON goal_sessions(task_id, updated_at);
     `);
 
     // Safe migrations for existing databases
@@ -2644,26 +2674,65 @@ export class HarnessStore {
     const completed = runs.filter((r) => r.status === 'completed' && (r.userMessage.trim() || r.finalText.trim()));
     const { recentPath } = this.getTaskImportedPaths(taskId);
     if (completed.length === 0) return;
-    const recentSlice = completed.slice(-8);
-    const startIdx = Math.max(1, completed.length - recentSlice.length + 1);
-    const body = recentSlice
-      .map((r, i) => {
-        const idx = startIdx + i;
-        return [
-          `## Turn ${idx} (${r.provider})`,
-          '',
-          `### User`,
-          r.userMessage.trim(),
-          '',
-          `### Assistant`,
-          r.finalText.trim(),
-          '',
-        ].join('\n');
-      })
-      .join('\n---\n\n');
-    const md = `# ${headerLabel}（最近 ${recentSlice.length} 轮）\n\n${body}`;
+
+    const stripHandoff = (text: string): string =>
+      text
+        .replace(/<!--\s*MYHARNESS_HANDOFF_START\s*-->[\s\S]*?<!--\s*MYHARNESS_HANDOFF_END\s*-->/g, '')
+        .trim();
+    const clip = (text: string, maxChars: number): string => {
+      const t = text.trim();
+      if (t.length <= maxChars) return t;
+      return `${t.slice(0, maxChars).trimEnd()}\n…（已精简，完整内容保留在历史记录中）`;
+    };
+
+    const MAX_TOTAL_CHARS = 24_000;
+    const candidates = completed.slice(-8);
+    const baseIdx = Math.max(1, completed.length - candidates.length + 1);
+    const picked: string[] = [];
+    let usedChars = 0;
+
+    // Walk newest -> oldest so the latest turns always survive within the strict 24k char budget
+    for (let i = candidates.length - 1; i >= 0; i--) {
+      const r = candidates[i];
+      const rankFromEnd = candidates.length - 1 - i;
+      const idx = baseIdx + i;
+      const maxUser = rankFromEnd < 2 ? 1600 : 900;
+      const maxAssistant = rankFromEnd < 2 ? 4800 : 2400;
+      const userTxt = clip(r.userMessage, maxUser);
+      const replyTxt = clip(stripHandoff(r.finalText), maxAssistant);
+      const block = [
+        `## Turn ${idx} (${r.provider})`,
+        '',
+        `### User`,
+        userTxt,
+        '',
+        `### Assistant`,
+        replyTxt,
+        '',
+      ].join('\n');
+      if (picked.length > 0 && usedChars + block.length > MAX_TOTAL_CHARS) {
+        break;
+      }
+      picked.push(block);
+      usedChars += block.length + 8;
+    }
+
+    picked.reverse();
+    const md = `# ${headerLabel}（最近 ${picked.length} 轮）\n\n${picked.join('\n---\n\n')}`;
     fs.mkdirSync(path.dirname(recentPath), { recursive: true });
     fs.writeFileSync(recentPath, md, 'utf8');
+  }
+
+  /** Returns chronological run IDs starting at `runId` (inclusive) through the end of `taskId`. */
+  listRewindRunIds(taskId: string, runId: string): string[] {
+    const target = this.db
+      .prepare('SELECT rowid AS _seq FROM runs WHERE id = ? AND task_id = ?')
+      .get(runId, taskId) as { _seq: number } | undefined;
+    if (!target) return [];
+    const rows = this.db
+      .prepare('SELECT id FROM runs WHERE task_id = ? AND rowid >= ? ORDER BY rowid ASC')
+      .all(taskId, target._seq) as Array<{ id: string }>;
+    return rows.map((r) => r.id);
   }
 
   /**
@@ -3446,6 +3515,145 @@ export class HarnessStore {
       })
       .filter((q): q is ProviderQuota => q !== null);
   }
+
+  // ---- Goal Mode Sessions ----
+
+  createGoalSession(goal: GoalSession): GoalSession {
+    this.db
+      .prepare(
+        `INSERT INTO goal_sessions (
+          id, workspace_id, task_id, provider, model, effort, permission,
+          goal_text, max_iterations, current_iteration, status, steps_json,
+          verify_peer_provider, verify_done, compute_policy, preferred_compute_node_id,
+          active_run_id, waiting_watch_id, consecutive_errors, last_summary,
+          created_at, updated_at, finished_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        goal.id,
+        goal.workspaceId,
+        goal.taskId,
+        goal.provider,
+        goal.model ?? null,
+        goal.effort ?? null,
+        goal.permission,
+        goal.goalText,
+        goal.maxIterations,
+        goal.currentIteration,
+        goal.status,
+        JSON.stringify(goal.steps ?? []),
+        goal.verifyPeerProvider ?? null,
+        goal.verifyDone ? 1 : 0,
+        goal.computePolicy ?? null,
+        goal.preferredComputeNodeId ?? null,
+        goal.activeRunId ?? null,
+        goal.waitingWatchId ?? null,
+        goal.consecutiveErrors ?? 0,
+        goal.lastSummary ?? null,
+        goal.createdAt,
+        goal.updatedAt,
+        goal.finishedAt ?? null,
+      );
+    return this.getGoalSession(goal.id)!;
+  }
+
+  getGoalSession(goalId: string): GoalSession | null {
+    const row = this.db.prepare('SELECT * FROM goal_sessions WHERE id = ?').get(goalId) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? rowToGoalSession(row) : null;
+  }
+
+  getActiveGoalForTask(taskId: string): GoalSession | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM goal_sessions
+         WHERE task_id = ? AND status IN ('running', 'waiting-compute', 'waiting-user', 'paused')
+         ORDER BY updated_at DESC LIMIT 1`,
+      )
+      .get(taskId) as Record<string, unknown> | undefined;
+    return row ? rowToGoalSession(row) : null;
+  }
+
+  getLatestGoalForTask(taskId: string): GoalSession | null {
+    const row = this.db
+      .prepare('SELECT * FROM goal_sessions WHERE task_id = ? ORDER BY updated_at DESC LIMIT 1')
+      .get(taskId) as Record<string, unknown> | undefined;
+    return row ? rowToGoalSession(row) : null;
+  }
+
+  listGoalSessions(taskId?: string, limit = 20): GoalSession[] {
+    const rows = taskId
+      ? (this.db
+          .prepare('SELECT * FROM goal_sessions WHERE task_id = ? ORDER BY updated_at DESC LIMIT ?')
+          .all(taskId, limit) as Record<string, unknown>[])
+      : (this.db
+          .prepare('SELECT * FROM goal_sessions ORDER BY updated_at DESC LIMIT ?')
+          .all(limit) as Record<string, unknown>[]);
+    return rows.map(rowToGoalSession);
+  }
+
+  updateGoalSession(
+    goalId: string,
+    patch: Partial<{
+      maxIterations: number;
+      currentIteration: number;
+      status: GoalStatus;
+      steps: GoalStepItem[];
+      verifyDone: boolean;
+      activeRunId: string | null;
+      waitingWatchId: string | null;
+      consecutiveErrors: number;
+      lastSummary: string | null;
+      finishedAt: string | null;
+    }>,
+  ): GoalSession | null {
+    const cur = this.getGoalSession(goalId);
+    if (!cur) return null;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE goal_sessions SET
+          max_iterations = ?,
+          current_iteration = ?,
+          status = ?,
+          steps_json = ?,
+          verify_done = ?,
+          active_run_id = ?,
+          waiting_watch_id = ?,
+          consecutive_errors = ?,
+          last_summary = ?,
+          updated_at = ?,
+          finished_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.maxIterations ?? cur.maxIterations,
+        patch.currentIteration ?? cur.currentIteration,
+        patch.status ?? cur.status,
+        JSON.stringify(patch.steps ?? cur.steps),
+        (patch.verifyDone ?? cur.verifyDone) ? 1 : 0,
+        patch.activeRunId === null ? null : (patch.activeRunId ?? cur.activeRunId ?? null),
+        patch.waitingWatchId === null ? null : (patch.waitingWatchId ?? cur.waitingWatchId ?? null),
+        patch.consecutiveErrors ?? cur.consecutiveErrors,
+        patch.lastSummary === null ? null : (patch.lastSummary ?? cur.lastSummary ?? null),
+        now,
+        patch.finishedAt === null ? null : (patch.finishedAt ?? cur.finishedAt ?? null),
+        goalId,
+      );
+    return this.getGoalSession(goalId);
+  }
+
+  pauseOrphanedRunningGoals(): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE goal_sessions
+         SET status = 'paused', active_run_id = NULL, updated_at = ?, last_summary = COALESCE(last_summary, '应用重启前未结束，已安全暂停，可点击继续')
+         WHERE status = 'running'`,
+      )
+      .run(now);
+  }
 }
 
 function safeReadFile(p: string): string {
@@ -3763,5 +3971,72 @@ function rowToComputeWatch(row: Record<string, unknown>): ComputeWatchRecord {
     finishedAt: row.finished_at ? String(row.finished_at) : undefined,
     dismissed: Boolean(row.dismissed),
     silent: Boolean(row.silent),
+  };
+}
+
+function rowToGoalSession(row: Record<string, unknown>): GoalSession {
+  let steps: GoalStepItem[] = [];
+  if (typeof row.steps_json === 'string' && row.steps_json.trim()) {
+    try {
+      const parsed = JSON.parse(row.steps_json);
+      if (Array.isArray(parsed)) {
+        steps = parsed
+          .filter((x) => x && typeof x === 'object' && typeof (x as Record<string, unknown>).title === 'string')
+          .map((x) => {
+            const o = x as Record<string, unknown>;
+            const st = String(o.status ?? 'pending');
+            const status: GoalStepItem['status'] =
+              st === 'done' || st === 'in_progress' || st === 'blocked' ? st : 'pending';
+            return { title: String(o.title), status };
+          });
+      }
+    } catch {
+      steps = [];
+    }
+  }
+  const statusRaw = String(row.status ?? 'paused');
+  const status: GoalStatus = [
+    'running',
+    'waiting-compute',
+    'waiting-user',
+    'paused',
+    'completed',
+    'failed',
+    'stopped',
+  ].includes(statusRaw)
+    ? (statusRaw as GoalStatus)
+    : 'paused';
+  const permRaw = String(row.permission ?? 'full-auto');
+  const permission: PermissionTier =
+    permRaw === 'read-only' || permRaw === 'guided' || permRaw === 'full-auto' ? permRaw : 'full-auto';
+  const policyRaw = row.compute_policy ? String(row.compute_policy) : '';
+  const computePolicy: ComputePolicy | undefined =
+    policyRaw === 'local-only' || policyRaw === 'ask' || policyRaw === 'prefer-remote'
+      ? policyRaw
+      : undefined;
+  return {
+    id: String(row.id),
+    workspaceId: String(row.workspace_id),
+    taskId: String(row.task_id),
+    provider: String(row.provider) as ProviderId,
+    model: row.model ? String(row.model) : undefined,
+    effort: row.effort ? (String(row.effort) as ReasoningEffort) : undefined,
+    permission,
+    goalText: String(row.goal_text ?? ''),
+    maxIterations: Math.max(1, Number(row.max_iterations ?? 8)),
+    currentIteration: Math.max(0, Number(row.current_iteration ?? 0)),
+    status,
+    steps,
+    verifyPeerProvider: row.verify_peer_provider ? (String(row.verify_peer_provider) as ProviderId) : undefined,
+    verifyDone: Boolean(row.verify_done),
+    computePolicy,
+    preferredComputeNodeId: row.preferred_compute_node_id ? String(row.preferred_compute_node_id) : undefined,
+    activeRunId: row.active_run_id ? String(row.active_run_id) : undefined,
+    waitingWatchId: row.waiting_watch_id ? String(row.waiting_watch_id) : undefined,
+    consecutiveErrors: Number(row.consecutive_errors ?? 0),
+    lastSummary: row.last_summary ? String(row.last_summary) : undefined,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+    finishedAt: row.finished_at ? String(row.finished_at) : undefined,
   };
 }
