@@ -77,6 +77,10 @@ export interface SideAskInput {
   effort?: ReasoningEffort;
   selectedText: string;
   sourceProvider?: ProviderId;
+  /** Exact main-timeline run ID that the highlighted excerpt came from, so Side-Ask can include surrounding paragraphs. */
+  sourceRunId?: string;
+  /** Whether to inject lightweight read-only context from the main conversation (spec/memory/handoff + source reply + recent turns). Defaults to true. */
+  includeMainContext?: boolean;
   question: string;
   history?: Array<{ role: 'user' | 'assistant'; content: string }>;
 }

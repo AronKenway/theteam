@@ -835,6 +835,109 @@ export class HarnessOrchestrator extends EventEmitter {
   }
 
   /**
+   * Builds a compact, read-only snapshot of the main conversation (project docs +
+   * full surrounding context of the highlighted reply + recent hot turns) for Side-Ask,
+   * without touching the main session state or prompt cache.
+   */
+  private buildSideAskMainContext(
+    taskId: string,
+    selectedText: string,
+    sourceRunId?: string,
+  ): string {
+    const task = this.store.getTask(taskId);
+    if (!task) return '';
+
+    const sections: string[] = [];
+
+    // 1. Project & task docs (spec / memory / handoff)
+    try {
+      const docs = this.store.readTaskDocs(taskId);
+      const docParts: string[] = [];
+      if (docs.spec?.trim()) {
+        docParts.push(`### Task Spec (spec.md)\n${docs.spec.trim().slice(0, 1500)}`);
+      }
+      if (docs.memory?.trim()) {
+        docParts.push(`### Project Memory (memory.md)\n${docs.memory.trim().slice(0, 1500)}`);
+      }
+      if (docs.handoff?.trim()) {
+        docParts.push(`### Latest Handoff (handoff.md)\n${docs.handoff.trim().slice(0, 1500)}`);
+      }
+      if (docParts.length > 0) {
+        sections.push(`<project_docs>\n${docParts.join('\n\n')}\n</project_docs>`);
+      }
+    } catch {
+      // non-fatal
+    }
+
+    // 2. Main conversation source message + recent turns
+    try {
+      const allRuns = this.store.listRuns(taskId);
+      const needle = selectedText.trim().slice(0, 80);
+      const sourceRun =
+        (sourceRunId ? allRuns.find((r) => r.id === sourceRunId) : undefined) ??
+        (needle.length >= 4
+          ? [...allRuns].reverse().find((r) => (r.finalText || '').includes(needle))
+          : undefined);
+
+      if (sourceRun?.finalText?.trim()) {
+        const full = sourceRun.finalText.trim();
+        const maxChars = 4200;
+        let excerpt = full;
+        if (full.length > maxChars) {
+          const hit = needle ? full.indexOf(needle) : -1;
+          if (hit >= 0) {
+            const start = Math.max(0, hit - Math.floor(maxChars * 0.45));
+            const end = Math.min(full.length, start + maxChars);
+            excerpt = `${start > 0 ? '...(前文略)...\n' : ''}${full.slice(start, end)}${end < full.length ? '\n...(后文略)...' : ''}`;
+          } else {
+            excerpt = `${full.slice(0, maxChars)}\n...(后文略)...`;
+          }
+        }
+        const srcLabel = PROVIDER_DISPLAY[sourceRun.provider] ?? sourceRun.provider;
+        const userQ = sourceRun.userMessage?.trim()
+          ? `用户当时提问：${sourceRun.userMessage.trim().slice(0, 500)}\n\n`
+          : '';
+        sections.push(
+          `<source_message provider="${srcLabel}">\n${userQ}${excerpt}\n</source_message>`,
+        );
+      }
+
+      const recentRuns = allRuns
+        .filter((r) => r.id !== sourceRun?.id && (r.userMessage?.trim() || r.finalText?.trim()))
+        .slice(-6);
+      if (recentRuns.length > 0) {
+        const turnBlocks: string[] = [];
+        let budget = 6000;
+        for (const r of recentRuns) {
+          const who = PROVIDER_DISPLAY[r.provider] ?? r.provider;
+          const u = r.userMessage?.trim().slice(0, 500) || '';
+          const a = r.finalText?.trim().slice(0, 1100) || '';
+          const block = [
+            u ? `用户: ${u}` : '',
+            a ? `${who}: ${a}${r.finalText && r.finalText.trim().length > 1100 ? ' ...(略)' : ''}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n');
+          if (!block) continue;
+          if (block.length > budget && turnBlocks.length > 0) break;
+          turnBlocks.push(block);
+          budget -= block.length;
+        }
+        if (turnBlocks.length > 0) {
+          sections.push(
+            `<main_conversation_recent task="${task.title}">\n${turnBlocks.join('\n\n---\n\n')}\n</main_conversation_recent>`,
+          );
+        }
+      }
+    } catch {
+      // non-fatal
+    }
+
+    if (sections.length === 0) return '';
+    return `<main_context>\n${sections.join('\n\n')}\n</main_context>`;
+  }
+
+  /**
    * Ephemeral, completely isolated Side-Ask micro-thread:
    * - Never touches SQLite main timeline, never acquires the main provider lane lock,
    *   never breaks main Prompt Caching, and always uses `--no-session-persistence`.
@@ -852,22 +955,34 @@ export class HarnessOrchestrator extends EventEmitter {
     const adapter = this.adapters.get(input.provider);
     if (!adapter) throw new Error(`Unsupported provider: ${input.provider}`);
 
-    const vpsProfile = ws.vpsProfileId ? this.store.getVpsProfile(ws.vpsProfileId) ?? undefined : undefined;
+    const vpsProfile = ws.vpsProfileId
+      ? this.store.getVpsProfile(ws.vpsProfileId) ?? this.store.listVpsProfiles()[0]
+      : this.store.listVpsProfiles()[0];
     const vpsPassword = vpsProfile ? this.store.getVpsProfilePassword(vpsProfile.id) : null;
     const sourceLabel = input.sourceProvider ? PROVIDER_DISPLAY[input.sourceProvider] : '主对话';
+
+    const includeMainContext = input.includeMainContext !== false;
+    const mainContextBlock =
+      includeMainContext && input.taskId
+        ? this.buildSideAskMainContext(input.taskId, input.selectedText, input.sourceRunId)
+        : '';
 
     const historyBlock =
       input.history && input.history.length > 0
         ? [
             '<side_ask_history>',
-            ...input.history.slice(-8).map((m) => `${m.role === 'user' ? '用户' : '助手'}: ${m.content.slice(0, 2000)}`),
+            ...input.history
+              .slice(-12)
+              .map((m) => `${m.role === 'user' ? '用户' : '助手'}: ${m.content.slice(0, 3500)}`),
             '</side_ask_history>',
           ].join('\n')
         : '';
 
     const prompt = [
       '这是用户在主对话中通过「划词侧边问」发起的轻量追问（不影响主线任务，只读、无痕）。',
-      '请紧扣下方引用片段，直接、简洁、准确地解答用户问题（支持 Markdown 与 LaTeX 公式），不要修改任何文件，不要输出 Handoff 标记。',
+      '【严格要求】不要调用任何外部工具（禁止读写/搜索文件、禁止运行命令、禁止打开浏览器、禁止调用 ask_question 提问工具），不要输出 Handoff 标记。',
+      '所需的主对话上下文、原回复段落与引用片段均已提供在下方，请紧扣主对话语境和引用片段，直接、简洁、准确地用文字解答用户问题（支持 Markdown 与 LaTeX 公式）。',
+      ...(mainContextBlock ? ['', mainContextBlock] : []),
       '',
       `<quoted_excerpt source="${sourceLabel}">`,
       input.selectedText.trim().slice(0, 6000),
@@ -877,8 +992,23 @@ export class HarnessOrchestrator extends EventEmitter {
       `<side_question>\n${input.question.trim()}\n</side_question>`,
     ].join('\n');
 
+    // Guard against retired or heavy orchestrator Gemini models that stall or fail in lightweight Side-Ask
+    let effectiveModel = input.model?.trim() || undefined;
+    if (input.provider === 'gemini-local' && effectiveModel) {
+      if (
+        effectiveModel === 'gemini-4-argon' ||
+        effectiveModel === 'gemini-3.8-flash' ||
+        effectiveModel === 'gpt-oss-120b' ||
+        effectiveModel.startsWith('gemini-pro-orchestrator')
+      ) {
+        effectiveModel = 'gemini-4-neon';
+      }
+    }
+
     const dummyRunId = `side-ask-${randomUUID()}`;
     let streamed = '';
+    let capturedError = '';
+    let notifiedThinking = false;
 
     const result = await adapter.run(
       {
@@ -886,7 +1016,7 @@ export class HarnessOrchestrator extends EventEmitter {
         workspaceId: input.workspaceId,
         taskId: input.taskId || 'side-ask',
         provider: input.provider,
-        model: input.model?.trim() || undefined,
+        model: effectiveModel,
         effort: input.effort || (input.provider === 'codex-local' ? 'medium' : 'low'),
         permission: 'read-only',
         sessionStrategy: 'fresh',
@@ -912,6 +1042,15 @@ export class HarnessOrchestrator extends EventEmitter {
             callbacks.onDelta(ev.delta);
           } else if (ev.type === 'status.updated' && ev.status) {
             callbacks.onStatus?.(ev.status);
+          } else if (ev.type === 'run.started') {
+            callbacks.onStatus?.(`${PROVIDER_DISPLAY[input.provider]} 已连接，正在读取上下文...`);
+          } else if (ev.type === 'thinking.delta' && !notifiedThinking) {
+            notifiedThinking = true;
+            callbacks.onStatus?.(`${PROVIDER_DISPLAY[input.provider]} 正在思考回答...`);
+          } else if (ev.type === 'tool.started') {
+            callbacks.onStatus?.(`${PROVIDER_DISPLAY[input.provider]} 正在检索参考（${ev.toolName}）...`);
+          } else if (ev.type === 'run.error' && ev.message) {
+            capturedError = capturedError ? `${capturedError}\n${ev.message}` : ev.message;
           }
         },
         requestApproval: async () => 'deny',
@@ -922,8 +1061,13 @@ export class HarnessOrchestrator extends EventEmitter {
     if (!streamed && finalText) {
       callbacks.onDelta(finalText);
     }
-    if (result.exitCode !== 0 && !finalText) {
-      throw new Error(`侧边问调用未完成（${PROVIDER_DISPLAY[input.provider]} exit=${result.exitCode}）`);
+    if (!finalText) {
+      const reason =
+        capturedError.trim() ||
+        (result.exitCode !== 0
+          ? `${PROVIDER_DISPLAY[input.provider]} exit=${result.exitCode}`
+          : `${PROVIDER_DISPLAY[input.provider]} 未返回文本内容（请重试或切换其他成员）`);
+      throw new Error(`侧边问调用未完成：${reason}`);
     }
     return { text: finalText };
   }

@@ -1314,7 +1314,9 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache, no-transform',
           Connection: 'keep-alive',
+          'X-Accel-Buffering': 'no',
         });
+        res.flushHeaders?.();
         const ac = new AbortController();
         res.on('close', () => {
           if (!res.writableEnded) ac.abort();
@@ -1324,6 +1326,12 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
             res.write(`data: ${JSON.stringify(payload)}\n\n`);
           }
         };
+        writeSse({ type: 'status', status: '正在准备主对话上下文并连接模型...' });
+        const keepalive = setInterval(() => {
+          if (!res.writableEnded) {
+            res.write(': keepalive\n\n');
+          }
+        }, 10_000);
         try {
           const out = await orchestrator.sideAsk(body, {
             signal: ac.signal,
@@ -1336,6 +1344,7 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
             writeSse({ type: 'error', message: err instanceof Error ? err.message : String(err) });
           }
         } finally {
+          clearInterval(keepalive);
           if (!res.writableEnded) res.end();
         }
         return;

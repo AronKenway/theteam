@@ -114,6 +114,7 @@ const SelectionSideAskTrigger = memo(function SelectionSideAskTrigger({
     y: number;
     text: string;
     sourceProvider?: ProviderId;
+    sourceRunId?: string;
   } | null>(null);
   const [copied, setCopied] = useState(false);
   const pillRef = useRef<HTMLDivElement | null>(null);
@@ -172,12 +173,14 @@ const SelectionSideAskTrigger = memo(function SelectionSideAskTrigger({
           return;
         }
         const srcPid = bubbleEl.getAttribute('data-side-ask-provider') as ProviderId | null;
+        const srcRunId = bubbleEl.getAttribute('data-side-ask-run-id') ?? undefined;
         setCopied(false);
         setPill({
           x: Math.max(96, Math.min(window.innerWidth - 96, rect.left + rect.width / 2)),
           y: Math.max(12, rect.top - 40),
           text,
           sourceProvider: srcPid ?? undefined,
+          sourceRunId: srcRunId,
         });
       }, 15);
     };
@@ -257,6 +260,7 @@ const SelectionSideAskTrigger = memo(function SelectionSideAskTrigger({
           onAsk({
             selectedText: pill.text,
             sourceProvider: pill.sourceProvider,
+            sourceRunId: pill.sourceRunId,
           });
           setPill(null);
         }}
@@ -1034,7 +1038,7 @@ const RunBubbleRow = memo(function RunBubbleRow({
 
             {/* Bubble Text Content (Markdown + KaTeX + Mermaid + Inline Images + Interactive Widgets) */}
             {run.text ? (
-              <div data-side-ask-provider={run.record.provider}>
+              <div data-side-ask-provider={run.record.provider} data-side-ask-run-id={run.record.id}>
                 <RichMarkdown content={run.text} workspaceId={run.record.workspaceId} />
               </div>
             ) : null}
@@ -2971,7 +2975,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
         target={sideAskTarget}
         defaultProvider="gemini-local"
         memberConfigs={memberConfigs}
-        includeCodex={collabMode.startsWith('roundtable')}
+        includeCodex
         onClose={() => setSideAskTarget(null)}
       />
 

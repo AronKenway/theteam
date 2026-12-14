@@ -410,6 +410,152 @@ describe('Multi-Model Collaboration (peer_consult + Roundtable)', () => {
     expect(textOver60k).toContain('已保留前 60000 字符');
     expect(textOver60k).toContain('原全文共 65009 字符');
   });
+
+  it('injects main conversation context into Side-Ask, supports follow-up history, sanitizes retired Gemini models, and surfaces empty/error responses', async () => {
+    const dataDir = makeTempDir('myharness-sideask-data-');
+    const repoDir = makeTempDir('myharness-sideask-repo-');
+    const store = new HarnessStore(dataDir);
+    stores.push(store);
+
+    const ws = store.createWorkspace({ name: 'BRDF', rootPath: repoDir });
+    const task = store.createTask(ws.id, '壁面 BRDF 参数调研');
+    store.writeTaskDocs(task.id, {
+      spec: '目标：基于物理光学复折射率计算壁面菲涅尔反射率 F0 并拟合 BRDF。',
+      memory: 'Inconel 625 在 1000nm 处实测 F0 约 0.151。',
+      handoff: '下一步：核验 SchlickHemi 与精确积分差异。',
+    });
+
+    const seenRequests: Array<{ model?: string; prompt: string }> = [];
+    let mode: 'ok' | 'empty' | 'error' = 'ok';
+
+    const fakeGemini: WorkerAdapter = {
+      id: 'gemini-local',
+      async checkHealth(): Promise<ProviderHealth> {
+        return { provider: 'gemini-local', available: true };
+      },
+      async run(request: RunRequest, ctx: RunExecutionContext): Promise<WorkerRunResult> {
+        seenRequests.push({ model: request.model, prompt: ctx.renderedPrompt });
+        if (mode === 'error') {
+          ctx.emit({
+            type: 'run.error',
+            runId: request.runId,
+            code: 'AGY_ERROR',
+            message: 'Model quota exhausted',
+            recoverable: true,
+            ts: Date.now(),
+          });
+          return { finalText: '', exitCode: 0 };
+        }
+        if (mode === 'empty') {
+          return { finalText: '', exitCode: 0 };
+        }
+        const reply = '这是结合主对话的菲涅尔反射率解释。';
+        ctx.emit({ type: 'text.delta', runId: request.runId, delta: reply, ts: Date.now() });
+        return { finalText: reply, exitCode: 0 };
+      },
+    };
+
+    const fakeClaude: WorkerAdapter = {
+      id: 'claude-vps',
+      async checkHealth(): Promise<ProviderHealth> {
+        return { provider: 'claude-vps', available: true };
+      },
+      async run(request: RunRequest, ctx: RunExecutionContext): Promise<WorkerRunResult> {
+        const reply = '本轮核验结论：4000K 工况下 F0=0.151，F(77)=0.360，SchlickHemi=0.192，与精确积分 Fhemi=0.195 仅差 0.003。';
+        ctx.emit({ type: 'text.delta', runId: request.runId, delta: reply, ts: Date.now() });
+        return { sessionId: 'sid-claude-brdf', finalText: reply, exitCode: 0 };
+      },
+    };
+
+    const orchestrator = new HarnessOrchestrator(store, [fakeClaude, fakeGemini]);
+
+    // Seed one real main-conversation run
+    const mainRun = await orchestrator.startRun({
+      workspaceId: ws.id,
+      taskId: task.id,
+      provider: 'claude-vps',
+      userMessage: '帮我核对 Inconel 625 的菲涅尔积分误差',
+      permission: 'read-only',
+      sessionStrategy: 'fresh',
+      requireStructuredHandoff: false,
+    });
+    await waitUntil(() => store.listRuns(task.id).every((r) => r.status === 'completed'));
+
+    // 1) Side-Ask with default includeMainContext=true + retired/orchestrator Gemini model + follow-up history
+    const out1 = await orchestrator.sideAsk(
+      {
+        workspaceId: ws.id,
+        taskId: task.id,
+        provider: 'gemini-local',
+        model: 'gemini-pro-orchestrator-neon',
+        selectedText: 'F0=0.151',
+        sourceProvider: 'claude-vps',
+        sourceRunId: mainRun.id,
+        question: '为什么和 Fhemi=0.195 差 0.003？',
+        history: [
+          { role: 'user', content: 'F0 是什么？' },
+          { role: 'assistant', content: '垂直入射菲涅尔反射率。' },
+        ],
+      },
+      { signal: new AbortController().signal, onDelta: () => {} },
+    );
+
+    expect(out1.text).toContain('菲涅尔反射率');
+    expect(seenRequests[0].model).toBe('gemini-4-neon');
+    expect(seenRequests[0].prompt).toContain('<main_context>');
+    expect(seenRequests[0].prompt).toContain('Inconel 625');
+    expect(seenRequests[0].prompt).toContain('<source_message');
+    expect(seenRequests[0].prompt).toContain('SchlickHemi=0.192');
+    expect(seenRequests[0].prompt).toContain('<side_ask_history>');
+    expect(seenRequests[0].prompt).toContain('垂直入射菲涅尔反射率');
+    expect(seenRequests[0].prompt).toContain('不要调用任何外部工具');
+    // Zero main-timeline pollution
+    expect(store.listRuns(task.id).length).toBe(1);
+
+    // 2) includeMainContext: false omits <main_context>
+    await orchestrator.sideAsk(
+      {
+        workspaceId: ws.id,
+        taskId: task.id,
+        provider: 'gemini-local',
+        selectedText: 'F0=0.151',
+        includeMainContext: false,
+        question: '仅解释公式',
+      },
+      { signal: new AbortController().signal, onDelta: () => {} },
+    );
+    expect(seenRequests[1].prompt).not.toContain('<main_context>');
+
+    // 3) Adapter run.error with exit=0 throws the captured error instead of returning empty text
+    mode = 'error';
+    await expect(
+      orchestrator.sideAsk(
+        {
+          workspaceId: ws.id,
+          taskId: task.id,
+          provider: 'gemini-local',
+          selectedText: 'F0=0.151',
+          question: '继续问',
+        },
+        { signal: new AbortController().signal, onDelta: () => {} },
+      ),
+    ).rejects.toThrow(/Model quota exhausted/);
+
+    // 4) Silent empty response with exit=0 throws actionable error instead of hanging UI spinner
+    mode = 'empty';
+    await expect(
+      orchestrator.sideAsk(
+        {
+          workspaceId: ws.id,
+          taskId: task.id,
+          provider: 'gemini-local',
+          selectedText: 'F0=0.151',
+          question: '继续问',
+        },
+        { signal: new AbortController().signal, onDelta: () => {} },
+      ),
+    ).rejects.toThrow(/未返回文本内容/);
+  });
 });
 
 async function waitUntil(pred: () => boolean, timeoutMs = 5000): Promise<void> {
