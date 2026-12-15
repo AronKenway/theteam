@@ -113,8 +113,42 @@ export function describeToolAction(tool: ToolActionInput): string {
   if (low === 'peer_dispatch') {
     return `正在派发任务给 ${formatPeerDisplay(peerVal)}...`;
   }
-  if (low === 'peer_run_status') {
-    return '正在查看协作者执行进度...';
+  if (low === 'peer_run_status' || low === 'peer_dispatch_status') {
+    return '正在查看派发任务进度...';
+  }
+  if (low === 'peer_dispatch_cancel') {
+    return '正在撤回已派发子任务...';
+  }
+  if (low === 'literature_search') {
+    return queryVal ? `正在检索学术文献：${truncateText(queryVal, 34)}` : '正在检索官方学术文献库...';
+  }
+  if (low === 'literature_resolve_doi') {
+    const doiVal = extractSummaryField(sum, ['doi']);
+    return doiVal ? `正在核查 DOI：${truncateText(doiVal, 36)}` : '正在核查 DOI 与引文元数据...';
+  }
+  if (low === 'literature_fetch_oa') {
+    const doiVal = extractSummaryField(sum, ['doi', 'arxivId']);
+    return doiVal ? `正在拉取全文：${truncateText(doiVal, 36)}` : '正在拉取开放获取/订阅全文...';
+  }
+  if (
+    low === 'agent' ||
+    low === 'task' ||
+    low === 'invoke_subagent' ||
+    low === 'define_subagent' ||
+    low === 'run_workflow' ||
+    low === 'spawn_agent' ||
+    low === 'send_input' ||
+    low === 'wait_agent' ||
+    low === 'collab_agent' ||
+    low === 'collab_agent_tool_call' ||
+    low === 'collabagenttoolcall' ||
+    low === 'subagent'
+  ) {
+    const roleVal = extractSummaryField(sum, ['Role', 'role', 'description', 'Description', 'subagent_type', 'prompt']);
+    if (low === 'run_workflow') {
+      return roleVal ? `正在运行并行工作流：${truncateText(roleVal, 34)}` : '正在运行内部并行工作流...';
+    }
+    return roleVal ? `正在运行子代理：${truncateText(roleVal, 36)}` : '正在运行内部子代理...';
   }
   if (low === 'websearch' || low === 'search_web' || low === 'web_search') {
     return queryVal ? `正在联网搜索：${truncateText(queryVal, 38)}` : '正在联网搜索...';

@@ -32,6 +32,12 @@ import type {
   LabNotebookDocument,
   LabNotebookEntry,
   LabNotebookExportResult,
+  LiteratureConfig,
+  LiteratureFetchResult,
+  LiteratureProviderId,
+  LiteratureResolveDoiResult,
+  LiteratureSearchResult,
+  LiteratureTestProviderStatus,
   ProviderId,
   RemoteAccessConfig,
   RemoteAccessStatus,
@@ -46,6 +52,7 @@ import type {
   RewindPreviewResult,
   RewindTaskResult,
   SaveLabEntryInput,
+  SaveLiteratureConfigInput,
   UpdateResearchNodeInput,
   ImportVpsSessionInput,
   ImportVpsSessionResult,
@@ -197,6 +204,68 @@ export async function revealInExplorer(targetPath: string): Promise<void> {
     console.error('reveal_in_explorer failed:', err);
   }
   await copyTextToClipboard(targetPath);
+}
+
+/**
+ * Copies a local file object (Windows CF_HDROP / macOS POSIX file / Linux text/uri-list)
+ * directly to the OS clipboard so the user can Ctrl+V paste the actual file into Explorer,
+ * Desktop, WeChat, PowerPoint, Word, etc.
+ */
+export async function copyFileToClipboard(targetPath: string): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const win = window as unknown as { __TAURI_INTERNALS__?: unknown };
+    if (win.__TAURI_INTERNALS__) {
+      const { invoke } = await import('@tauri-apps/api/core');
+      await invoke('copy_file_to_clipboard', { targetPath });
+      return { ok: true };
+    }
+    return { ok: false, error: '当前处于浏览器访问模式，请使用桌面端复制文件对象' };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error('copy_file_to_clipboard failed:', err);
+    return { ok: false, error: msg };
+  }
+}
+
+/**
+ * Copies an image artifact's decoded PNG pixels to the clipboard so it can be pasted
+ * inline into rich editors, Notion, browsers, PowerPoint, etc.
+ */
+export async function copyArtifactImageToClipboard(
+  workspaceId: string,
+  artifactId: string,
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    if (!navigator.clipboard?.write || typeof ClipboardItem === 'undefined') {
+      return { ok: false, error: '当前环境不支持写入图片剪贴板' };
+    }
+    const url = await daemonApi.artifactRawUrl(workspaceId, artifactId);
+    const res = await fetch(url);
+    if (!res.ok) {
+      return { ok: false, error: `读取图片失败 (HTTP ${res.status})` };
+    }
+    const blob = await res.blob();
+    let pngBlob: Blob = blob;
+    if (blob.type !== 'image/png') {
+      const bmp = await createImageBitmap(blob);
+      const canvas = document.createElement('canvas');
+      canvas.width = bmp.width;
+      canvas.height = bmp.height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('无法初始化画布');
+      ctx.drawImage(bmp, 0, 0);
+      bmp.close();
+      pngBlob = await new Promise<Blob>((resolve, reject) => {
+        canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('PNG 转换失败'))), 'image/png');
+      });
+    }
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
+    return { ok: true };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error('copyArtifactImageToClipboard failed:', err);
+    return { ok: false, error: msg };
+  }
 }
 
 export async function copyTextToClipboard(text: string): Promise<boolean> {
@@ -1250,6 +1319,47 @@ export const daemonApi = {
     apiFetch<{ ok: boolean; goal: GoalSession | null }>(`/api/goals/${encodeURIComponent(goalId)}/stop`, {
       method: 'POST',
       body: JSON.stringify({}),
+    }),
+
+  // Literature Search Enhancement (文献检索增强)
+  getLiteratureConfig: () => apiFetch<{ config: LiteratureConfig }>('/api/literature/config'),
+  saveLiteratureConfig: (input: SaveLiteratureConfigInput) =>
+    apiFetch<{ config: LiteratureConfig }>('/api/literature/config', {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    }),
+  testLiteratureConnections: () =>
+    apiFetch<{ results: LiteratureTestProviderStatus[] }>('/api/literature/test', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  searchLiterature: (input: {
+    query: string;
+    limit?: number;
+    yearFrom?: number;
+    yearTo?: number;
+    providers?: LiteratureProviderId[];
+    openAccessOnly?: boolean;
+  }) =>
+    apiFetch<LiteratureSearchResult>('/api/literature/search', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  resolveLiteratureDoi: (doi: string) =>
+    apiFetch<LiteratureResolveDoiResult>('/api/literature/resolve-doi', {
+      method: 'POST',
+      body: JSON.stringify({ doi }),
+    }),
+  fetchLiteratureFullText: (input: {
+    workspaceId: string;
+    doi?: string;
+    arxivId?: string;
+    subdir?: string;
+    filename?: string;
+  }) =>
+    apiFetch<LiteratureFetchResult>('/api/literature/fetch', {
+      method: 'POST',
+      body: JSON.stringify(input),
     }),
 };
 

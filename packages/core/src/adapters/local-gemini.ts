@@ -5,6 +5,7 @@ import type { NormalizedEvent, ProviderHealth, RunRequest } from '@theteam/share
 import { buildEnrichedCliEnv, detectAntigravityDesktopInstalled, killProcessTree, probeCliVersion, resolveCliBinary, spawnCli } from '../process-utils.js';
 import { readAgyLocalQuota } from '../runtime/quota-reader.js';
 import { JsonLineParser } from './jsonl-parser.js';
+import { separatorBeforeNewTextSegment } from './text-segment.js';
 import type { RunExecutionContext, WorkerAdapter, WorkerRunResult } from './types.js';
 
 const execFileAsync = promisify(execFile);
@@ -14,6 +15,10 @@ export interface GeminiStreamState {
   finalText: string;
   hadStructuredError: boolean;
   toolStartedAt: Map<string, number>;
+  lastTextStepId?: string;
+  needParagraphBreak?: boolean;
+  lastThinkingStepId?: string;
+  thinkingEndedWithNewline?: boolean;
   inputTokens?: number;
   outputTokens?: number;
   cachedTokens?: number;
@@ -181,12 +186,28 @@ export function normalizeGeminiEvent(
               ? step.thought_delta
               : '';
         if (thinkingDelta) {
-          emit({ type: 'thinking.delta', runId, delta: thinkingDelta, ts: now });
+          const thinkSep =
+            state.lastThinkingStepId !== undefined &&
+            state.lastThinkingStepId !== stepIdx &&
+            !state.thinkingEndedWithNewline &&
+            !thinkingDelta.startsWith('\n')
+              ? '\n\n'
+              : '';
+          state.lastThinkingStepId = stepIdx;
+          state.thinkingEndedWithNewline = thinkingDelta.endsWith('\n');
+          emit({ type: 'thinking.delta', runId, delta: `${thinkSep}${thinkingDelta}`, ts: now });
         }
         const delta = typeof step.text_delta === 'string' ? step.text_delta : '';
         if (delta) {
-          state.finalText += delta;
-          emit({ type: 'text.delta', runId, delta, ts: now });
+          const isNewSegment =
+            state.needParagraphBreak === true ||
+            (state.lastTextStepId !== undefined && state.lastTextStepId !== stepIdx);
+          const sep = isNewSegment ? separatorBeforeNewTextSegment(state.finalText, delta) : '';
+          const chunk = `${sep}${delta}`;
+          state.lastTextStepId = stepIdx;
+          state.needParagraphBreak = false;
+          state.finalText += chunk;
+          emit({ type: 'text.delta', runId, delta: chunk, ts: now });
         }
         // Capture true single-step context window occupancy from each completed agent_response step
         if (step.usage && typeof step.usage === 'object') {
@@ -203,6 +224,9 @@ export function normalizeGeminiEvent(
       }
 
       if (stepType.includes('thought') || stepType.includes('thinking')) {
+        if (state.finalText.length > 0) {
+          state.needParagraphBreak = true;
+        }
         const thoughtText =
           typeof step.text_delta === 'string'
             ? step.text_delta
@@ -212,12 +236,24 @@ export function normalizeGeminiEvent(
                 ? step.thought
                 : '';
         if (thoughtText) {
-          emit({ type: 'thinking.delta', runId, delta: thoughtText, ts: now });
+          const thinkSep =
+            state.lastThinkingStepId !== undefined &&
+            state.lastThinkingStepId !== stepIdx &&
+            !state.thinkingEndedWithNewline &&
+            !thoughtText.startsWith('\n')
+              ? '\n\n'
+              : '';
+          state.lastThinkingStepId = stepIdx;
+          state.thinkingEndedWithNewline = thoughtText.endsWith('\n');
+          emit({ type: 'thinking.delta', runId, delta: `${thinkSep}${thoughtText}`, ts: now });
         }
         return;
       }
 
       if (stepType === 'tool') {
+        if (state.finalText.length > 0) {
+          state.needParagraphBreak = true;
+        }
         const callId = `agy-step-${stepIdx}`;
         const toolInfo = (step.tool_info ?? {}) as Record<string, unknown>;
         const toolName = String(step.tool_name ?? toolInfo.name ?? 'tool');
@@ -329,21 +365,32 @@ export function normalizeGeminiEvent(
     if (!content) return;
 
     if (raw.delta === true) {
-      state.finalText += content;
-      emit({ type: 'text.delta', runId, delta: content, ts: now });
+      const sep = state.needParagraphBreak ? separatorBeforeNewTextSegment(state.finalText, content) : '';
+      const chunk = `${sep}${content}`;
+      state.needParagraphBreak = false;
+      state.finalText += chunk;
+      emit({ type: 'text.delta', runId, delta: chunk, ts: now });
     } else if (!state.finalText.endsWith(content)) {
-      const delta = content.startsWith(state.finalText)
-        ? content.slice(state.finalText.length)
-        : content;
+      const isPrefixExtension = content.startsWith(state.finalText);
+      const delta = isPrefixExtension ? content.slice(state.finalText.length) : content;
       if (delta) {
-        state.finalText += delta;
-        emit({ type: 'text.delta', runId, delta, ts: now });
+        const sep =
+          !isPrefixExtension && (state.needParagraphBreak || state.finalText.length > 0)
+            ? separatorBeforeNewTextSegment(state.finalText, delta)
+            : '';
+        const chunk = `${sep}${delta}`;
+        state.needParagraphBreak = false;
+        state.finalText += chunk;
+        emit({ type: 'text.delta', runId, delta: chunk, ts: now });
       }
     }
     return;
   }
 
   if (type === 'thought' || type === 'thinking') {
+    if (state.finalText.length > 0) {
+      state.needParagraphBreak = true;
+    }
     const content = typeof raw.content === 'string' ? raw.content : typeof raw.text === 'string' ? raw.text : '';
     if (content) {
       emit({ type: 'thinking.delta', runId, delta: content, ts: now });
@@ -352,6 +399,9 @@ export function normalizeGeminiEvent(
   }
 
   if (type === 'tool_use') {
+    if (state.finalText.length > 0) {
+      state.needParagraphBreak = true;
+    }
     const callId = String(raw.tool_id ?? raw.id ?? `tool-${now}`);
     const toolName = String(raw.tool_name ?? raw.name ?? 'tool');
     state.toolStartedAt.set(callId, now);

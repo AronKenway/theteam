@@ -4,6 +4,7 @@ import {
   Check,
   Copy,
   ExternalLink,
+  Files,
   FileSpreadsheet,
   FileText,
   Film,
@@ -15,7 +16,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import type { ArtifactItem, WorkspaceConfig } from '@theteam/shared';
-import { copyTextToClipboard, daemonApi, openExternalPath, revealInExplorer } from '../lib/api';
+import { copyFileToClipboard, copyTextToClipboard, daemonApi, openExternalPath, revealInExplorer } from '../lib/api';
 import { ArtifactContextMenu, type ArtifactMenuState } from './ArtifactContextMenu';
 import { ImageLightbox } from './ImageLightbox';
 import { RichMarkdown } from './RichMarkdown';
@@ -189,7 +190,7 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
                     e.stopPropagation();
                     setContextMenu({ x: e.clientX, y: e.clientY, artifact: art });
                   }}
-                  title={`${art.localPath}\n右键：默认软件打开 / 打开所在文件夹 / 复制路径`}
+                  title={`${art.localPath}\n右键：复制文件 / 默认打开 / 打开所在文件夹 / 复制路径`}
                   className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition ${
                     active
                       ? 'border-[var(--accent)] bg-[var(--accent-soft)] font-medium text-[var(--text-primary)]'
@@ -243,6 +244,22 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
                 </span>
               </div>
               <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const res = await copyFileToClipboard(selectedArtifact.localPath);
+                    if (res.ok) {
+                      showCopyToast(`已复制文件「${selectedArtifact.title}」，可直接 Ctrl+V 粘贴`);
+                    } else {
+                      showCopyToast(res.error || '复制文件失败');
+                    }
+                  }}
+                  title="复制文件到剪贴板（可直接 Ctrl+V 粘贴到微信 / 桌面 / PPT / 文件夹）"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-1 text-[11px] font-medium text-emerald-400 hover:bg-emerald-500/20"
+                >
+                  <Files className="h-3 w-3" />
+                  复制文件
+                </button>
                 <button
                   type="button"
                   onClick={async () => {

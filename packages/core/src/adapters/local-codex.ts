@@ -4,6 +4,7 @@ import { computeCodexDisabledMcpNames, readCodexConfigMcpNames } from '../runtim
 import { readCodexLastContextTokens, readCodexLocalQuota } from '../runtime/quota-reader.js';
 import { sharedCodexAppServer } from './codex-app-server.js';
 import { JsonLineParser } from './jsonl-parser.js';
+import { separatorBeforeNewTextSegment } from './text-segment.js';
 import type { RunExecutionContext, WorkerAdapter, WorkerRunResult } from './types.js';
 
 export interface CodexStreamState {
@@ -12,6 +13,8 @@ export interface CodexStreamState {
   hadStructuredError: boolean;
   streamedByItem: Map<string, string>;
   toolStartedAt: Map<string, number>;
+  lastTextItemId?: string;
+  needParagraphBreak?: boolean;
   inputTokens?: number;
   outputTokens?: number;
   cachedTokens?: number;
@@ -58,7 +61,8 @@ export function buildCodexArgs(
     if (request.permission === 'full-auto') {
       args.push('-c', 'approval_policy="never"');
     }
-    args.push(...mcpDisableArgs);
+    args.push('-c', 'features.multi_agent_v2=true');
+  args.push(...mcpDisableArgs);
     for (const img of imagePaths) {
       args.push('-i', img);
     }
@@ -84,6 +88,7 @@ export function buildCodexArgs(
   if (request.effort) {
     args.push('-c', `model_reasoning_effort="${request.effort}"`);
   }
+  args.push('-c', 'features.multi_agent_v2=true');
   args.push(...mcpDisableArgs);
   for (const img of imagePaths) {
     args.push('-i', img);
@@ -138,15 +143,25 @@ export function normalizeCodexEvent(
         const prev = state.streamedByItem.get(itemId) ?? '';
         const delta = fullText.startsWith(prev) ? fullText.slice(prev.length) : fullText;
         if (delta) {
+          const isNewSegment =
+            state.needParagraphBreak === true ||
+            (state.lastTextItemId !== undefined && state.lastTextItemId !== itemId);
+          const sep = isNewSegment ? separatorBeforeNewTextSegment(state.finalText, delta) : '';
+          const chunk = `${sep}${delta}`;
           state.streamedByItem.set(itemId, fullText);
-          state.finalText += delta;
-          emit({ type: 'text.delta', runId, delta, ts: now });
+          state.lastTextItemId = itemId;
+          state.needParagraphBreak = false;
+          state.finalText += chunk;
+          emit({ type: 'text.delta', runId, delta: chunk, ts: now });
         }
       }
       return;
     }
 
     if (itemType === 'reasoning') {
+      if (state.finalText.length > 0) {
+        state.needParagraphBreak = true;
+      }
       const text = extractCodexText(item);
       if (text) {
         const prev = state.streamedByItem.get(itemId) ?? '';
@@ -163,21 +178,29 @@ export function normalizeCodexEvent(
       itemType === 'command_execution' ||
       itemType === 'file_change' ||
       itemType === 'mcp_tool_call' ||
-      itemType === 'web_search'
+      itemType === 'web_search' ||
+      itemType === 'collab_agent_tool_call'
     ) {
       const toolName =
         itemType === 'command_execution'
           ? 'shell'
           : itemType === 'mcp_tool_call'
             ? String(item.tool ?? item.name ?? 'mcp_tool')
-            : itemType;
+            : itemType === 'collab_agent_tool_call'
+              ? String(item.tool ?? 'spawn_agent')
+              : itemType;
 
       if (type === 'item.started') {
+        if (state.finalText.length > 0) {
+          state.needParagraphBreak = true;
+        }
         state.toolStartedAt.set(itemId, now);
         const inputSummary =
           typeof item.command === 'string'
             ? item.command
-            : JSON.stringify(item.arguments ?? item.changes ?? item.query ?? '').slice(0, 240);
+            : typeof item.prompt === 'string'
+              ? JSON.stringify({ prompt: item.prompt.slice(0, 180) })
+              : JSON.stringify(item.arguments ?? item.changes ?? item.query ?? '').slice(0, 240);
         emit({
           type: 'tool.started',
           runId,
@@ -194,7 +217,7 @@ export function normalizeCodexEvent(
             ? item.aggregated_output
             : typeof item.output === 'string'
               ? item.output
-              : JSON.stringify(item.result ?? item.changes ?? '').slice(0, 400);
+              : JSON.stringify(item.result ?? item.agents_states ?? item.changes ?? '').slice(0, 400);
         emit({
           type: 'tool.finished',
           runId,

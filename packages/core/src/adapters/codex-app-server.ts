@@ -8,6 +8,7 @@ import type {
   RunRequest,
 } from '@theteam/shared';
 import { buildEnrichedCliEnv, killProcessTree, resolveCliBinary } from '../process-utils.js';
+import { separatorBeforeNewTextSegment } from './text-segment.js';
 import type { RunExecutionContext, WorkerRunResult } from './types.js';
 
 interface RpcPending {
@@ -23,6 +24,8 @@ interface ActiveTurnHandler {
   finalText: string;
   streamedByItem: Map<string, string>;
   toolStartedAt: Map<string, number>;
+  lastTextItemId?: string;
+  needParagraphBreak?: boolean;
   hadStructuredError: boolean;
   consecutiveRetries: number;
   inputTokens?: number;
@@ -267,7 +270,8 @@ export class CodexAppServerClient {
     this.loadedThreads.clear();
     this.stdoutBuf = '';
 
-    const disableArgs: string[] = [];
+    const featureArgs = ['-c', 'features.multi_agent_v2=true'];
+    const disableArgs: string[] = [...featureArgs];
     for (const name of disabledMcpNames) {
       if (/^[A-Za-z0-9_-]+$/.test(name)) {
         disableArgs.push('-c', `mcp_servers.${name}.enabled=false`);
@@ -511,9 +515,16 @@ export class CodexAppServerClient {
       const itemId = String(params.itemId ?? 'msg');
       if (delta) {
         active.consecutiveRetries = 0;
+        const isNewSegment =
+          active.needParagraphBreak === true ||
+          (active.lastTextItemId !== undefined && active.lastTextItemId !== itemId);
+        const sep = isNewSegment ? separatorBeforeNewTextSegment(active.finalText, delta) : '';
+        const chunk = `${sep}${delta}`;
         active.streamedByItem.set(itemId, (active.streamedByItem.get(itemId) ?? '') + delta);
-        active.finalText += delta;
-        emit({ type: 'text.delta', runId: active.runId, delta, ts: now });
+        active.lastTextItemId = itemId;
+        active.needParagraphBreak = false;
+        active.finalText += chunk;
+        emit({ type: 'text.delta', runId: active.runId, delta: chunk, ts: now });
       }
       return;
     }
@@ -521,6 +532,9 @@ export class CodexAppServerClient {
     if (method === 'item/reasoning/summaryTextDelta' || method === 'item/reasoning/textDelta') {
       const delta = typeof params.delta === 'string' ? params.delta : '';
       if (delta) {
+        if (active.finalText.length > 0) {
+          active.needParagraphBreak = true;
+        }
         emit({ type: 'thinking.delta', runId: active.runId, delta, ts: now });
       }
       return;
@@ -543,20 +557,37 @@ export class CodexAppServerClient {
           const prev = active.streamedByItem.get(itemId) ?? '';
           const tail = fullText.startsWith(prev) ? fullText.slice(prev.length) : prev ? '' : fullText;
           if (tail) {
+            const isNewSegment =
+              active.needParagraphBreak === true ||
+              (active.lastTextItemId !== undefined && active.lastTextItemId !== itemId);
+            const sep = isNewSegment ? separatorBeforeNewTextSegment(active.finalText, tail) : '';
+            const chunk = `${sep}${tail}`;
             active.streamedByItem.set(itemId, fullText);
-            active.finalText += tail;
-            emit({ type: 'text.delta', runId: active.runId, delta: tail, ts: now });
+            active.lastTextItemId = itemId;
+            active.needParagraphBreak = false;
+            active.finalText += chunk;
+            emit({ type: 'text.delta', runId: active.runId, delta: chunk, ts: now });
           }
         }
         return;
       }
 
+      const isCollabSubagent =
+        itemType === 'collabAgentToolCall' ||
+        itemType === 'collab_agent_tool_call' ||
+        itemType === 'subagentToolCall' ||
+        itemType === 'spawnAgent';
+
       if (
         itemType === 'commandExecution' ||
         itemType === 'fileChange' ||
         itemType === 'mcpToolCall' ||
-        itemType === 'webSearch'
+        itemType === 'webSearch' ||
+        isCollabSubagent
       ) {
+        if (method === 'item/started' && active.finalText.length > 0) {
+          active.needParagraphBreak = true;
+        }
         const toolName =
           itemType === 'commandExecution'
             ? 'shell'
@@ -564,7 +595,9 @@ export class CodexAppServerClient {
               ? String(item.tool ?? item.server ?? 'mcp_tool')
               : itemType === 'fileChange'
                 ? 'file_change'
-                : 'web_search';
+                : isCollabSubagent
+                  ? String(item.tool ?? 'spawn_agent')
+                  : 'web_search';
 
         if (method === 'item/started') {
           active.toolStartedAt.set(itemId, now);
@@ -573,7 +606,9 @@ export class CodexAppServerClient {
               ? item.command
               : typeof item.query === 'string'
                 ? item.query
-                : JSON.stringify(item.arguments ?? item.changes ?? '').slice(0, 240);
+                : typeof item.prompt === 'string'
+                  ? JSON.stringify({ prompt: item.prompt.slice(0, 180) })
+                  : JSON.stringify(item.arguments ?? item.changes ?? item.agentsStates ?? '').slice(0, 240);
           emit({
             type: 'tool.started',
             runId: active.runId,
@@ -588,7 +623,7 @@ export class CodexAppServerClient {
           const out =
             typeof item.aggregatedOutput === 'string'
               ? item.aggregatedOutput
-              : JSON.stringify(item.result ?? item.changes ?? item.error ?? '').slice(0, 400);
+              : JSON.stringify(item.result ?? item.agentsStates ?? item.changes ?? item.error ?? '').slice(0, 400);
           emit({
             type: 'tool.finished',
             runId: active.runId,

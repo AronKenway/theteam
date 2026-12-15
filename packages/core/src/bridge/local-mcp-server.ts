@@ -14,7 +14,14 @@ import type {
   PermissionTier,
   ProviderId,
 } from '@theteam/shared';
-import type { ComputeToolBridge, PeerConsultHandler, PeerDispatchHandler, PeerRunStatusHandler } from '../adapters/types.js';
+import type {
+  ComputeToolBridge,
+  LiteratureToolBridge,
+  PeerConsultHandler,
+  PeerDispatchCancelHandler,
+  PeerDispatchHandler,
+  PeerRunStatusHandler,
+} from '../adapters/types.js';
 import { killProcessTree } from '../process-utils.js';
 import { inspectVideoWithFrames, isVideoFilePath } from './video-frames.js';
 import { extractDocumentTextAsync, isExtractableDocumentPath } from '../runtime/document-extractor.js';
@@ -30,6 +37,16 @@ const WRITE_OR_EXEC_SHELL_RE =
 
 const HIGH_RISK_SHELL_RE =
   /(?:^|[;&|]\s*)format(?:\.com)?\s+[a-z]:|\b(rm\s+-rf|del\s+\/s|rmdir\s+\/s|shutdown\b|reboot\b|reg\s+delete|powershell.*-enc|curl\s+.*\|\s*(sh|bash)|iwr\s+.*\|\s*iex)\b/i;
+
+const DETACHED_LAUNCH_HINT_RE =
+  /\b(Win32_Process|Invoke-CimMethod|Invoke-WmiMethod|Start-Process|schtasks)\b/i;
+
+const NO_HOSTNAME_REDACT_TOOLS = new Set([
+  'workspace_tree',
+  'workspace_write',
+  'workspace_edit',
+  'workspace_git_status',
+]);
 
 export interface McpBridgeContext {
   runId: string;
@@ -50,8 +67,10 @@ export interface McpBridgeContext {
   maxPeerConsults?: number;
   dispatchPeer?: PeerDispatchHandler;
   getPeerRunStatus?: PeerRunStatusHandler;
+  cancelPeerDispatch?: PeerDispatchCancelHandler;
   maxPeerDispatches?: number;
   computeBridge?: ComputeToolBridge;
+  literatureBridge?: LiteratureToolBridge;
   abortSignal?: AbortSignal;
   onFileTouched?: (hostPath: string) => void;
 }
@@ -176,7 +195,8 @@ const ALL_TOOLS: McpToolDef[] = [
   },
   {
     name: 'workspace_edit',
-    description: 'Replace an exact substring inside a file under /workspace.',
+    description:
+      'Replace an exact substring inside a file under /workspace. By default requires oldText to appear uniquely once (set replaceAll: true to replace every match). Literal replacement safe for $ / regex patterns.',
     readOnly: false,
     inputSchema: {
       type: 'object',
@@ -184,6 +204,11 @@ const ALL_TOOLS: McpToolDef[] = [
         path: { type: 'string' },
         oldText: { type: 'string' },
         newText: { type: 'string' },
+        replaceAll: {
+          type: 'boolean',
+          default: false,
+          description: 'When true, replaces every occurrence of oldText instead of requiring a unique single match.',
+        },
       },
       required: ['path', 'oldText', 'newText'],
     },
@@ -268,6 +293,20 @@ const ALL_TOOLS: McpToolDef[] = [
       type: 'object',
       properties: {
         runId: { type: 'string', description: 'runId returned by peer_dispatch.' },
+      },
+      required: ['runId'],
+    },
+  },
+  {
+    name: 'peer_dispatch_cancel',
+    description:
+      'Cancel a still-running sub-run that YOU yourself dispatched earlier in this turn via peer_dispatch (e.g. if the plan changed or you found a bug in the work order). Strictly scoped: cannot cancel user-initiated runs or unrelated teammates. Always pass a brief reason shown in the timeline.',
+    readOnly: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        runId: { type: 'string', description: 'runId returned by your own peer_dispatch call in this turn.' },
+        reason: { type: 'string', description: 'Brief explanation for why this dispatched sub-run is being cancelled.' },
       },
       required: ['runId'],
     },
@@ -557,6 +596,59 @@ const ALL_TOOLS: McpToolDef[] = [
       required: ['remotePath'],
     },
   },
+  {
+    name: 'literature_search',
+    description:
+      'Search real academic papers across official open & configured publisher APIs (OpenAlex, Crossref, arXiv, plus Semantic Scholar / Elsevier ScienceDirect / Springer Nature / IEEE Xplore when API keys are configured). Returns verified titles, authors, years, venues, DOIs, abstracts, citation counts, and OA PDF URLs.',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Academic search query (keywords, title, author, topic).' },
+        limit: { type: 'integer', minimum: 1, maximum: 25, default: 10 },
+        yearFrom: { type: 'integer', description: 'Optional earliest publication year filter (e.g. 2020).' },
+        yearTo: { type: 'integer', description: 'Optional latest publication year filter.' },
+        providers: {
+          type: 'array',
+          items: {
+            type: 'string',
+            enum: ['openalex', 'crossref', 'semantic-scholar', 'arxiv', 'elsevier', 'springer', 'ieee'],
+          },
+          description: 'Optional subset of official engines to query (omit to auto-query all active engines).',
+        },
+        openAccessOnly: { type: 'boolean', default: false },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'literature_resolve_doi',
+    description:
+      'Verify a DOI authoritatively via Crossref + OpenAlex + Unpaywall, returning exact bibliographic metadata, ready-to-use BibTeX, OA PDF link, and full-text API eligibility (arXiv / OA PDF / Elsevier campus subscription / Springer OA).',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        doi: { type: 'string', description: 'DOI string or https://doi.org/... URL to verify.' },
+      },
+      required: ['doi'],
+    },
+  },
+  {
+    name: 'literature_fetch_oa',
+    description:
+      'Download legal Open Access PDF (arXiv / Unpaywall / OpenAlex) OR official subscribed full-text via configured publisher API (Elsevier ScienceDirect / Springer Nature OA) directly into /workspace/literature/ so you can inspect the full paper with workspace_read.',
+    readOnly: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        doi: { type: 'string', description: 'Paper DOI (e.g. 10.1016/j.combustflame.2020.04.018).' },
+        arxivId: { type: 'string', description: 'Optional arXiv ID (e.g. 2305.12345).' },
+        subdir: { type: 'string', description: 'Optional workspace subdirectory (defaults to configured literature folder).' },
+        filename: { type: 'string', description: 'Optional base filename without extension.' },
+      },
+    },
+  },
 ];
 
 /**
@@ -592,7 +684,7 @@ export class LocalMcpBridgeHandler {
    */
   dispose(): void {
     for (const child of this.activeShellChildren) {
-      killProcessTree(child);
+      killProcessTree(child, `local-mcp:dispose:${this.ctx.runId}`);
     }
     this.activeShellChildren.clear();
   }
@@ -603,7 +695,14 @@ export class LocalMcpBridgeHandler {
       tools = tools.filter((t) => t.name !== 'peer_consult');
     }
     if (!this.ctx.dispatchPeer || !this.ctx.getPeerRunStatus) {
-      tools = tools.filter((t) => t.name !== 'peer_dispatch' && t.name !== 'peer_dispatch_status');
+      tools = tools.filter(
+        (t) =>
+          t.name !== 'peer_dispatch' &&
+          t.name !== 'peer_dispatch_status' &&
+          t.name !== 'peer_dispatch_cancel',
+      );
+    } else if (!this.ctx.cancelPeerDispatch) {
+      tools = tools.filter((t) => t.name !== 'peer_dispatch_cancel');
     }
     if (!this.ctx.askUserQuestion) {
       tools = tools.filter((t) => t.name !== 'ask_user_question');
@@ -612,6 +711,9 @@ export class LocalMcpBridgeHandler {
       tools = tools.filter((t) => !t.name.startsWith('compute_'));
     } else if (!this.ctx.computeBridge.nasList) {
       tools = tools.filter((t) => !t.name.startsWith('compute_nas_'));
+    }
+    if (!this.ctx.literatureBridge) {
+      tools = tools.filter((t) => !t.name.startsWith('literature_'));
     }
     return tools;
   }
@@ -825,6 +927,9 @@ export class LocalMcpBridgeHandler {
         case 'peer_dispatch_status':
           result = this.toolPeerDispatchStatus(args);
           break;
+        case 'peer_dispatch_cancel':
+          result = await this.toolPeerDispatchCancel(args);
+          break;
         case 'ask_user_question':
           result = await this.toolAskUserQuestion(args);
           break;
@@ -917,11 +1022,39 @@ export class LocalMcpBridgeHandler {
             destDir: typeof args.destDir === 'string' && args.destDir.trim() ? args.destDir.trim() : undefined,
           });
           break;
+        case 'literature_search':
+          if (!this.ctx.literatureBridge) throw new Error('Literature search enhancement is disabled in Settings.');
+          result = await this.ctx.literatureBridge.search({
+            query: String(args.query ?? ''),
+            limit: typeof args.limit === 'number' ? args.limit : undefined,
+            yearFrom: typeof args.yearFrom === 'number' ? args.yearFrom : undefined,
+            yearTo: typeof args.yearTo === 'number' ? args.yearTo : undefined,
+            providers: Array.isArray(args.providers) ? args.providers.map((x) => String(x)) : undefined,
+            openAccessOnly: Boolean(args.openAccessOnly),
+          });
+          break;
+        case 'literature_resolve_doi':
+          if (!this.ctx.literatureBridge) throw new Error('Literature search enhancement is disabled in Settings.');
+          result = await this.ctx.literatureBridge.resolveDoi({
+            doi: String(args.doi ?? ''),
+          });
+          break;
+        case 'literature_fetch_oa':
+          if (!this.ctx.literatureBridge) throw new Error('Literature search enhancement is disabled in Settings.');
+          result = await this.ctx.literatureBridge.fetchFullText({
+            doi: typeof args.doi === 'string' && args.doi.trim() ? args.doi.trim() : undefined,
+            arxivId: typeof args.arxivId === 'string' && args.arxivId.trim() ? args.arxivId.trim() : undefined,
+            subdir: typeof args.subdir === 'string' && args.subdir.trim() ? args.subdir.trim() : undefined,
+            filename: typeof args.filename === 'string' && args.filename.trim() ? args.filename.trim() : undefined,
+          });
+          break;
         default:
           throw new Error(`Unsupported tool: ${toolName}`);
       }
 
-      const clean = this.mapper.sanitizeOutput(result);
+      const clean = this.mapper.sanitizeOutput(result, {
+        redactHostname: !NO_HOSTNAME_REDACT_TOOLS.has(toolName),
+      });
       this.ctx.emit({
         type: 'tool.finished',
         runId: this.ctx.runId,
@@ -1171,11 +1304,43 @@ export class LocalMcpBridgeHandler {
     return matches.length > 0 ? matches.join('\n') : 'No matches found.';
   }
 
+  private async atomicWriteUtf8(hostPath: string, content: string): Promise<void> {
+    const dir = path.dirname(hostPath);
+    await fs.mkdir(dir, { recursive: true });
+    const tmpName = `.theteam-tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const tmpPath = path.join(dir, tmpName);
+    await fs.writeFile(tmpPath, content, 'utf8');
+    try {
+      let lastErr: unknown = null;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          await fs.rename(tmpPath, hostPath);
+          return;
+        } catch (err) {
+          lastErr = err;
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY') {
+            await new Promise((r) => setTimeout(r, 40 * (attempt + 1)));
+            continue;
+          }
+          break;
+        }
+      }
+      // Fallback if antivirus / file-watcher holds a transient lock preventing atomic rename on Windows
+      try {
+        await fs.writeFile(hostPath, content, 'utf8');
+      } catch {
+        throw lastErr;
+      }
+    } finally {
+      await fs.unlink(tmpPath).catch(() => {});
+    }
+  }
+
   private async toolWrite(args: Record<string, unknown>): Promise<string> {
     const hostPath = this.mapper.toHostPath(String(args.path ?? ''));
     const content = String(args.content ?? '');
-    await fs.mkdir(path.dirname(hostPath), { recursive: true });
-    await fs.writeFile(hostPath, content, 'utf8');
+    await this.atomicWriteUtf8(hostPath, content);
     this.ctx.onFileTouched?.(hostPath);
     return `Wrote ${Buffer.byteLength(content, 'utf8')} bytes to ${this.mapper.toVirtualPath(hostPath)}`;
   }
@@ -1184,15 +1349,40 @@ export class LocalMcpBridgeHandler {
     const hostPath = this.mapper.toHostPath(String(args.path ?? ''));
     const oldText = String(args.oldText ?? '');
     const newText = String(args.newText ?? '');
+    const replaceAll = Boolean(args.replaceAll);
     if (!oldText) throw new Error('oldText must be non-empty');
     const current = await fs.readFile(hostPath, 'utf8');
-    if (!current.includes(oldText)) {
+    const firstIdx = current.indexOf(oldText);
+    if (firstIdx === -1) {
       throw new Error(`oldText not found in ${this.mapper.toVirtualPath(hostPath)}`);
     }
-    const updated = current.replace(oldText, newText);
-    await fs.writeFile(hostPath, updated, 'utf8');
+    let updated: string;
+    let count = 1;
+    if (replaceAll) {
+      const parts = current.split(oldText);
+      count = parts.length - 1;
+      updated = parts.join(newText);
+    } else {
+      const secondIdx = current.indexOf(oldText, firstIdx + oldText.length);
+      if (secondIdx !== -1) {
+        count = 2;
+        let probe = secondIdx + oldText.length;
+        while ((probe = current.indexOf(oldText, probe)) !== -1) {
+          count += 1;
+          probe += oldText.length;
+        }
+        throw new Error(
+          `oldText matched ${count} occurrences in ${this.mapper.toVirtualPath(hostPath)}; include more surrounding context to make the match unique, or pass replaceAll: true.`,
+        );
+      }
+      // Direct slice concatenation avoids JS String.prototype.replace special patterns ($', $&, $`, $$, $1).
+      updated = `${current.slice(0, firstIdx)}${newText}${current.slice(firstIdx + oldText.length)}`;
+    }
+    await this.atomicWriteUtf8(hostPath, updated);
     this.ctx.onFileTouched?.(hostPath);
-    return `Updated ${this.mapper.toVirtualPath(hostPath)}`;
+    return replaceAll && count > 1
+      ? `Updated ${this.mapper.toVirtualPath(hostPath)} (${count} occurrences)`
+      : `Updated ${this.mapper.toVirtualPath(hostPath)}`;
   }
 
   private async toolGit(gitArgs: string[]): Promise<string> {
@@ -1310,6 +1500,22 @@ export class LocalMcpBridgeHandler {
     return lines.join('\n');
   }
 
+  private async toolPeerDispatchCancel(args: Record<string, unknown>): Promise<string> {
+    if (!this.ctx.cancelPeerDispatch || this.ctx.permission === 'read-only') {
+      throw new Error('peer_dispatch_cancel is not enabled for this run.');
+    }
+    const runId = String(args.runId ?? '').trim();
+    if (!runId) throw new Error('runId is required for peer_dispatch_cancel.');
+    if (!this.dispatchedRunIds.has(runId)) {
+      throw new Error(
+        `Permission denied: runId '${runId}' was not dispatched by this run. You can only cancel sub-runs you yourself started via peer_dispatch.`,
+      );
+    }
+    const reason = typeof args.reason === 'string' && args.reason.trim() ? args.reason.trim().slice(0, 200) : undefined;
+    const res = await this.ctx.cancelPeerDispatch(runId, reason);
+    return JSON.stringify(res, null, 2);
+  }
+
   private async toolShell(args: Record<string, unknown>): Promise<string> {
     const command = String(args.command ?? '').trim();
     if (!command) throw new Error('command is required');
@@ -1364,12 +1570,12 @@ export class LocalMcpBridgeHandler {
       const timer = setTimeout(() => {
         timedOut = true;
         // Kill the entire process tree (powershell + spawned MATLAB/python children) to prevent orphan processes
-        killProcessTree(child);
+        killProcessTree(child, `workspace_shell:timeout(${timeoutMs}ms)`);
       }, timeoutMs);
 
       const onAbort = () => {
         aborted = true;
-        killProcessTree(child);
+        killProcessTree(child, `workspace_shell:abort:${this.ctx.runId}`);
       };
       this.ctx.abortSignal?.addEventListener('abort', onAbort, { once: true });
 
@@ -1385,14 +1591,17 @@ export class LocalMcpBridgeHandler {
         this.ctx.abortSignal?.removeEventListener('abort', onAbort);
         this.activeShellChildren.delete(child);
         const exitCode = aborted ? 130 : timedOut ? 124 : (code ?? 1);
-        resolve(
-          JSON.stringify({
-            exitCode,
-            timedOut,
-            stdout: this.mapper.sanitizeOutput(stdout.slice(0, 64000)),
-            stderr: this.mapper.sanitizeOutput(stderr.slice(0, 32000)),
-          }),
-        );
+        const payload: Record<string, unknown> = {
+          exitCode,
+          timedOut,
+          stdout: this.mapper.sanitizeOutput(stdout.slice(0, 64000)),
+          stderr: this.mapper.sanitizeOutput(stderr.slice(0, 32000)),
+        };
+        if (this.ctx.computeBridge && DETACHED_LAUNCH_HINT_RE.test(command)) {
+          payload.harnessHint =
+            'Detached process launch detected in workspace_shell (invisible to activeJobs & completion watch). Local compute_run now runs fully detached with disk-file logging and survives The Team restarts — prefer compute_run for long jobs.';
+        }
+        resolve(JSON.stringify(payload));
       };
 
       child.on('error', (err) => {

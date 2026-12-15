@@ -54,9 +54,12 @@ import {
 } from '@theteam/shared';
 import type {
   ComputeToolBridge,
+  LiteratureToolBridge,
   PeerConsultHandler,
   PeerConsultRequest,
   PeerConsultResult,
+  PeerDispatchCancelHandler,
+  PeerDispatchCancelResult,
   PeerDispatchHandler,
   PeerDispatchRequest,
   PeerDispatchResult,
@@ -66,6 +69,7 @@ import type {
 } from '../adapters/types.js';
 import { ComputeManager, computeWorkspaceSubdir } from '../bridge/compute-manager.js';
 import { ComputeWatchdog } from '../bridge/compute-watchdog.js';
+import { LiteratureService } from '../bridge/literature-service.js';
 import { NasStorageManager } from '../bridge/nas-storage.js';
 import { FileCheckpointManager } from './file-checkpoint.js';
 import { LocalCodexAdapter } from '../adapters/local-codex.js';
@@ -498,6 +502,7 @@ export class HarnessOrchestrator extends EventEmitter {
   readonly context: ContextEngine;
   readonly skills: SkillRegistry;
   readonly compute: ComputeManager;
+  readonly literature: LiteratureService;
   readonly nasStorage: NasStorageManager;
   readonly computeWatchdog: ComputeWatchdog;
   readonly fileCheckpoints: FileCheckpointManager;
@@ -515,8 +520,11 @@ export class HarnessOrchestrator extends EventEmitter {
       consultPeer?: PeerConsultHandler;
       dispatchPeer?: PeerDispatchHandler;
       getPeerRunStatus?: PeerRunStatusHandler;
+      cancelPeerDispatch?: PeerDispatchCancelHandler;
     }
   >();
+  private readonly dispatchedChildrenByParent = new Map<string, Set<string>>();
+  private readonly peerCancelledReasons = new Map<string, string>();
   private readonly runDispatchChains = new Map<string, DispatchChainState>();
   private readonly runLaneMeta = new Map<
     string,
@@ -593,6 +601,7 @@ export class HarnessOrchestrator extends EventEmitter {
     this.context = new ContextEngine(this.store);
     this.skills = new SkillRegistry(this.store);
     this.compute = new ComputeManager(this.store);
+    this.literature = new LiteratureService(this.store);
     this.nasStorage = new NasStorageManager(this.store, this.compute);
     this.fileCheckpoints = new FileCheckpointManager(this.store.dataDir);
     this.computeWatchdog = new ComputeWatchdog(this.store, this.compute, {
@@ -2891,10 +2900,12 @@ export class HarnessOrchestrator extends EventEmitter {
     return proposal;
   }
 
-  abortRun(runId: string): boolean {
-    const chain = this.runDispatchChains.get(runId);
-    if (chain) {
-      chain.aborted = true;
+  abortRun(runId: string, opts?: { abortChain?: boolean }): boolean {
+    if (opts?.abortChain !== false) {
+      const chain = this.runDispatchChains.get(runId);
+      if (chain) {
+        chain.aborted = true;
+      }
     }
     const ctrl = this.activeControllers.get(runId);
     if (ctrl) {
@@ -2905,10 +2916,13 @@ export class HarnessOrchestrator extends EventEmitter {
     // force-finalize them in SQLite and notify connected clients so the UI Stop button always works!
     const existing = this.store.getRun(runId);
     if (existing && (existing.status === 'running' || existing.status === 'queued')) {
+      const cancelNote = this.peerCancelledReasons.get(runId);
+      this.peerCancelledReasons.delete(runId);
       this.store.finishRunRecord(runId, {
         status: 'aborted',
         finalText: existing.finalText,
         sessionId: existing.sessionId,
+        errorMessage: cancelNote,
       });
       this.emitEvent({
         type: 'run.completed',
@@ -3496,6 +3510,13 @@ export class HarnessOrchestrator extends EventEmitter {
         },
       },
     );
+    let owned = this.dispatchedChildrenByParent.get(parentRequest.runId);
+    if (!owned) {
+      owned = new Set<string>();
+      this.dispatchedChildrenByParent.set(parentRequest.runId, owned);
+    }
+    owned.add(record.id);
+
     void this.executeRun(request, adapter, abortController, {
       acquireLock: true,
       enablePeerConsult: false,
@@ -3503,6 +3524,53 @@ export class HarnessOrchestrator extends EventEmitter {
       dispatchDepth: nextDepth,
     });
     return { peer: req.peer, runId: record.id };
+  }
+
+  private async cancelPeerDispatchInternal(
+    parentRequest: RunRequest,
+    childRunId: string,
+    reason?: string,
+  ): Promise<PeerDispatchCancelResult> {
+    const owned = this.dispatchedChildrenByParent.get(parentRequest.runId);
+    if (!owned || !owned.has(childRunId)) {
+      throw new Error(
+        `Permission denied: runId '${childRunId}' was not dispatched by this run. You can only cancel sub-runs that you yourself dispatched via peer_dispatch.`,
+      );
+    }
+    const rec = this.store.getRun(childRunId);
+    if (!rec || rec.taskId !== parentRequest.taskId) {
+      throw new Error(`Dispatched run not found: ${childRunId}`);
+    }
+    const prevStatus = rec.status;
+    if (prevStatus !== 'running' && prevStatus !== 'queued') {
+      return {
+        runId: rec.id,
+        peer: rec.provider,
+        cancelled: false,
+        previousStatus: prevStatus,
+        message: `该子任务已结束（status=${prevStatus}），无需撤回。`,
+      };
+    }
+
+    const fromDisplay = PROVIDER_DISPLAY[parentRequest.provider];
+    const cleanReason = reason?.trim() ? reason.trim().slice(0, 200) : '派发方调整方案';
+    const notice = `已由 ${fromDisplay} 主动撤回（原因：${cleanReason}）`;
+    this.peerCancelledReasons.set(rec.id, notice);
+    this.emitEvent({
+      type: 'status.updated',
+      runId: rec.id,
+      status: notice,
+      ts: Date.now(),
+    });
+    // Abort ONLY this child run — keep the parent's dispatchChain alive so it can issue a revised dispatch if needed
+    const aborted = this.abortRun(rec.id, { abortChain: false });
+    return {
+      runId: rec.id,
+      peer: rec.provider,
+      cancelled: aborted,
+      previousStatus: prevStatus,
+      message: aborted ? notice : `未能终止子任务（当前状态：${prevStatus}）`,
+    };
   }
 
   private getPeerRunStatusInternal(parentRequest: RunRequest, runId: string): PeerRunStatus | null {
@@ -3894,6 +3962,9 @@ export class HarnessOrchestrator extends EventEmitter {
         opts.enablePeerConsult || Boolean(dispatchChain)
           ? (runId) => this.getPeerRunStatusInternal(request, runId)
           : undefined;
+      const cancelPeerDispatchFn: PeerDispatchCancelHandler | undefined = canDispatchNext
+        ? (childRunId, reason) => this.cancelPeerDispatchInternal(request, childRunId, reason)
+        : undefined;
 
       // Expose The Team's internal peer_consult / peer_dispatch bridge to local Gemini & Codex runs
       // so ALL 3 models (Claude <-> Gemini <-> Codex) can collaborate natively inside the timeline!
@@ -3906,6 +3977,7 @@ export class HarnessOrchestrator extends EventEmitter {
           consultPeer: consultPeerFn,
           dispatchPeer: dispatchPeerFn,
           getPeerRunStatus: getPeerRunStatusFn,
+          cancelPeerDispatch: cancelPeerDispatchFn,
         });
         const availablePeers = (['claude-vps', 'gemini-local', 'codex-local'] as ProviderId[]).filter(
           (p) => p !== request.provider && !(request.teamRoleMode === 'duo' && p === 'codex-local'),
@@ -3933,6 +4005,11 @@ export class HarnessOrchestrator extends EventEmitter {
         if (getPeerRunStatusFn) {
           lines.push(
             `- Check dispatched teammate progress: GET ${apiBase}/peer-status/<peerRunId>`,
+          );
+        }
+        if (cancelPeerDispatchFn) {
+          lines.push(
+            `- Cancel ONLY a sub-run you yourself dispatched in this turn: POST ${apiBase}/peer-cancel with JSON {"peerRunId":"<peerRunId>","reason":"<brief reason>"}`,
           );
         }
         lines.push(
@@ -3974,6 +4051,55 @@ export class HarnessOrchestrator extends EventEmitter {
         } catch {
           // non-fatal if telemetry probe fails
         }
+      }
+
+      let literatureBridge: LiteratureToolBridge | undefined;
+      if (!request.noSessionPersistence && this.literature.getConfig().enabled) {
+        const litPrompt = this.literature.buildPromptGuidance({
+          provider: request.provider,
+          daemonPort,
+          workspaceId: request.workspaceId,
+        });
+        if (litPrompt) {
+          request.literaturePrompt = litPrompt;
+        }
+        literatureBridge = {
+          search: async (req) => {
+            const res = await this.literature.search({
+              query: req.query,
+              limit: req.limit,
+              yearFrom: req.yearFrom,
+              yearTo: req.yearTo,
+              providers: req.providers as Array<
+                'openalex' | 'crossref' | 'semantic-scholar' | 'arxiv' | 'unpaywall' | 'elsevier' | 'springer' | 'ieee'
+              > | undefined,
+              openAccessOnly: req.openAccessOnly,
+            });
+            return JSON.stringify(res, null, 2);
+          },
+          resolveDoi: async (req) => {
+            const res = await this.literature.resolveDoi(req.doi);
+            return JSON.stringify(res, null, 2);
+          },
+          fetchFullText: async (req) => {
+            const res = await this.literature.fetchFullText({
+              doi: req.doi,
+              arxivId: req.arxivId,
+              workspaceRoot: ws.rootPath,
+              subdir: req.subdir,
+              filename: req.filename,
+            });
+            if (res.ok && res.localPath) {
+              const art = detectArtifactFromPath(res.localPath, request.runId, request.workspaceId);
+              if (art) {
+                const saved = this.store.saveArtifact(art);
+                emit({ type: 'artifact.detected', runId: request.runId, artifact: saved, ts: Date.now() });
+              }
+            }
+            const { localPath: _omitted, ...sanitized } = res;
+            return JSON.stringify(sanitized, null, 2);
+          },
+        };
       }
 
       const renderedPrompt = this.context.renderDispatchPrompt(request, { resumeMode, peerUpdates, contextUpdate });
@@ -4035,7 +4161,9 @@ export class HarnessOrchestrator extends EventEmitter {
         // and maxDispatches (4) per chain, preventing infinite loops while letting models relay & review.
         dispatchPeer: dispatchPeerFn,
         getPeerRunStatus: getPeerRunStatusFn,
+        cancelPeerDispatch: cancelPeerDispatchFn,
         computeBridge,
+        literatureBridge,
       });
 
       this.fileCheckpoints.finalizeAfterRun(request.runId);
@@ -4085,10 +4213,12 @@ export class HarnessOrchestrator extends EventEmitter {
         emit({ type: 'artifact.detected', runId: request.runId, artifact: saved, ts: Date.now() });
       }
 
+      const cancelNote = finalStatus === 'aborted' ? this.peerCancelledReasons.get(request.runId) : undefined;
       this.store.finishRunRecord(request.runId, {
         status: finalStatus,
         finalText: result.finalText,
         sessionId: result.sessionId,
+        errorMessage: cancelNote,
         inputTokens: result.inputTokens,
         outputTokens: result.outputTokens,
         cachedTokens: result.cachedTokens,
@@ -4127,12 +4257,13 @@ export class HarnessOrchestrator extends EventEmitter {
         return { ok: false, finalText: '' };
       }
       const wasAborted = abortController.signal.aborted;
+      const cancelNote = wasAborted ? this.peerCancelledReasons.get(request.runId) : undefined;
       this.fileCheckpoints.finalizeAfterRun(request.runId);
       const message = err instanceof Error ? err.message : String(err);
       this.store.finishRunRecord(request.runId, {
         status: wasAborted ? 'aborted' : 'error',
         finalText: '',
-        errorMessage: wasAborted ? undefined : message,
+        errorMessage: wasAborted ? cancelNote : message,
       });
       if (!wasAborted) {
         this.emitEvent({
@@ -4167,6 +4298,8 @@ export class HarnessOrchestrator extends EventEmitter {
       this.activeControllers.delete(request.runId);
       this.activeComputeBridges.delete(request.runId);
       this.activePeerBridges.delete(request.runId);
+      this.dispatchedChildrenByParent.delete(request.runId);
+      this.peerCancelledReasons.delete(request.runId);
       this.runDispatchChains.delete(request.runId);
       this.runLaneMeta.delete(request.runId);
       this.discardedQueuedRuns.delete(request.runId);
@@ -5011,5 +5144,18 @@ export class HarnessOrchestrator extends EventEmitter {
     const entry = this.verifyPeerBridge(runId, token);
     if (!entry.getPeerRunStatus) return null;
     return entry.getPeerRunStatus(peerRunId);
+  }
+
+  async handleLocalPeerCancel(
+    runId: string,
+    token: string,
+    peerRunId: string,
+    reason?: string,
+  ): Promise<PeerDispatchCancelResult> {
+    const entry = this.verifyPeerBridge(runId, token);
+    if (!entry.cancelPeerDispatch) {
+      throw new Error('当前轮次不允许撤回派发子任务（例如只读模式）。');
+    }
+    return entry.cancelPeerDispatch(peerRunId, reason);
   }
 }

@@ -54,6 +54,13 @@ function bridge(permission: PermissionTier, provider: ProviderId = 'claude-vps')
       return { peer: req.peer, runId: `child-${dispatched.length}` };
     },
     getPeerRunStatus: (runId) => ({ runId, provider: 'gemini-local', status: 'running', needsConfirmation: false, finalText: '' }),
+    cancelPeerDispatch: async (runId, reason) => ({
+      runId,
+      peer: 'gemini-local',
+      cancelled: true,
+      previousStatus: 'running',
+      message: `cancelled: ${reason ?? 'none'}`,
+    }),
   });
   const call = (name: string, args: Record<string, unknown>) =>
     handler.handleJsonRpc({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } });
@@ -68,10 +75,28 @@ const isError = (resp: unknown) => ((resp as { result: { isError: boolean } }).r
 
 describe('peer_dispatch bridge tool', () => {
   it('is visible for writable runs and hidden for read-only runs', async () => {
-    expect(await bridge('full-auto').toolNames()).toEqual(expect.arrayContaining(['peer_dispatch', 'peer_dispatch_status']));
+    expect(await bridge('full-auto').toolNames()).toEqual(
+      expect.arrayContaining(['peer_dispatch', 'peer_dispatch_status', 'peer_dispatch_cancel']),
+    );
     const ro = await bridge('read-only').toolNames();
     expect(ro).not.toContain('peer_dispatch');
+    expect(ro).not.toContain('peer_dispatch_cancel');
     expect(ro).toContain('peer_dispatch_status');
+  });
+
+  it('allows cancelling only runs dispatched by this parent run and blocks foreign runIds', async () => {
+    const b = bridge('full-auto');
+    // Foreign / user-initiated runId MUST be rejected
+    const denied = await b.call('peer_dispatch_cancel', { runId: 'user-run-999', reason: 'test' });
+    expect(isError(denied)).toBe(true);
+    expect(JSON.stringify(denied)).toContain('Permission denied');
+
+    // Own dispatched child runId succeeds cleanly
+    const disp = await b.call('peer_dispatch', { peer: 'gemini-local', instruction: 'check logs' });
+    expect(isError(disp)).toBe(false);
+    const ok = await b.call('peer_dispatch_cancel', { runId: 'child-1', reason: 'switched to plan B' });
+    expect(isError(ok)).toBe(false);
+    expect(JSON.stringify(ok)).toContain('switched to plan B');
   });
 
   it('rejects self-dispatch, empty instructions, and enforces the per-run cap', async () => {
@@ -634,5 +659,131 @@ describe('peer_dispatch end to end', () => {
     await waitUntil(() => events.some((e) => e.type === 'run.completed' && e.runId === parent.id), 5000);
     expect(approvalPrompts).toBe(1);
     expect(localExecCount).toBe(4);
+  });
+
+  it('lets a parent cancel ONLY its own dispatched child without poisoning the chain, while blocking cancellation of user runs', async () => {
+    const dataDir = makeTempDir('myharness-dispatch-cancel-data-');
+    const repoDir = makeTempDir('myharness-dispatch-cancel-repo-');
+    const store = new HarnessStore(dataDir);
+    stores.push(store);
+    const events: NormalizedEvent[] = [];
+
+    let userCodexRunId = '';
+    let firstChildRunId = '';
+    let secondChildRunId = '';
+    let geminiCalls = 0;
+    let foreignCancelError = '';
+    let cancelRes: { cancelled: boolean; message: string } | null = null;
+    let releaseUserCodex: (() => void) | null = null;
+
+    const codex: WorkerAdapter = {
+      id: 'codex-local',
+      async checkHealth(): Promise<ProviderHealth> {
+        return { provider: 'codex-local', available: true };
+      },
+      async run(): Promise<WorkerRunResult> {
+        await new Promise<void>((resolve) => {
+          releaseUserCodex = resolve;
+        });
+        return { finalText: 'user codex done', exitCode: 0 };
+      },
+    };
+
+    const gemini: WorkerAdapter = {
+      id: 'gemini-local',
+      async checkHealth(): Promise<ProviderHealth> {
+        return { provider: 'gemini-local', available: true };
+      },
+      async run(_req: RunRequest, ctx: RunExecutionContext): Promise<WorkerRunResult> {
+        geminiCalls += 1;
+        if (geminiCalls === 1) {
+          // Wait until cancelled by parent
+          await new Promise<void>((resolve) => {
+            if (ctx.abortSignal.aborted) return resolve();
+            ctx.abortSignal.addEventListener('abort', () => resolve(), { once: true });
+          });
+          return { finalText: '', exitCode: 130 };
+        }
+        return { finalText: 'revised plan B completed', exitCode: 0 };
+      },
+    };
+
+    const claude: WorkerAdapter = {
+      id: 'claude-vps',
+      async checkHealth(): Promise<ProviderHealth> {
+        return { provider: 'claude-vps', available: true };
+      },
+      async run(_req: RunRequest, ctx: RunExecutionContext): Promise<WorkerRunResult> {
+        // 1. Attempting to cancel the user's concurrent Codex run MUST be rejected
+        try {
+          await ctx.cancelPeerDispatch!(userCodexRunId, 'unauthorized attempt');
+        } catch (err) {
+          foreignCancelError = err instanceof Error ? err.message : String(err);
+        }
+
+        // 2. Dispatch child #1, wait until running, then cancel it cleanly
+        const c1 = await ctx.dispatchPeer!({ peer: 'gemini-local', instruction: 'run old plan A' });
+        firstChildRunId = c1.runId;
+        await waitUntil(() => geminiCalls === 1);
+        cancelRes = await ctx.cancelPeerDispatch!(c1.runId, '方案切换为 B');
+        await waitUntil(() => ctx.getPeerRunStatus!(c1.runId)?.status === 'aborted');
+
+        // 3. Chain must NOT be poisoned: dispatching replacement child #2 succeeds cleanly
+        const c2 = await ctx.dispatchPeer!({ peer: 'gemini-local', instruction: 'run revised plan B' });
+        secondChildRunId = c2.runId;
+        await waitUntil(() => ctx.getPeerRunStatus!(c2.runId)?.status === 'completed');
+
+        return { finalText: 'switched cleanly to plan B', exitCode: 0 };
+      },
+    };
+
+    const orchestrator = new HarnessOrchestrator(store, [claude, gemini, codex]);
+    orchestrator.on('event', (ev: NormalizedEvent) => events.push(ev));
+    const ws = store.createWorkspace({ name: 'CancelScopeRepo', rootPath: repoDir });
+    const task = store.createTask(ws.id, 'Cancel Scope');
+
+    // Start a user-initiated Codex run first
+    const userCodex = await orchestrator.startRun({
+      workspaceId: ws.id,
+      taskId: task.id,
+      provider: 'codex-local',
+      permission: 'full-auto',
+      sessionStrategy: 'fresh',
+      userMessage: '用户亲手派给 Codex 的独立任务',
+      requireStructuredHandoff: false,
+    });
+    userCodexRunId = userCodex.id;
+    await waitUntil(() => releaseUserCodex !== null);
+
+    // Start Claude run concurrently
+    const parent = await orchestrator.startRun({
+      workspaceId: ws.id,
+      taskId: task.id,
+      provider: 'claude-vps',
+      permission: 'full-auto',
+      sessionStrategy: 'fresh',
+      userMessage: '安排 Gemini 先试方案 A，需要时改方案 B',
+      requireStructuredHandoff: false,
+    });
+
+    await waitUntil(() => events.some((e) => e.type === 'run.completed' && e.runId === parent.id), 8000);
+    releaseUserCodex?.();
+    await waitUntil(() => events.some((e) => e.type === 'run.completed' && e.runId === userCodex.id), 5000);
+
+    expect(foreignCancelError).toContain('Permission denied');
+    expect(cancelRes?.cancelled).toBe(true);
+    expect(cancelRes?.message).toContain('方案切换为 B');
+
+    const c1Rec = store.getRun(firstChildRunId);
+    expect(c1Rec?.status).toBe('aborted');
+    expect(c1Rec?.errorMessage).toContain('Claude (VPS)');
+    expect(c1Rec?.errorMessage).toContain('方案切换为 B');
+
+    const c2Rec = store.getRun(secondChildRunId);
+    expect(c2Rec?.status).toBe('completed');
+    expect(c2Rec?.finalText).toContain('revised plan B completed');
+
+    // User's own Codex run finished completely untouched!
+    expect(store.getRun(userCodex.id)?.status).toBe('completed');
   });
 });

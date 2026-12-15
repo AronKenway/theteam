@@ -5,7 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { LocalMcpBridgeHandler } from '../src/bridge/local-mcp-server.js';
-import { loadRemoteRelaySource, loadRemoteSessionHostSource } from '../src/bridge/ssh-relay.js';
+import {
+  loadRemoteRelaySource,
+  loadRemoteSessionHostSource,
+  shutdownAllMcpBridges,
+  startLocalMcpTcpBridge,
+} from '../src/bridge/ssh-relay.js';
 import { buildRemoteClaudeAbort, buildRemoteClaudeAttach } from '../src/adapters/vps-claude.js';
 
 const tempDirs: string[] = [];
@@ -235,4 +240,118 @@ describe('Pure-Memory VPS Session Host & Idempotent MCP Bridge', () => {
     expect(receivedSeqs.map((x) => x.seq)).toEqual([0, 1, 2, 3]);
     expect(receivedSeqs.map((x) => JSON.parse(x.line).msg)).toEqual(['line-0', 'line-1', 'line-2', 'line-3']);
   }, 15000);
+
+  it('fast-fails in-flight MCP requests with explicit restart message when local bridge shuts down', async () => {
+    const wsDir = makeTempDir();
+    let releaseBlockedTool: (() => void) | null = null;
+    const handler = new LocalMcpBridgeHandler({
+      runId: 'run-restart-fail',
+      provider: 'claude-vps',
+      workspaceRoot: wsDir,
+      permission: 'guided',
+      emit: () => {},
+      // Block intentionally inside guided approval to keep workspace_shell in-flight during restart
+      requestApproval: () =>
+        new Promise((resolve) => {
+          releaseBlockedTool = () => resolve('deny');
+        }),
+    });
+
+    const bridge = await startLocalMcpTcpBridge(handler);
+    const client = net.createConnection({ host: '127.0.0.1', port: bridge.localPort });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        client.once('connect', resolve);
+        client.once('error', reject);
+      });
+      client.write(`${JSON.stringify({ type: 'myharness.auth', token: bridge.token })}\n`, 'utf8');
+      client.write(
+        `${JSON.stringify({
+          jsonrpc: '2.0',
+          id: 99,
+          method: 'tools/call',
+          params: { name: 'workspace_shell', arguments: { command: 'node -e "console.log(1)"' } },
+        })}\n`,
+        'utf8',
+      );
+
+      // Give server a moment to enter the blocked tool call
+      await new Promise((r) => setTimeout(r, 120));
+
+      const respPromise = new Promise<Record<string, unknown>>((resolve, reject) => {
+        let buf = '';
+        const timer = setTimeout(() => reject(new Error('Timed out waiting for restart error frame')), 4000);
+        client.on('data', (chunk: Buffer) => {
+          buf += chunk.toString('utf8');
+          const nl = buf.indexOf('\n');
+          if (nl !== -1) {
+            clearTimeout(timer);
+            resolve(JSON.parse(buf.slice(0, nl)) as Record<string, unknown>);
+          }
+        });
+      });
+
+      const t0 = Date.now();
+      await shutdownAllMcpBridges('harness-restarting');
+      const resp = await respPromise;
+      const elapsedMs = Date.now() - t0;
+
+      expect(elapsedMs).toBeLessThan(2000);
+      expect(resp.id).toBe(99);
+      const result = resp.result as { isError: boolean; content: Array<{ text: string }> };
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('The Team harness is restarting');
+    } finally {
+      releaseBlockedTool?.();
+      client.destroy();
+      await bridge.close();
+    }
+  }, 10_000);
+
+  it('fast-fails pending MCP calls inside McpProxyForwarder when upstream stays dead (instead of hanging 180s)', async () => {
+    const pyBin = findLocalPython();
+    if (!pyBin) return;
+
+    const hostScript = loadRemoteSessionHostSource();
+    const runnerCode = [
+      'import json, os, socket, sys, time',
+      'os.environ["MYHARNESS_MCP_DISCONNECT_FAIL_SEC"] = "0.7"',
+      'ns = {"__name__": "theteam_host_mod"}',
+      'exec(compile(sys.stdin.read(), "remote-session-host.py", "exec"), ns)',
+      '# Pick a guaranteed unused local port by binding & closing immediately',
+      'tmp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)',
+      'tmp.bind(("127.0.0.1", 0))',
+      'dead_port = tmp.getsockname()[1]',
+      'tmp.close()',
+      'proxy = ns["McpProxyForwarder"](dead_port, "tok-fastfail")',
+      'try:',
+      '    cli = socket.create_connection(("127.0.0.1", proxy.proxy_port), timeout=5)',
+      '    cli.settimeout(6.0)',
+      '    cli.sendall((json.dumps({"type": "myharness.auth", "token": "tok-fastfail"}) + "\\n").encode())',
+      '    t0 = time.monotonic()',
+      '    cli.sendall((json.dumps({"jsonrpc": "2.0", "id": 77, "method": "tools/call", "params": {"name": "workspace_write", "arguments": {"path": "/workspace/x.txt", "content": "hi"}}}) + "\\n").encode())',
+      '    resp_line = cli.makefile("rb", buffering=0).readline().decode("utf-8")',
+      '    elapsed = time.monotonic() - t0',
+      '    print(json.dumps({"elapsed": elapsed, "resp": json.loads(resp_line)}))',
+      '    cli.close()',
+      'finally:',
+      '    proxy.stop()',
+    ].join('\n');
+
+    const res = spawnSync(pyBin, ['-I', '-B', '-u', '-c', runnerCode], {
+      input: hostScript,
+      encoding: 'utf8',
+      timeout: 12_000,
+      windowsHide: true,
+    });
+    expect(res.status).toBe(0);
+    const out = JSON.parse(res.stdout.trim()) as {
+      elapsed: number;
+      resp: { id: number; result: { isError: boolean; content: Array<{ text: string }> } };
+    };
+    expect(out.elapsed).toBeLessThan(5.0);
+    expect(out.resp.id).toBe(77);
+    expect(out.resp.result.isError).toBe(true);
+    expect(out.resp.result.content[0].text).toContain('disconnected or is restarting');
+  }, 15_000);
 });

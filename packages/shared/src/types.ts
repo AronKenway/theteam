@@ -266,6 +266,8 @@ export interface RunRequest {
   computeContextSummary?: string;
   /** Local peer collaboration bridge instructions for Gemini/Codex runs (never injected into VPS Claude). */
   peerBridgePrompt?: string;
+  /** Sanitized academic literature API guidance (active engines & endpoints, never raw API keys). */
+  literaturePrompt?: string;
   /** Optional invisible runtime instructions injected into the model prompt without appearing in chat bubbles. */
   hiddenContext?: string;
   /**
@@ -841,6 +843,13 @@ export interface ComputeJobRecord {
   ownerLabel?: string;
   status: 'running' | 'completed' | 'failed' | 'killed';
   pid?: number;
+  /** ISO-8601 UTC start timestamp of `pid`, used on restart to avoid Windows PID-reuse false positives. */
+  pidCreatedAt?: string;
+  /** Optional inner worker PID (e.g. matlab.exe / python.exe) tracked separately from the shell wrapper. */
+  workerPid?: number;
+  workerPidCreatedAt?: string;
+  /** Launch strategy used for local background jobs ('wmi' = detached from parent Job Object). */
+  detachedMode?: 'wmi' | 'spawn';
   exitCode?: number | null;
   startedAt: string;
   finishedAt?: string;
@@ -1479,4 +1488,115 @@ export interface GoalUpdatedEvent {
   type: 'goal.updated';
   goal: GoalSession;
   ts: number;
+}
+
+// ---- Academic Literature Search Enhancement (文献检索增强) ----
+
+export type LiteratureProviderId =
+  | 'openalex'
+  | 'crossref'
+  | 'semantic-scholar'
+  | 'arxiv'
+  | 'unpaywall'
+  | 'elsevier'
+  | 'springer'
+  | 'ieee';
+
+export interface LiteratureCustomPortal {
+  id: string;
+  name: string;
+  url: string;
+  note?: string;
+}
+
+export interface LiteratureConfig {
+  enabled: boolean;
+  /** Polite-pool contact email used by Crossref / OpenAlex / Unpaywall (free, no registration required). */
+  contactEmail?: string;
+  /** Default relative download directory inside each workspace (default: 'literature'). */
+  downloadSubdir: string;
+  hasElsevierApiKey: boolean;
+  hasElsevierInstToken: boolean;
+  hasSemanticScholarApiKey: boolean;
+  hasOpenAlexApiKey: boolean;
+  hasSpringerApiKey: boolean;
+  hasIeeeApiKey: boolean;
+  customPortals: LiteratureCustomPortal[];
+  updatedAt?: string;
+}
+
+export interface SaveLiteratureConfigInput {
+  enabled?: boolean;
+  contactEmail?: string;
+  downloadSubdir?: string;
+  elsevierApiKey?: string;
+  clearElsevierApiKey?: boolean;
+  elsevierInstToken?: string;
+  clearElsevierInstToken?: boolean;
+  semanticScholarApiKey?: string;
+  clearSemanticScholarApiKey?: boolean;
+  openAlexApiKey?: string;
+  clearOpenAlexApiKey?: boolean;
+  springerApiKey?: string;
+  clearSpringerApiKey?: boolean;
+  ieeeApiKey?: string;
+  clearIeeeApiKey?: boolean;
+  customPortals?: Array<{ id?: string; name: string; url: string; note?: string }>;
+}
+
+export interface LiteraturePaperItem {
+  title: string;
+  authors: string[];
+  year?: number;
+  venue?: string;
+  doi?: string;
+  arxivId?: string;
+  abstract?: string;
+  citationCount?: number;
+  isOpenAccess?: boolean;
+  openAccessPdfUrl?: string;
+  landingUrl?: string;
+  sources: LiteratureProviderId[];
+}
+
+export interface LiteratureSearchResult {
+  query: string;
+  totalFound: number;
+  providersQueried: LiteratureProviderId[];
+  warnings?: string[];
+  papers: LiteraturePaperItem[];
+}
+
+export interface LiteratureResolveDoiResult {
+  doi: string;
+  found: boolean;
+  paper?: LiteraturePaperItem;
+  bibtex?: string;
+  fullTextEligibleVia?: 'oa-pdf' | 'arxiv-pdf' | 'elsevier-api' | 'springer-oa-api' | 'none';
+  customPortals?: LiteratureCustomPortal[];
+  warnings?: string[];
+}
+
+export interface LiteratureFetchResult {
+  ok: boolean;
+  doi?: string;
+  arxivId?: string;
+  source?: 'arxiv-pdf' | 'oa-pdf' | 'elsevier-api' | 'springer-oa-api';
+  format?: 'pdf' | 'markdown';
+  virtualPath?: string;
+  localPath?: string;
+  bytes?: number;
+  title?: string;
+  landingUrl?: string;
+  customPortals?: LiteratureCustomPortal[];
+  message: string;
+}
+
+export interface LiteratureTestProviderStatus {
+  provider: LiteratureProviderId;
+  name: string;
+  configured: boolean;
+  ok: boolean;
+  latencyMs: number;
+  detail: string;
 }

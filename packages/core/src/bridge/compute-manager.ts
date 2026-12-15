@@ -27,7 +27,7 @@ import type {
   RunComputeJobInput,
   VpsProfile,
 } from '@theteam/shared';
-import { killProcessTree } from '../process-utils.js';
+import { killProcessTree, logProcessKillAudit } from '../process-utils.js';
 import type { HarnessStore } from '../storage/workspace-store.js';
 import { buildSshBaseArgs, buildSshEnv } from './ssh-relay.js';
 
@@ -628,6 +628,10 @@ export class ComputeManager {
   private readonly metricsCache = new Map<string, { ts: number; metrics: ComputeNodeMetrics }>();
   private readonly localJobProcs = new Map<string, ChildProcess>();
   private readonly localJobExitListeners = new Set<(jobId: string) => void>();
+  private readonly staleLocalJobIds = new Set<string>();
+  private detachedJobTimer: ReturnType<typeof setInterval> | null = null;
+  private detachedPollRunning = false;
+  private lastPidIdentityCheckTs = 0;
   private localRuntimesCache: { ts: number; runtimes: ComputeNodeMetrics['runtimes'] } | null = null;
   private lastLocalCpuSample: {
     idle: number;
@@ -679,12 +683,232 @@ export class ComputeManager {
     fs.renameSync(tmpPath, metaPath);
   }
 
+  private readWorkerPidFile(jobDir: string): { pid: number; createdAt?: string } | null {
+    try {
+      const workerFile = path.join(jobDir, 'worker.pid');
+      if (!fs.existsSync(workerFile)) return null;
+      const raw = fs.readFileSync(workerFile, 'utf8').trim();
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as { pid?: unknown; createdAt?: unknown };
+      const pid = Number(parsed.pid);
+      if (!Number.isInteger(pid) || pid <= 0) return null;
+      const createdAt = typeof parsed.createdAt === 'string' && parsed.createdAt.trim()
+        ? parsed.createdAt.trim()
+        : undefined;
+      return { pid, createdAt };
+    } catch {
+      return null;
+    }
+  }
+
+  private async launchDetachedWindowsCmd(
+    runnerCmd: string,
+    cwd: string,
+  ): Promise<{ pid: number; createdAt?: string } | null> {
+    if (process.platform !== 'win32') return null;
+    const cmdLine = `cmd.exe /d /c "${runnerCmd}"`;
+    const psScript = [
+      "$ErrorActionPreference = 'Stop'",
+      '$cmdLine = $env:THETEAM_LAUNCH_CMD',
+      '$workDir = $env:THETEAM_LAUNCH_CWD',
+      "$startup = ([wmiclass]'Win32_ProcessStartup').CreateInstance()",
+      '$startup.ShowWindow = 0',
+      "$res = ([wmiclass]'Win32_Process').Create($cmdLine, $workDir, $startup)",
+      'if (-not $res -or $res.ReturnValue -ne 0 -or -not $res.ProcessId) { throw "WMI Create failed (rc=$($res.ReturnValue))" }',
+      '$pidVal = [int]$res.ProcessId',
+      "$created = ''",
+      "try { $created = (Get-Process -Id $pidVal -ErrorAction Stop).StartTime.ToUniversalTime().ToString('o') } catch {}",
+      'Write-Output ("$pidVal|$created")',
+    ].join('; ');
+    try {
+      const { stdout } = await execFileAsync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', psScript],
+        {
+          env: {
+            ...process.env,
+            THETEAM_LAUNCH_CMD: cmdLine,
+            THETEAM_LAUNCH_CWD: cwd,
+          },
+          timeout: 6_000,
+          windowsHide: true,
+        },
+      );
+      const lastLine = stdout.trim().split(/\r?\n/).pop()?.trim() ?? '';
+      const [pidStr, createdRaw] = lastLine.split('|');
+      const pid = Number.parseInt(pidStr ?? '', 10);
+      if (!Number.isInteger(pid) || pid <= 0) return null;
+      return { pid, createdAt: createdRaw?.trim() || undefined };
+    } catch {
+      return null;
+    }
+  }
+
+  private async probeWindowsPidStartTimes(pids: number[]): Promise<Map<number, number>> {
+    const out = new Map<number, number>();
+    if (process.platform !== 'win32' || pids.length === 0) return out;
+    const unique = Array.from(new Set(pids.filter((p) => Number.isInteger(p) && p > 0)));
+    if (unique.length === 0) return out;
+    const script = [
+      `$ids = @(${unique.join(',')})`,
+      'foreach ($id in $ids) {',
+      '  try {',
+      '    $p = Get-Process -Id $id -ErrorAction Stop',
+      "    Write-Output (\"$id|\" + $p.StartTime.ToUniversalTime().ToString('o'))",
+      '  } catch {}',
+      '}',
+    ].join('\n');
+    try {
+      const { stdout } = await execFileAsync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', script],
+        { timeout: 5_000, windowsHide: true },
+      );
+      for (const rawLine of stdout.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        const [pidStr, iso] = line.split('|');
+        const pid = Number.parseInt(pidStr ?? '', 10);
+        const ms = Date.parse(iso ?? '');
+        if (Number.isInteger(pid) && Number.isFinite(ms)) {
+          out.set(pid, ms);
+        }
+      }
+    } catch {
+      // ignore probe failure; retry on next poll
+    }
+    return out;
+  }
+
+  private ensureDetachedLocalJobWatcher(): void {
+    if (this.detachedJobTimer) return;
+    this.detachedJobTimer = setInterval(() => {
+      void this.pollDetachedLocalJobsOnce();
+    }, 1_500);
+    this.detachedJobTimer.unref?.();
+  }
+
+  private stopDetachedLocalJobWatcher(): void {
+    if (!this.detachedJobTimer) return;
+    clearInterval(this.detachedJobTimer);
+    this.detachedJobTimer = null;
+  }
+
+  private async pollDetachedLocalJobsOnce(): Promise<void> {
+    if (this.detachedPollRunning) return;
+    this.detachedPollRunning = true;
+    try {
+      const dir = this.getLocalJobsDir();
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        this.stopDetachedLocalJobWatcher();
+        return;
+      }
+
+      const detachedRunning: ComputeJobRecord[] = [];
+      const newlyFinishedIds: string[] = [];
+
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const jobId = entry.name;
+        if (this.localJobProcs.has(jobId)) continue;
+        const metaPath = path.join(dir, jobId, 'meta.json');
+        if (!fs.existsSync(metaPath)) continue;
+        let prevStatus: ComputeJobRecord['status'] | null = null;
+        try {
+          prevStatus = (JSON.parse(fs.readFileSync(metaPath, 'utf8')) as ComputeJobRecord).status;
+        } catch {
+          continue;
+        }
+        if (prevStatus !== 'running') continue;
+        const reconciled = this.readLocalJobMeta(jobId);
+        if (!reconciled) continue;
+        if (reconciled.status !== 'running') {
+          newlyFinishedIds.push(jobId);
+        } else {
+          detachedRunning.push(reconciled);
+        }
+      }
+
+      // Periodically verify Windows PID creation timestamps to guard against OS PID reuse after hard crashes
+      const now = Date.now();
+      if (
+        process.platform === 'win32' &&
+        detachedRunning.length > 0 &&
+        now - this.lastPidIdentityCheckTs >= 15_000
+      ) {
+        this.lastPidIdentityCheckTs = now;
+        const pidsToCheck: number[] = [];
+        for (const j of detachedRunning) {
+          if (j.pid && j.pidCreatedAt) pidsToCheck.push(j.pid);
+          if (j.workerPid && j.workerPidCreatedAt) pidsToCheck.push(j.workerPid);
+        }
+        if (pidsToCheck.length > 0) {
+          const liveStartMap = await this.probeWindowsPidStartTimes(pidsToCheck);
+          const PID_DRIFT_TOLERANCE_MS = 30_000;
+          for (const j of detachedRunning) {
+            const checkMatches = (pid?: number, expectedIso?: string): boolean => {
+              if (!pid) return false;
+              if (!this.isPidAlive(pid)) return false;
+              if (!expectedIso) return true;
+              const expectedMs = Date.parse(expectedIso);
+              const actualMs = liveStartMap.get(pid);
+              if (!Number.isFinite(expectedMs) || actualMs === undefined) return true;
+              return Math.abs(actualMs - expectedMs) <= PID_DRIFT_TOLERANCE_MS;
+            };
+            const wrapperOk = checkMatches(j.pid, j.pidCreatedAt);
+            const workerOk = j.workerPid ? checkMatches(j.workerPid, j.workerPidCreatedAt) : false;
+            if (!wrapperOk && !workerOk) {
+              this.staleLocalJobIds.add(j.id);
+              const after = this.readLocalJobMeta(j.id);
+              if (after && after.status !== 'running') {
+                newlyFinishedIds.push(j.id);
+              }
+            }
+          }
+        }
+      }
+
+      for (const finishedId of newlyFinishedIds) {
+        for (const listener of this.localJobExitListeners) {
+          try {
+            listener(finishedId);
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      const stillRunningCount = detachedRunning.filter((j) => !newlyFinishedIds.includes(j.id)).length;
+      if (stillRunningCount === 0) {
+        this.stopDetachedLocalJobWatcher();
+      }
+    } finally {
+      this.detachedPollRunning = false;
+    }
+  }
+
   private readLocalJobMeta(jobId: string): ComputeJobRecord | null {
     try {
       const jobDir = this.getLocalJobDir(jobId);
       const metaPath = path.join(jobDir, 'meta.json');
       if (!fs.existsSync(metaPath)) return null;
-      const job = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as ComputeJobRecord;
+      let job = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as ComputeJobRecord;
+      const workerInfo = this.readWorkerPidFile(jobDir);
+      if (workerInfo && (job.workerPid !== workerInfo.pid || job.workerPidCreatedAt !== workerInfo.createdAt)) {
+        job = {
+          ...job,
+          workerPid: workerInfo.pid,
+          workerPidCreatedAt: workerInfo.createdAt ?? job.workerPidCreatedAt,
+        };
+        try {
+          this.writeLocalJobMeta(job);
+        } catch {
+          // ignore best-effort hydration write
+        }
+      }
       if (job.status === 'running' && !this.localJobProcs.has(job.id)) {
         const exitFile = path.join(jobDir, 'exit.code');
         const tryReadExitFile = (): { code: number; finishedAt: string } | null => {
@@ -702,6 +926,7 @@ export class ComputeManager {
 
         const recorded = tryReadExitFile();
         if (recorded) {
+          this.staleLocalJobIds.delete(job.id);
           const reconciled: ComputeJobRecord = {
             ...job,
             status: recorded.code === 0 ? 'completed' : 'failed',
@@ -716,7 +941,12 @@ export class ComputeManager {
           return { ...reconciled, nodeId: 'local' };
         }
 
-        if (!this.isPidAlive(job.pid)) {
+        const isAlive =
+          !this.staleLocalJobIds.has(job.id) &&
+          (this.isPidAlive(job.pid) || (job.workerPid ? this.isPidAlive(job.workerPid) : false));
+
+        if (!isAlive) {
+          this.staleLocalJobIds.delete(job.id);
           // Re-check exit.code once in case the wrapper wrote it right before exiting
           const late = tryReadExitFile();
           const reconciled: ComputeJobRecord = late
@@ -739,6 +969,9 @@ export class ComputeManager {
           }
           return { ...reconciled, nodeId: 'local' };
         }
+
+        // Still running and detached (e.g. WMI launch or survived a daemon restart) — ensure watcher tracks its exit!
+        this.ensureDetachedLocalJobWatcher();
       }
       return { ...job, nodeId: 'local' };
     } catch {
@@ -801,7 +1034,7 @@ export class ComputeManager {
     return { bin: '/bin/bash', args: ['-lc', cmdText] };
   }
 
-  private startLocalBackgroundJob(input: RunComputeJobInput): ComputeJobRecord {
+  private async startLocalBackgroundJob(input: RunComputeJobInput): Promise<ComputeJobRecord> {
     const cmdText = input.command.trim();
     if (!cmdText) throw new Error('command 不能为空');
     const jobId = `loc-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`;
@@ -837,13 +1070,15 @@ export class ComputeManager {
 
     // Spawn with ZERO Node in-memory stdio pipes: all stdout/stderr goes directly to output.log on disk
     // via OS file redirection, and exact exit code is persisted to exit.code.
-    // On Windows we use detached=false + windowsHide=true (CREATE_NO_WINDOW) because Node's libuv
-    // detached=true+windowsHide=true sets DETACHED_PROCESS which causes powershell.exe 5.1 to exit silently;
-    // with stdio:'ignore' + disk redirection, the child still survives parent daemon restarts cleanly
-    // without ever hitting a broken/full pipe!
+    // On Windows we prefer WMI Win32_Process.Create (ShowWindow=0) so the job starts completely outside
+    // The Team's process tree and Job Object (survives restarts/crashes cleanly), with an automatic fallback
+    // to direct hidden cmd.exe spawn if WMI is unavailable on a locked-down machine.
     const exitPath = path.join(jobDir, 'exit.code');
+    const workerPidPath = path.join(jobDir, 'worker.pid');
+    const envPath = path.join(jobDir, 'env.json');
     let spawnBin = bin;
     let spawnArgs = args;
+    let runnerCmdPath: string | null = null;
     let useDirectFd = false;
     if (process.platform === 'win32') {
       const quoteWinArg = (arg: string): string => {
@@ -854,6 +1089,34 @@ export class ComputeManager {
       const specPath = path.join(jobDir, 'spec.json');
       const runnerPs1 = path.join(jobDir, 'run-job.ps1');
       const runnerCmd = path.join(jobDir, 'run-job.cmd');
+      runnerCmdPath = runnerCmd;
+
+      // Persist inherited PATH + custom env overrides so WMI-detached jobs see the exact same runtimes
+      const envPayload: Record<string, string> = {
+        PYTHONUTF8: '1',
+        PYTHONIOENCODING: 'utf-8',
+      };
+      const curPath = process.env.PATH || process.env.Path || '';
+      if (curPath) envPayload.PATH = curPath;
+      if (input.env) {
+        for (const [k, v] of Object.entries(input.env)) {
+          if (k && typeof v === 'string') envPayload[k] = v;
+        }
+      }
+      fs.writeFileSync(envPath, JSON.stringify(envPayload), 'utf8');
+
+      const applyEnvBlock = [
+        'try {',
+        '  if ($EnvPath -and (Test-Path -LiteralPath $EnvPath)) {',
+        '    $envMap = Get-Content -LiteralPath $EnvPath -Raw -Encoding UTF8 | ConvertFrom-Json',
+        '    foreach ($prop in $envMap.PSObject.Properties) {',
+        '      if ($prop.Name -ieq "PATH") { $env:Path = [string]$prop.Value }',
+        '      else { [System.Environment]::SetEnvironmentVariable($prop.Name, [string]$prop.Value, "Process") }',
+        '    }',
+        '  }',
+        '} catch {}',
+      ];
+
       if (input.kind === 'shell') {
         // Write user PowerShell script with UTF-8 BOM so Windows PowerShell 5.1 preserves CJK cleanly
         const userPs1 = path.join(jobDir, 'user-cmd.ps1');
@@ -866,9 +1129,15 @@ export class ComputeManager {
         ].join('\r\n');
         fs.writeFileSync(userPs1, `\uFEFF${userBody}`, 'utf8');
         const psRunner = [
-          'param([string]$UserScript, [string]$ExitPath)',
+          'param([string]$UserScript, [string]$ExitPath, [string]$WorkerPidPath, [string]$EnvPath)',
           "$ErrorActionPreference = 'Continue'",
           'try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}',
+          ...applyEnvBlock,
+          'try {',
+          "  $selfCreated = (Get-Process -Id $PID -ErrorAction Stop).StartTime.ToUniversalTime().ToString('o')",
+          '  $wpJson = (@{ pid = [int]$PID; createdAt = $selfCreated } | ConvertTo-Json -Compress)',
+          '  [System.IO.File]::WriteAllText($WorkerPidPath, $wpJson, [System.Text.UTF8Encoding]::new($false))',
+          '} catch {}',
           '$global:LASTEXITCODE = 0',
           '$code = 0',
           'try {',
@@ -885,7 +1154,7 @@ export class ComputeManager {
         fs.writeFileSync(runnerPs1, psRunner, 'utf8');
         const bat = [
           '@echo off',
-          `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${runnerPs1}" -UserScript "${userPs1}" -ExitPath "${exitPath}" >> "${logPath}" 2>&1`,
+          `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${runnerPs1}" -UserScript "${userPs1}" -ExitPath "${exitPath}" -WorkerPidPath "${workerPidPath}" -EnvPath "${envPath}" >> "${logPath}" 2>&1`,
           'exit /b %errorlevel%',
           '',
         ].join('\r\n');
@@ -894,9 +1163,10 @@ export class ComputeManager {
         const argLine = args.map(quoteWinArg).join(' ');
         fs.writeFileSync(specPath, JSON.stringify({ bin, argLine }), 'utf8');
         const psRunner = [
-          'param([string]$SpecPath, [string]$ExitPath)',
+          'param([string]$SpecPath, [string]$ExitPath, [string]$WorkerPidPath, [string]$EnvPath)',
           "$ErrorActionPreference = 'Stop'",
           'try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}',
+          ...applyEnvBlock,
           "$env:PYTHONUTF8 = '1'",
           "$env:PYTHONIOENCODING = 'utf-8'",
           '$code = 1',
@@ -911,6 +1181,11 @@ export class ComputeManager {
           '  $psi.CreateNoWindow = $false',
           '  $psi.WorkingDirectory = (Get-Location).Path',
           '  $proc = [System.Diagnostics.Process]::Start($psi)',
+          '  try {',
+          "    $wCreated = $proc.StartTime.ToUniversalTime().ToString('o')",
+          '    $wpJson = (@{ pid = [int]$proc.Id; createdAt = $wCreated } | ConvertTo-Json -Compress)',
+          '    [System.IO.File]::WriteAllText($WorkerPidPath, $wpJson, [System.Text.UTF8Encoding]::new($false))',
+          '  } catch {}',
           '  $proc.WaitForExit()',
           '  $code = [int]$proc.ExitCode',
           '} catch {',
@@ -924,7 +1199,7 @@ export class ComputeManager {
         fs.writeFileSync(runnerPs1, psRunner, 'utf8');
         const bat = [
           '@echo off',
-          `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${runnerPs1}" -SpecPath "${specPath}" -ExitPath "${exitPath}" >> "${logPath}" 2>&1`,
+          `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${runnerPs1}" -SpecPath "${specPath}" -ExitPath "${exitPath}" -WorkerPidPath "${workerPidPath}" -EnvPath "${envPath}" >> "${logPath}" 2>&1`,
           'exit /b %errorlevel%',
           '',
         ].join('\r\n');
@@ -950,13 +1225,32 @@ export class ComputeManager {
       spawnArgs = [runnerPath, exitPath, bin, ...args];
     }
 
+    // Prefer true WMI process-tree / Job Object breakaway on Windows
+    if (process.platform === 'win32' && runnerCmdPath) {
+      const wmiStarted = await this.launchDetachedWindowsCmd(runnerCmdPath, cwd);
+      if (wmiStarted) {
+        record.pid = wmiStarted.pid;
+        record.pidCreatedAt = wmiStarted.createdAt ?? startedAt;
+        record.detachedMode = 'wmi';
+        this.writeLocalJobMeta(record);
+        this.ensureDetachedLocalJobWatcher();
+        return this.readLocalJobMeta(jobId) ?? record;
+      }
+    }
+
     let child: ChildProcess;
+    const childEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      PYTHONUTF8: '1',
+      PYTHONIOENCODING: 'utf-8',
+      ...(input.env ?? {}),
+    };
     if (useDirectFd) {
       const logFd = fs.openSync(logPath, 'a');
       try {
         child = spawn(spawnBin, spawnArgs, {
           cwd,
-          env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+          env: childEnv,
           stdio: ['ignore', logFd, logFd],
           windowsHide: true,
           detached: true,
@@ -972,7 +1266,7 @@ export class ComputeManager {
     } else {
       child = spawn(spawnBin, spawnArgs, {
         cwd,
-        env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+        env: childEnv,
         stdio: 'ignore',
         windowsHide: true,
         detached: false,
@@ -981,6 +1275,8 @@ export class ComputeManager {
     }
 
     record.pid = child.pid;
+    record.pidCreatedAt = startedAt;
+    record.detachedMode = 'spawn';
     this.localJobProcs.set(jobId, child);
     this.writeLocalJobMeta(record);
 
@@ -1080,20 +1376,40 @@ export class ComputeManager {
     this.writeLocalJobMeta(killed);
 
     const child = this.localJobProcs.get(jobId);
+    const pidsToKill = Array.from(
+      new Set(
+        [job.workerPid, job.pid].filter((p): p is number => typeof p === 'number' && p > 0),
+      ),
+    );
     if (child) {
-      killProcessTree(child);
-    } else if (job.pid && this.isPidAlive(job.pid)) {
+      killProcessTree(child, `compute:killLocalJob:${jobId}`);
+    }
+    for (const targetPid of pidsToKill) {
+      if (child?.pid === targetPid) continue;
+      if (!this.isPidAlive(targetPid)) continue;
       if (process.platform === 'win32') {
-        await execFileAsync('taskkill', ['/PID', String(job.pid), '/T', '/F'], {
+        logProcessKillAudit({
+          pid: targetPid,
+          method: 'taskkill/T/F',
+          reason: `compute:killLocalJob:${jobId}`,
+          command: job.command,
+        });
+        await execFileAsync('taskkill', ['/PID', String(targetPid), '/T', '/F'], {
           timeout: 5000,
           windowsHide: true,
         }).catch(() => {});
       } else {
+        logProcessKillAudit({
+          pid: targetPid,
+          method: 'SIGTERM',
+          reason: `compute:killLocalJob:${jobId}`,
+          command: job.command,
+        });
         try {
-          process.kill(-job.pid, 'SIGTERM');
+          process.kill(-targetPid, 'SIGTERM');
         } catch {
           try {
-            process.kill(job.pid, 'SIGTERM');
+            process.kill(targetPid, 'SIGTERM');
           } catch {
             // already exited
           }
@@ -1146,10 +1462,11 @@ export class ComputeManager {
     if (!existing) return;
     existing.closed = true;
     this.tunnels.delete(nodeId);
-    killProcessTree(existing.child);
+    killProcessTree(existing.child, `compute:closeTunnel:${nodeId}`);
   }
 
   closeAll(): void {
+    this.stopDetachedLocalJobWatcher();
     for (const nodeId of Array.from(this.tunnels.keys())) {
       this.closeNodeTunnel(nodeId);
     }
@@ -1978,6 +2295,7 @@ export class ComputeManager {
       'Guidelines:',
       '1. Keep code editing, reading, git, and quick 1–5s dev checks in workspace_shell.',
       '2. For MATLAB (-batch), Python simulations, training, or parameter sweeps, use compute_run and ALWAYS set `estimatedMinutes` and `recommendedTarget` ("local" or "remote") honestly:',
+      '   - Local compute_run launches fully detached from The Team\'s process tree with disk-file logging (zero pipes) and automatically re-attaches across app restarts — do NOT use WMI / Start-Process workarounds inside workspace_shell.',
       '   - Local tasks < 30 min (`recommendedTarget="local"`, `estimatedMinutes < 30`): run silently with zero approval card or popup.',
       '   - Heavy tasks >= 30 min (local or remote) or remote compute jobs: pop the Compute Routing Card with your recommended device highlighted and 40s auto-confirm.',
       '3. Supply a concise `label`, optional `recommendationReason`, `onCompletePrompt` for long jobs, and `pullPaths` for expected plots/CSVs.',

@@ -550,6 +550,21 @@ export class ContextEngine {
 
       parts.push(CHAT_UI_CAPABILITIES_PROMPT);
 
+      if (request.provider === 'gemini-local' || request.provider === 'codex-local') {
+        const subagentToolHint =
+          request.provider === 'gemini-local'
+            ? 'native subagent tools (`invoke_subagent` / `run_workflow`)'
+            : 'native multi-agent v2 subagent tools (`spawn_agent` / `send_input` / `wait`)';
+        parts.push(
+          [
+            '<subagent_guidance>',
+            `For complex multi-module audits, broad literature/codebase searches, or independent parallel subtasks that would otherwise bloat this main context, proactively delegate to your ${subagentToolHint} and return concise synthesized findings.`,
+            'Keep simple single-step checks direct in the main turn; reserve The Team peer bridge (`peer_consult`/`peer_dispatch`) for cross-model collaboration with other AI teammates.',
+            '</subagent_guidance>',
+          ].join('\n'),
+        );
+      }
+
       const ws = this.store.getWorkspace(request.workspaceId);
       if (ws?.extraRootPaths && ws.extraRootPaths.length > 0) {
         const mapper = new VirtualPathMapper(ws.rootPath, ws.extraRootPaths);
@@ -699,6 +714,10 @@ export class ContextEngine {
 
     if (request.peerBridgePrompt?.trim()) {
       parts.push(request.peerBridgePrompt.trim());
+    }
+
+    if (request.literaturePrompt?.trim()) {
+      parts.push(request.literaturePrompt.trim());
     }
 
     if (request.dispatch) {

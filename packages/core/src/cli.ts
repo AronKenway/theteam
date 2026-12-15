@@ -12,13 +12,26 @@ process.on('unhandledRejection', (reason) => {
 });
 
 async function main() {
-  const daemon = await startDaemonServer({ port });
-  console.log(`[theteam-core] Daemon listening on ${daemon.url} (ws: ws://${daemon.host}:${daemon.port}/ws)`);
+  let shuttingDown = false;
+  let daemonRef: Awaited<ReturnType<typeof startDaemonServer>> | null = null;
 
   const shutdown = async () => {
-    await daemon.close();
+    if (shuttingDown) return;
+    shuttingDown = true;
+    try {
+      if (daemonRef) await daemonRef.close();
+    } catch {
+      // ignore errors during shutdown
+    }
     process.exit(0);
   };
+
+  const daemon = await startDaemonServer({
+    port,
+    onShutdownRequested: () => void shutdown(),
+  });
+  daemonRef = daemon;
+  console.log(`[theteam-core] Daemon listening on ${daemon.url} (ws: ws://${daemon.host}:${daemon.port}/ws)`);
 
   process.on('SIGINT', () => void shutdown());
   process.on('SIGTERM', () => void shutdown());

@@ -149,6 +149,92 @@ describe('Adapter Event Normalizers', () => {
     ]);
   });
 
+  it('inserts clean paragraph breaks between multi-step progress updates across Gemini/Agy, Codex, and Claude', () => {
+    // 1. Antigravity CLI (agy): multiple agent_response steps interleaved with tool calls
+    const agyEvents: NormalizedEvent[] = [];
+    const agyState = createGeminiStreamState();
+    const emitAgy = (e: NormalizedEvent) => agyEvents.push(e);
+    // Intra-step token deltas inside step 2 must stay glued together
+    normalizeGeminiEvent(
+      { event: 'step_update', step_update: { step_index: 2, state: 'ACTIVE', step_type: 'agent_response', text_delta: 'Aron，收到指令！' } },
+      'r-multi-agy',
+      agyState,
+      emitAgy,
+    );
+    normalizeGeminiEvent(
+      { event: 'step_update', step_update: { step_index: 2, state: 'ACTIVE', step_type: 'agent_response', text_delta: '正在检查磁盘。' } },
+      'r-multi-agy',
+      agyState,
+      emitAgy,
+    );
+    normalizeGeminiEvent(
+      { event: 'step_update', step_update: { step_index: 3, state: 'DONE', step_type: 'tool', tool_name: 'run_command', tool_info: { output: 'ok' } } },
+      'r-multi-agy',
+      agyState,
+      emitAgy,
+    );
+    // New step_index=4 after tool call MUST start on a fresh Markdown paragraph
+    normalizeGeminiEvent(
+      { event: 'step_update', step_update: { step_index: 4, state: 'ACTIVE', step_type: 'agent_response', text_delta: '已核实 5070 状态。' } },
+      'r-multi-agy',
+      agyState,
+      emitAgy,
+    );
+    // Step ending with single \n followed by new step completes to \n\n (no triple newline)
+    normalizeGeminiEvent(
+      { event: 'step_update', step_update: { step_index: 4, state: 'ACTIVE', step_type: 'agent_response', text_delta: '\n' } },
+      'r-multi-agy',
+      agyState,
+      emitAgy,
+    );
+    normalizeGeminiEvent(
+      { event: 'step_update', step_update: { step_index: 6, state: 'ACTIVE', step_type: 'agent_response', text_delta: '好消息：插值完成。' } },
+      'r-multi-agy',
+      agyState,
+      emitAgy,
+    );
+    expect(agyState.finalText).toBe('Aron，收到指令！正在检查磁盘。\n\n已核实 5070 状态。\n\n好消息：插值完成。');
+    expect(agyEvents.filter((e) => e.type === 'text.delta').map((e) => e.delta).join('')).toBe(agyState.finalText);
+
+    // 2. Codex JSONL: multiple agent_message items across a tool call + multi_agent_v2 subagent telemetry
+    const codexEvents: NormalizedEvent[] = [];
+    const codexState = createCodexStreamState();
+    const emitCodex = (e: NormalizedEvent) => codexEvents.push(e);
+    normalizeCodexEvent({ type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: '正在查看配置。' } }, 'r-multi-cdx', codexState, emitCodex);
+    normalizeCodexEvent({ type: 'item.started', item: { id: 'c1', type: 'command_execution', command: 'ls' } }, 'r-multi-cdx', codexState, emitCodex);
+    normalizeCodexEvent({ type: 'item.started', item: { id: 'sa1', type: 'collab_agent_tool_call', tool: 'spawn_agent', prompt: 'Audit module A' } }, 'r-multi-cdx', codexState, emitCodex);
+    normalizeCodexEvent({ type: 'item.completed', item: { id: 'sa1', type: 'collab_agent_tool_call', tool: 'spawn_agent', status: 'completed', result: 'ok' } }, 'r-multi-cdx', codexState, emitCodex);
+    normalizeCodexEvent({ type: 'item.completed', item: { id: 'm2', type: 'agent_message', text: '配置确认无误。' } }, 'r-multi-cdx', codexState, emitCodex);
+    expect(codexState.finalText).toBe('正在查看配置。\n\n配置确认无误。');
+    expect(codexEvents.some((e) => e.type === 'tool.started' && e.toolName === 'spawn_agent')).toBe(true);
+    expect(codexEvents.some((e) => e.type === 'tool.finished' && e.callId === 'sa1' && e.ok)).toBe(true);
+
+    const cdxArgs = buildCodexArgs(
+      {
+        runId: 'r-ma2',
+        workspaceId: 'w1',
+        taskId: 't1',
+        provider: 'codex-local',
+        permission: 'guided',
+        sessionStrategy: 'fresh',
+        userMessage: 'hi',
+        contextPack: { items: [], estimatedTokens: 0, renderedPromptPrefix: '' },
+        requireStructuredHandoff: false,
+      },
+      process.cwd(),
+    );
+    expect(cdxArgs).toContain('features.multi_agent_v2=true');
+
+    // 3. Claude VPS: separate content blocks (including single trailing newline) never mash together
+    const claudeState = createClaudeStreamState();
+    const emitClaude = () => {};
+    normalizeClaudeEvent({ type: 'stream_event', event: { type: 'content_block_start', content_block: { type: 'text' } } }, 'r-multi-cld', claudeState, emitClaude);
+    normalizeClaudeEvent({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '第一步完成。\n' } } }, 'r-multi-cld', claudeState, emitClaude);
+    normalizeClaudeEvent({ type: 'stream_event', event: { type: 'content_block_start', content_block: { type: 'text' } } }, 'r-multi-cld', claudeState, emitClaude);
+    normalizeClaudeEvent({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '第二步结果如下。' } } }, 'r-multi-cld', claudeState, emitClaude);
+    expect(claudeState.finalText).toBe('第一步完成。\n\n第二步结果如下。');
+  });
+
   it('normalizes Claude VPS stream-json events', () => {
     const events: NormalizedEvent[] = [];
     const state = createClaudeStreamState();

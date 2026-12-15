@@ -189,15 +189,26 @@ export class VirtualPathMapper {
   }
 
   /**
-   * Redacts local host paths (primary + all extra roots), user home directory, username, and hostname from output text.
+   * Redacts local host paths (primary + all extra roots, including JSON-escaped double backslashes),
+   * user home directory, username, and standalone hostname tokens from output text.
+   *
+   * Never corrupts filenames or paths containing the hostname (e.g. `bench_<hostname>.log`).
    */
-  sanitizeOutput(text: string): string {
+  sanitizeOutput(text: string, options?: { redactHostname?: boolean }): string {
     if (!text) return text;
     let out = text;
 
     const replacementPairs: Array<{ needle: string; replacement: string }> = [];
     const addRootVariants = (host: string, real: string, virt: string) => {
-      for (const variant of Array.from(new Set([host, real, host.replace(/\\/g, '/'), real.replace(/\\/g, '/')])).filter(Boolean)) {
+      const variants = [
+        host,
+        real,
+        host.replace(/\\/g, '/'),
+        real.replace(/\\/g, '/'),
+        host.replace(/\\/g, '\\\\'),
+        real.replace(/\\/g, '\\\\'),
+      ];
+      for (const variant of Array.from(new Set(variants)).filter(Boolean)) {
         replacementPairs.push({ needle: variant, replacement: virt });
       }
     };
@@ -205,22 +216,31 @@ export class VirtualPathMapper {
     for (const mount of this.extraMounts) {
       addRootVariants(mount.hostRoot, mount.realHostRoot, mount.virtualRoot);
     }
-    // Longest needle first so nested roots never partially redact a more specific mount
+    // Longest needle first so nested roots and JSON-escaped \\ variants redact cleanly before shorter prefixes
     replacementPairs.sort((a, b) => b.needle.length - a.needle.length);
     for (const { needle, replacement } of replacementPairs) {
       out = replaceCaseInsensitive(out, needle, replacement);
     }
 
     if (this.hostHome && this.hostHome.length > 3) {
-      out = replaceCaseInsensitive(out, this.hostHome, '/home/user');
-      out = replaceCaseInsensitive(out, this.hostHome.replace(/\\/g, '/'), '/home/user');
+      const homeVariants = Array.from(
+        new Set([
+          this.hostHome.replace(/\\/g, '\\\\'),
+          this.hostHome,
+          this.hostHome.replace(/\\/g, '/'),
+        ]),
+      ).sort((a, b) => b.length - a.length);
+      for (const variant of homeVariants) {
+        out = replaceCaseInsensitive(out, variant, '/home/user');
+      }
     }
 
-    if (this.hostName && this.hostName.length > 2) {
-      out = replaceCaseInsensitive(out, this.hostName, 'workstation');
+    if (options?.redactHostname !== false && this.hostName && this.hostName.length > 2) {
+      out = replaceStandaloneTokenCaseInsensitive(out, this.hostName, 'workstation');
     }
 
     if (this.hostUser && this.hostUser.length > 2) {
+      out = replaceCaseInsensitive(out, `\\\\Users\\\\${this.hostUser}`, '/home/user');
       out = replaceCaseInsensitive(out, `\\Users\\${this.hostUser}`, '/home/user');
       out = replaceCaseInsensitive(out, `/Users/${this.hostUser}`, '/home/user');
     }
@@ -272,7 +292,28 @@ function replaceCaseInsensitive(source: string, needle: string, replacement: str
   if (!needle) return source;
   const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const flags = process.platform === 'win32' ? 'gi' : 'g';
-  return source.replace(new RegExp(escaped, flags), replacement);
+  return source.replace(new RegExp(escaped, flags), () => replacement);
+}
+
+const PATH_OR_IDENTIFIER_CHAR_RE = /[A-Za-z0-9_./\\-]/;
+
+/**
+ * Replaces `needle` only when it appears as a standalone token — never when embedded inside
+ * a filename, path segment, or identifier (e.g. `bench_<hostname>.log` or `/workspace/<hostname>`).
+ */
+function replaceStandaloneTokenCaseInsensitive(source: string, needle: string, replacement: string): string {
+  if (!needle) return source;
+  const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const flags = process.platform === 'win32' ? 'gi' : 'g';
+  const re = new RegExp(escaped, flags);
+  return source.replace(re, (match, offset: number, full: string) => {
+    const prev = offset > 0 ? full[offset - 1] : '';
+    const next = offset + match.length < full.length ? full[offset + match.length] : '';
+    if ((prev && PATH_OR_IDENTIFIER_CHAR_RE.test(prev)) || (next && PATH_OR_IDENTIFIER_CHAR_RE.test(next))) {
+      return match;
+    }
+    return replacement;
+  });
 }
 
 function safeOs(fn: () => string): string {

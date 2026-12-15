@@ -495,14 +495,75 @@ export async function probeCliVersion(command: string, args: string[] = ['--vers
   }
 }
 
-export function killProcessTree(child: ChildProcess): void {
+export interface ProcessKillAuditEntry {
+  pid: number;
+  method: string;
+  reason: string;
+  command?: string;
+}
+
+let processKillLogDir: string | null = null;
+const MAX_KILL_LOG_BYTES = 2 * 1024 * 1024;
+
+export function setProcessKillLogDir(dir: string | null): void {
+  processKillLogDir = dir?.trim() || null;
+}
+
+export function logProcessKillAudit(entry: ProcessKillAuditEntry): void {
+  const ts = new Date().toISOString();
+  const cmdPart = entry.command ? ` cmd=${JSON.stringify(entry.command.slice(0, 220))}` : '';
+  const line = `[process-kill ${ts}] pid=${entry.pid} method=${entry.method} reason=${JSON.stringify(entry.reason)}${cmdPart}`;
+  try {
+    console.error(line);
+  } catch {
+    // ignore stderr write failure
+  }
+  if (!processKillLogDir) return;
+  try {
+    const logPath = path.join(processKillLogDir, 'process-kill.log');
+    fs.mkdirSync(processKillLogDir, { recursive: true });
+    try {
+      const st = fs.statSync(logPath);
+      if (st.size > MAX_KILL_LOG_BYTES) {
+        const prevPath = path.join(processKillLogDir, 'process-kill.prev.log');
+        try {
+          fs.renameSync(logPath, prevPath);
+        } catch {
+          // ignore rotate failure
+        }
+      }
+    } catch {
+      // file does not exist yet
+    }
+    fs.appendFileSync(logPath, `${line}\n`, 'utf8');
+  } catch {
+    // audit log must never throw during cleanup
+  }
+}
+
+export function killProcessTree(child: ChildProcess, reason = 'unspecified'): void {
   if (!child.pid) return;
+  const cmdSummary = Array.isArray(child.spawnargs) && child.spawnargs.length > 0
+    ? child.spawnargs.join(' ')
+    : child.spawnfile || undefined;
   if (process.platform === 'win32') {
+    logProcessKillAudit({
+      pid: child.pid,
+      method: 'taskkill/T/F',
+      reason,
+      command: cmdSummary,
+    });
     spawn('taskkill', ['/pid', String(child.pid), '/t', '/f'], {
       stdio: 'ignore',
       windowsHide: true,
     });
   } else {
+    logProcessKillAudit({
+      pid: child.pid,
+      method: 'SIGTERM',
+      reason,
+      command: cmdSummary,
+    });
     try {
       child.kill('SIGTERM');
     } catch {

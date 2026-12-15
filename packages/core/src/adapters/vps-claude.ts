@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import type { NormalizedEvent, ProviderHealth, RunRequest, VpsProfile } from '@theteam/shared';
 import { JsonLineParser } from './jsonl-parser.js';
+import { separatorBeforeNewTextSegment } from './text-segment.js';
 import type { RunExecutionContext, WorkerAdapter, WorkerRunResult } from './types.js';
 import { LocalMcpBridgeHandler } from '../bridge/local-mcp-server.js';
 import {
@@ -17,7 +18,7 @@ import { killProcessTree } from '../process-utils.js';
 
 const DISABLED_VPS_TOOLS = 'Bash,Read,Edit,Write,Glob,Grep,NotebookEdit,TodoWrite';
 const READONLY_DISABLED_MCP_TOOLS =
-  'mcp__myharness__workspace_write,mcp__myharness__workspace_edit,mcp__myharness__workspace_shell,mcp__myharness__compute_run,mcp__myharness__compute_kill_job,mcp__myharness__compute_sync_pull,mcp__myharness__compute_nas_push,mcp__myharness__compute_nas_pull';
+  'mcp__myharness__workspace_write,mcp__myharness__workspace_edit,mcp__myharness__workspace_shell,mcp__myharness__compute_run,mcp__myharness__compute_kill_job,mcp__myharness__compute_sync_pull,mcp__myharness__compute_nas_push,mcp__myharness__compute_nas_pull,mcp__myharness__literature_fetch_oa';
 
 function formatCompactContextTokens(tokens: number): string {
   if (tokens >= 1000) {
@@ -41,6 +42,10 @@ function formatClaudeToolPrepLabel(rawName: string): string {
     peer_consult: '协同询问其他模型',
     peer_dispatch: '派发任务给其他模型',
     peer_run_status: '查询协作者进度',
+    peer_dispatch_status: '查询派发任务进度',
+    peer_dispatch_cancel: '撤回已派发子任务',
+    Agent: '启动内部子代理',
+    Task: '启动内部子代理',
     compute_status: '检测算力设备状态',
     compute_run: '调度算力节点运行任务',
     compute_job_logs: '查看远程算力任务日志',
@@ -50,6 +55,9 @@ function formatClaudeToolPrepLabel(rawName: string): string {
     compute_nas_push: '归档计算结果到 NAS',
     compute_nas_pull: '从 NAS 拉取数据',
     ask_user_question: '发起交互式选择题',
+    literature_search: '检索官方学术文献库',
+    literature_resolve_doi: '核查 DOI 与引文元数据',
+    literature_fetch_oa: '拉取开放获取/订阅全文',
     WebSearch: '联网搜索',
     WebFetch: '抓取网页内容',
     ToolSearch: '检索可用工具',
@@ -63,6 +71,7 @@ export interface ClaudeStreamState {
   sawStreamEvents: boolean;
   hasTurnModelProgress: boolean;
   hadStructuredError: boolean;
+  pendingTextBreak?: boolean;
   awaitingReconnectNotice?: boolean;
   mcpBridgeStatus?: string;
   pendingBuiltinTools: Map<string, number>;
@@ -217,9 +226,8 @@ export function normalizeClaudeEvent(
       }
       if (cb.type === 'text') {
         emit({ type: 'status.updated', runId, status: '正在生成回复...', ts: now });
-        if (state.finalText.length > 0 && !state.finalText.endsWith('\n')) {
-          state.finalText += '\n\n';
-          emit({ type: 'text.delta', runId, delta: '\n\n', ts: now });
+        if (state.finalText.trim().length > 0) {
+          state.pendingTextBreak = true;
         }
       }
       if (cb.type === 'tool_use' && typeof cb.name === 'string') {
@@ -249,8 +257,13 @@ export function normalizeClaudeEvent(
     if (ev.type === 'content_block_delta') {
       const delta = (ev.delta ?? {}) as Record<string, unknown>;
       if (delta.type === 'text_delta' && typeof delta.text === 'string' && delta.text) {
-        state.finalText += delta.text;
-        emit({ type: 'text.delta', runId, delta: delta.text, ts: now });
+        const sep = state.pendingTextBreak ? separatorBeforeNewTextSegment(state.finalText, delta.text) : '';
+        const chunk = `${sep}${delta.text}`;
+        if (delta.text.trim().length > 0 || sep) {
+          state.pendingTextBreak = false;
+        }
+        state.finalText += chunk;
+        emit({ type: 'text.delta', runId, delta: chunk, ts: now });
       } else if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string' && delta.thinking) {
         emit({ type: 'thinking.delta', runId, delta: delta.thinking, ts: now });
       }
@@ -278,10 +291,13 @@ export function normalizeClaudeEvent(
       const b = block as Record<string, unknown>;
       if (b.type === 'text' && typeof b.text === 'string' && b.text) {
         if (!state.finalText.endsWith(b.text)) {
-          const delta = b.text.startsWith(state.finalText) ? b.text.slice(state.finalText.length) : b.text;
+          const isPrefixExtension = b.text.startsWith(state.finalText);
+          const delta = isPrefixExtension ? b.text.slice(state.finalText.length) : b.text;
           if (delta) {
-            state.finalText += delta;
-            emit({ type: 'text.delta', runId, delta, ts: now });
+            const sep = !isPrefixExtension ? separatorBeforeNewTextSegment(state.finalText, delta) : '';
+            const chunk = `${sep}${delta}`;
+            state.finalText += chunk;
+            emit({ type: 'text.delta', runId, delta: chunk, ts: now });
           }
         }
       } else if (b.type === 'thinking' && typeof b.thinking === 'string' && b.thinking) {
@@ -908,7 +924,9 @@ export class VpsClaudeAdapter implements WorkerAdapter {
       consultPeer: ctx.consultPeer,
       dispatchPeer: ctx.dispatchPeer,
       getPeerRunStatus: ctx.getPeerRunStatus,
+      cancelPeerDispatch: ctx.cancelPeerDispatch,
       computeBridge: ctx.computeBridge,
+      literatureBridge: ctx.literatureBridge,
       abortSignal: ctx.abortSignal,
     });
 
@@ -920,18 +938,22 @@ export class VpsClaudeAdapter implements WorkerAdapter {
       'workspace_read natively supports viewing PNG/JPG/WEBP/GIF image files AND video files (MP4/MOV/AVI/MKV/WEBM via auto-extracted metadata + timestamped keyframe images, even in read-only mode without shell) under /workspace/ — inspect them directly instead of claiming you cannot view images or videos.',
       'All primary project paths start with /workspace/. If this project also links additional local folders, they are mounted at /extra/<alias>/ and accessible through all workspace_* tools (workspace_tree, workspace_read, workspace_search, workspace_write, workspace_edit, workspace_shell). Never assume project files exist on the remote Linux host outside these mounted paths.',
       'When running MATLAB or external tools via workspace_shell, always use non-interactive exit flags (e.g. `matlab -batch "..."`) and clean up any temporary background processes before finishing so no orphan MATLAB or tool instances remain open.',
+      'For complex parallel research, inspecting many independent files/modules, or checking multiple hypotheses without bloating the main context, proactively use your native `Agent` subagent tool — ALWAYS set `subagent_type="general-purpose"` (NEVER `"Explore"`, because VPS built-in Read/Grep/Glob are disabled and only `general-purpose` inherits `mcp__myharness__*` workspace tools and WebSearch). Keep simple single-step lookups direct in the main turn, and reserve `peer_consult`/`peer_dispatch` for cross-model collaboration with Gemini or Codex.',
       'If workspace tools are unavailable or fail, refer to this workspace as "The Team 本地工作区" (never call it "MyHarness").',
       ctx.consultPeer
         ? 'You ALSO have `mcp__myharness__peer_consult` to directly consult or debate with the two other live local models in The Team (`codex-local` = OpenAI Codex CLI, `gemini-local` = Google Antigravity/Gemini CLI) in read-only mode whenever you want a second opinion, design critique, or code review.'
         : '',
       ctx.dispatchPeer && request.permission !== 'read-only'
-        ? 'When the user wants another model to actually do work (write code, run tests, package), call `mcp__myharness__peer_dispatch` instead of asking the user to @-mention it; it starts a real run for that model with your permission level and returns a runId (check it with `mcp__myharness__peer_dispatch_status`). Writing "@gemini" or "@codex" in your reply does NOT dispatch anything.'
+        ? 'When the user wants another model to actually do work (write code, run tests, package), call `mcp__myharness__peer_dispatch` instead of asking the user to @-mention it; it starts a real run for that model with your permission level and returns a runId (check it with `mcp__myharness__peer_dispatch_status`, and if your plan changes you may cancel only your own dispatched sub-run with `mcp__myharness__peer_dispatch_cancel`). Writing "@gemini" or "@codex" in your reply does NOT dispatch anything.'
         : '',
       request.attachments?.length
         ? 'The user attached local files/screenshots/videos/documents in <attached_files>. Office/PDF documents (DOCX/PPTX/XLSX/PDF) are auto-extracted; call `mcp__myharness__workspace_read_attachment` with the given filename to inspect images, video keyframes, or full/paginated document text (works even in read-only mode).'
         : '',
       ctx.computeBridge
         ? 'Unified local + remote compute tools (`mcp__myharness__compute_status`, `compute_run`, `compute_job_logs`, `compute_kill_job`, `compute_sync_pull`) are available per <compute_nodes>. Use `compute_run` for MATLAB/Python/heavy simulations so short runs return inline (~60s) and longer runs automatically detach to the zero-token background watchdog without timing out.'
+        : '',
+      ctx.literatureBridge
+        ? 'Official academic literature tools (`mcp__myharness__literature_search`, `literature_resolve_doi`, `literature_fetch_oa`) are available per <literature_tools>. Always use them to search papers, verify DOIs, and pull legal OA or subscribed Elsevier/Springer full text into /workspace/ before citing.'
         : '',
     ]
       .filter(Boolean)

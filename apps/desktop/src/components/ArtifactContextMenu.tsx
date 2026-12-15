@@ -1,8 +1,14 @@
 import React, { useEffect } from 'react';
 import { createPortal } from 'react-dom';
-import { Copy, ExternalLink, Eye, Folder, FolderOpen } from 'lucide-react';
+import { Copy, ExternalLink, Eye, Files, Folder, FolderOpen, Image as ImageIcon } from 'lucide-react';
 import type { ArtifactItem } from '@theteam/shared';
-import { copyTextToClipboard, openExternalPath, revealInExplorer } from '../lib/api';
+import {
+  copyArtifactImageToClipboard,
+  copyFileToClipboard,
+  copyTextToClipboard,
+  openExternalPath,
+  revealInExplorer,
+} from '../lib/api';
 
 export interface ArtifactMenuState {
   x: number;
@@ -40,8 +46,9 @@ export const ArtifactContextMenu: React.FC<ArtifactContextMenuProps> = ({
 
   if (!menu) return null;
   const { artifact, x, y } = menu;
-  const menuW = 228;
-  const menuH = onPreview ? 236 : 198;
+  const isImage = artifact.kind === 'image';
+  const menuW = 248;
+  const menuH = (onPreview ? 278 : 242) + (isImage ? 36 : 0);
   const left = Math.max(8, Math.min(x, window.innerWidth - menuW - 12));
   const top = Math.max(8, Math.min(y, window.innerHeight - menuH - 12));
 
@@ -59,7 +66,7 @@ export const ArtifactContextMenu: React.FC<ArtifactContextMenuProps> = ({
       />
       <div
         style={{ left, top }}
-        className="prism-popover animate-prism-pop fixed z-[9999] w-56 rounded-xl p-1.5 text-xs text-[var(--text-primary)]"
+        className="prism-popover animate-prism-pop fixed z-[9999] w-[248px] rounded-xl p-1.5 text-xs text-[var(--text-primary)]"
       >
         <div className="mb-1 border-b border-[var(--border-subtle)] px-2.5 py-1.5">
           <div className="truncate font-semibold text-[var(--text-primary)]" title={artifact.title}>
@@ -69,6 +76,44 @@ export const ArtifactContextMenu: React.FC<ArtifactContextMenuProps> = ({
             {artifact.localPath}
           </div>
         </div>
+
+        <button
+          type="button"
+          onClick={async () => {
+            onClose();
+            const res = await copyFileToClipboard(artifact.localPath);
+            if (res.ok) {
+              onCopied?.(`已复制文件「${artifact.title}」，可直接 Ctrl+V 粘贴`);
+            } else {
+              onCopied?.(res.error || '复制文件失败');
+            }
+          }}
+          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left font-medium transition hover:bg-[var(--bg-hover)]"
+        >
+          <Files className="h-3.5 w-3.5 text-emerald-400" />
+          <span>复制文件（直接粘贴出去）</span>
+        </button>
+
+        {isImage && (
+          <button
+            type="button"
+            onClick={async () => {
+              onClose();
+              const res = await copyArtifactImageToClipboard(artifact.workspaceId, artifact.id);
+              if (res.ok) {
+                onCopied?.(`已复制图片画面「${artifact.title}」`);
+              } else {
+                onCopied?.(res.error || '复制图片失败');
+              }
+            }}
+            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition hover:bg-[var(--bg-hover)]"
+          >
+            <ImageIcon className="h-3.5 w-3.5 text-[#5CC6FC]" />
+            <span>复制图片画面</span>
+          </button>
+        )}
+
+        <div className="my-1 border-t border-[var(--border-subtle)]" />
 
         {onPreview && (
           <button

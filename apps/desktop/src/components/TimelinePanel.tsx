@@ -1146,7 +1146,7 @@ const RunBubbleRow = memo(function RunBubbleRow({
                       e.stopPropagation();
                       onArtifactContextMenu?.(e, art);
                     }}
-                    title={`${art.localPath}\n左键预览 · 右键：默认软件打开 / 打开所在文件夹 / 复制路径`}
+                    title={`${art.localPath}\n左键预览 · 右键：复制文件（可直接粘贴） / 默认打开 / 打开所在文件夹`}
                     className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-canvas)]/70 px-3 py-1 text-xs font-medium text-[var(--text-primary)] hover:border-[var(--accent)]"
                   >
                     <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />

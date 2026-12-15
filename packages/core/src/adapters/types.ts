@@ -56,6 +56,38 @@ export interface PeerRunStatus {
 
 export type PeerRunStatusHandler = (runId: string) => PeerRunStatus | null;
 
+export interface PeerDispatchCancelResult {
+  runId: string;
+  peer: ProviderId;
+  cancelled: boolean;
+  previousStatus: string;
+  message: string;
+}
+
+/** Cancels a still-running sub-run that was dispatched by the calling run itself. */
+export type PeerDispatchCancelHandler = (
+  runId: string,
+  reason?: string,
+) => Promise<PeerDispatchCancelResult>;
+
+export interface LiteratureToolBridge {
+  search: (req: {
+    query: string;
+    limit?: number;
+    yearFrom?: number;
+    yearTo?: number;
+    providers?: string[];
+    openAccessOnly?: boolean;
+  }) => Promise<string>;
+  resolveDoi: (req: { doi: string }) => Promise<string>;
+  fetchFullText: (req: {
+    doi?: string;
+    arxivId?: string;
+    subdir?: string;
+    filename?: string;
+  }) => Promise<string>;
+}
+
 export interface ComputeToolBridge {
   policy: ComputePolicy;
   preferredNodeId?: string;
@@ -112,7 +144,9 @@ export interface RunExecutionContext {
   consultPeer?: PeerConsultHandler;
   dispatchPeer?: PeerDispatchHandler;
   getPeerRunStatus?: PeerRunStatusHandler;
+  cancelPeerDispatch?: PeerDispatchCancelHandler;
   computeBridge?: ComputeToolBridge;
+  literatureBridge?: LiteratureToolBridge;
 }
 
 export interface WorkerRunResult {

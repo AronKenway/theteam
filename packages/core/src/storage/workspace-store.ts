@@ -22,6 +22,8 @@ import type {
   GoalSession,
   GoalStatus,
   GoalStepItem,
+  LiteratureConfig,
+  LiteratureCustomPortal,
   LocalComputePreferences,
   NasAuthMethod,
   NasAutoSyncMode,
@@ -39,6 +41,7 @@ import type {
   ResearchStage,
   RunRecord,
   SaveComputeNodeInput,
+  SaveLiteratureConfigInput,
   SaveNasStorageInput,
   SaveVpsProfileInput,
   StorageMode,
@@ -1186,6 +1189,233 @@ export class HarnessStore {
       )
       .run('nas_storage_config', JSON.stringify(next), now);
     return this.getNasStorageConfig();
+  }
+
+  // ---- Literature Search Enhancement Config (文献检索增强，密钥本地加密存储) ----
+
+  private readRawLiteratureRecord(): {
+    enabled: boolean;
+    contactEmail?: string;
+    downloadSubdir: string;
+    encryptedElsevierApiKey?: string;
+    encryptedElsevierInstToken?: string;
+    encryptedSemanticScholarApiKey?: string;
+    encryptedOpenAlexApiKey?: string;
+    encryptedSpringerApiKey?: string;
+    encryptedIeeeApiKey?: string;
+    customPortals: LiteratureCustomPortal[];
+    updatedAt?: string;
+  } {
+    const row = this.db
+      .prepare('SELECT value_json, updated_at FROM app_settings WHERE key = ?')
+      .get('literature_config') as { value_json: string; updated_at: string } | undefined;
+    const defaults = {
+      enabled: true,
+      contactEmail: undefined as string | undefined,
+      downloadSubdir: 'literature',
+      encryptedElsevierApiKey: undefined as string | undefined,
+      encryptedElsevierInstToken: undefined as string | undefined,
+      encryptedSemanticScholarApiKey: undefined as string | undefined,
+      encryptedOpenAlexApiKey: undefined as string | undefined,
+      encryptedSpringerApiKey: undefined as string | undefined,
+      encryptedIeeeApiKey: undefined as string | undefined,
+      customPortals: [] as LiteratureCustomPortal[],
+      updatedAt: row?.updated_at,
+    };
+    if (!row?.value_json) return defaults;
+    try {
+      const parsed = JSON.parse(row.value_json) as Record<string, unknown>;
+      const rawPortals = Array.isArray(parsed.customPortals) ? parsed.customPortals : [];
+      const customPortals: LiteratureCustomPortal[] = rawPortals
+        .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === 'object'))
+        .map((p, idx) => ({
+          id: typeof p.id === 'string' && p.id.trim() ? p.id.trim() : `portal-${idx + 1}`,
+          name: typeof p.name === 'string' ? p.name.trim() : '',
+          url: typeof p.url === 'string' ? p.url.trim() : '',
+          note: typeof p.note === 'string' && p.note.trim() ? p.note.trim() : undefined,
+        }))
+        .filter((p) => Boolean(p.name && /^https?:\/\//i.test(p.url)));
+      return {
+        enabled: parsed.enabled !== false,
+        contactEmail:
+          typeof parsed.contactEmail === 'string' && parsed.contactEmail.trim()
+            ? parsed.contactEmail.trim()
+            : undefined,
+        downloadSubdir:
+          typeof parsed.downloadSubdir === 'string' && parsed.downloadSubdir.trim()
+            ? parsed.downloadSubdir.trim()
+            : 'literature',
+        encryptedElsevierApiKey:
+          typeof parsed.encryptedElsevierApiKey === 'string' ? parsed.encryptedElsevierApiKey : undefined,
+        encryptedElsevierInstToken:
+          typeof parsed.encryptedElsevierInstToken === 'string' ? parsed.encryptedElsevierInstToken : undefined,
+        encryptedSemanticScholarApiKey:
+          typeof parsed.encryptedSemanticScholarApiKey === 'string' ? parsed.encryptedSemanticScholarApiKey : undefined,
+        encryptedOpenAlexApiKey:
+          typeof parsed.encryptedOpenAlexApiKey === 'string' ? parsed.encryptedOpenAlexApiKey : undefined,
+        encryptedSpringerApiKey:
+          typeof parsed.encryptedSpringerApiKey === 'string' ? parsed.encryptedSpringerApiKey : undefined,
+        encryptedIeeeApiKey:
+          typeof parsed.encryptedIeeeApiKey === 'string' ? parsed.encryptedIeeeApiKey : undefined,
+        customPortals,
+        updatedAt: row.updated_at,
+      };
+    } catch {
+      return defaults;
+    }
+  }
+
+  getLiteratureConfig(): LiteratureConfig {
+    const rec = this.readRawLiteratureRecord();
+    return {
+      enabled: rec.enabled,
+      contactEmail: rec.contactEmail,
+      downloadSubdir: rec.downloadSubdir,
+      hasElsevierApiKey: Boolean(rec.encryptedElsevierApiKey),
+      hasElsevierInstToken: Boolean(rec.encryptedElsevierInstToken),
+      hasSemanticScholarApiKey: Boolean(rec.encryptedSemanticScholarApiKey),
+      hasOpenAlexApiKey: Boolean(rec.encryptedOpenAlexApiKey),
+      hasSpringerApiKey: Boolean(rec.encryptedSpringerApiKey),
+      hasIeeeApiKey: Boolean(rec.encryptedIeeeApiKey),
+      customPortals: rec.customPortals,
+      updatedAt: rec.updatedAt,
+    };
+  }
+
+  getLiteratureSecrets(): {
+    elsevierApiKey?: string;
+    elsevierInstToken?: string;
+    semanticScholarApiKey?: string;
+    openAlexApiKey?: string;
+    springerApiKey?: string;
+    ieeeApiKey?: string;
+  } {
+    const rec = this.readRawLiteratureRecord();
+    return {
+      elsevierApiKey: rec.encryptedElsevierApiKey
+        ? this.secrets.decrypt(rec.encryptedElsevierApiKey) ?? undefined
+        : undefined,
+      elsevierInstToken: rec.encryptedElsevierInstToken
+        ? this.secrets.decrypt(rec.encryptedElsevierInstToken) ?? undefined
+        : undefined,
+      semanticScholarApiKey: rec.encryptedSemanticScholarApiKey
+        ? this.secrets.decrypt(rec.encryptedSemanticScholarApiKey) ?? undefined
+        : undefined,
+      openAlexApiKey: rec.encryptedOpenAlexApiKey
+        ? this.secrets.decrypt(rec.encryptedOpenAlexApiKey) ?? undefined
+        : undefined,
+      springerApiKey: rec.encryptedSpringerApiKey
+        ? this.secrets.decrypt(rec.encryptedSpringerApiKey) ?? undefined
+        : undefined,
+      ieeeApiKey: rec.encryptedIeeeApiKey
+        ? this.secrets.decrypt(rec.encryptedIeeeApiKey) ?? undefined
+        : undefined,
+    };
+  }
+
+  saveLiteratureConfig(input: SaveLiteratureConfigInput): LiteratureConfig {
+    const cur = this.readRawLiteratureRecord();
+
+    let contactEmail = cur.contactEmail;
+    if (input.contactEmail !== undefined) {
+      const clean = input.contactEmail.trim();
+      if (clean && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean)) {
+        throw new Error(`无效的邮箱格式：${clean}`);
+      }
+      contactEmail = clean || undefined;
+    }
+
+    let downloadSubdir = cur.downloadSubdir;
+    if (input.downloadSubdir !== undefined) {
+      const clean = input.downloadSubdir
+        .trim()
+        .replace(/\\/g, '/')
+        .replace(/^\/+|\/+$/g, '');
+      if (clean.includes('..')) {
+        throw new Error('下载子目录不能包含 .. 路径跳转');
+      }
+      downloadSubdir = clean || 'literature';
+    }
+
+    const updateEnc = (
+      current: string | undefined,
+      nextPlain: string | undefined,
+      clearFlag: boolean | undefined,
+    ): string | undefined => {
+      if (clearFlag) return undefined;
+      if (nextPlain === undefined) return current;
+      const trimmed = nextPlain.trim();
+      return trimmed ? this.secrets.encrypt(trimmed) : current;
+    };
+
+    let customPortals = cur.customPortals;
+    if (input.customPortals !== undefined) {
+      customPortals = [];
+      for (const raw of input.customPortals.slice(0, 30)) {
+        const name = String(raw.name ?? '').trim();
+        const url = String(raw.url ?? '').trim();
+        const note = typeof raw.note === 'string' && raw.note.trim() ? raw.note.trim().slice(0, 200) : undefined;
+        if (!name || !url) continue;
+        if (!/^https?:\/\//i.test(url)) {
+          throw new Error(`文献入口 URL 必须以 http:// 或 https:// 开头：${url}`);
+        }
+        customPortals.push({
+          id: raw.id?.trim() || `portal-${randomUUID().slice(0, 8)}`,
+          name: name.slice(0, 80),
+          url: url.slice(0, 600),
+          note,
+        });
+      }
+    }
+
+    const next = {
+      enabled: input.enabled !== undefined ? Boolean(input.enabled) : cur.enabled,
+      contactEmail,
+      downloadSubdir,
+      encryptedElsevierApiKey: updateEnc(
+        cur.encryptedElsevierApiKey,
+        input.elsevierApiKey,
+        input.clearElsevierApiKey,
+      ),
+      encryptedElsevierInstToken: updateEnc(
+        cur.encryptedElsevierInstToken,
+        input.elsevierInstToken,
+        input.clearElsevierInstToken,
+      ),
+      encryptedSemanticScholarApiKey: updateEnc(
+        cur.encryptedSemanticScholarApiKey,
+        input.semanticScholarApiKey,
+        input.clearSemanticScholarApiKey,
+      ),
+      encryptedOpenAlexApiKey: updateEnc(
+        cur.encryptedOpenAlexApiKey,
+        input.openAlexApiKey,
+        input.clearOpenAlexApiKey,
+      ),
+      encryptedSpringerApiKey: updateEnc(
+        cur.encryptedSpringerApiKey,
+        input.springerApiKey,
+        input.clearSpringerApiKey,
+      ),
+      encryptedIeeeApiKey: updateEnc(
+        cur.encryptedIeeeApiKey,
+        input.ieeeApiKey,
+        input.clearIeeeApiKey,
+      ),
+      customPortals,
+    };
+
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO app_settings (key, value_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           value_json = excluded.value_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run('literature_config', JSON.stringify(next), now);
+    return this.getLiteratureConfig();
   }
 
   // ---- Workspaces ----

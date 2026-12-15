@@ -13,7 +13,7 @@ import {
   encodeComputeInviteCode,
   getBundledComputeAgentVersion,
 } from '../src/bridge/compute-manager.js';
-import { killProcessTree } from '../src/process-utils.js';
+import { killProcessTree, setProcessKillLogDir } from '../src/process-utils.js';
 import { HarnessStore } from '../src/storage/workspace-store.js';
 
 function getFreePort(): Promise<number> {
@@ -797,6 +797,77 @@ describe('ComputeManager & Python Compute Agent', () => {
       guestMgr.closeAll();
       adminStore.close();
       guestStore.close();
+    }
+  }, 30_000);
+
+  it('launches local background jobs detached with disk logs, re-attaches across manager restarts, and logs kills', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'theteam-local-detach-'));
+    const workDir = path.join(dataDir, 'proj');
+    fs.mkdirSync(workDir, { recursive: true });
+    tempDirs.push(dataDir);
+    setProcessKillLogDir(dataDir);
+
+    const store = new HarnessStore(dataDir);
+    const mgr1 = new ComputeManager(store);
+    let mgr2: ComputeManager | null = null;
+    try {
+      // 1. Launch a short ~2.2s local Python job and simulate daemon restart mid-run!
+      const job = await mgr1.runNodeJob('local', {
+        kind: 'python',
+        command: 'import time; print("STEP_1", flush=True); time.sleep(2.2); print("STEP_2_DONE", flush=True)',
+        label: 'Local Reattach Test',
+        subdir: workDir,
+      });
+      expect(job.id).toMatch(/^loc-/);
+      expect(job.pid).toBeGreaterThan(0);
+      expect(job.pidCreatedAt).toBeTruthy();
+
+      // Simulate daemon restart: drop mgr1 (without killing the detached job!) and create a brand-new mgr2
+      mgr1.closeAll();
+      mgr2 = new ComputeManager(store);
+
+      const exitEvents: string[] = [];
+      mgr2.onLocalJobExit((id) => exitEvents.push(id));
+
+      // Immediately after restart the detached job MUST still be observed as running (not failed -1)
+      const afterRestart = await mgr2.getNodeJobLogs('local', job.id, 0);
+      expect(['running', 'completed']).toContain(afterRestart.job.status);
+      if (afterRestart.job.status === 'running') {
+        expect(afterRestart.job.exitCode).toBeNull();
+      }
+
+      // Poll until completion via the new manager instance
+      let finalRes = afterRestart;
+      const deadline = Date.now() + 15_000;
+      while (finalRes.job.status === 'running' && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 300));
+        finalRes = await mgr2.getNodeJobLogs('local', job.id, 0);
+      }
+      expect(finalRes.job.status).toBe('completed');
+      expect(finalRes.job.exitCode).toBe(0);
+      expect(finalRes.content).toContain('STEP_1');
+      expect(finalRes.content).toContain('STEP_2_DONE');
+
+      // 2. Launch a long-sleeping local job, kill it cleanly, and verify process-kill.log audit record
+      const longJob = await mgr2.runNodeJob('local', {
+        kind: 'python',
+        command: 'import time; print("SLEEPING", flush=True); time.sleep(60)',
+        label: 'Local Kill Audit Test',
+        subdir: workDir,
+      });
+      await new Promise((r) => setTimeout(r, 600));
+      const killed = await mgr2.killNodeJob('local', longJob.id);
+      expect(killed.status).toBe('killed');
+
+      const killLogPath = path.join(dataDir, 'process-kill.log');
+      expect(fs.existsSync(killLogPath)).toBe(true);
+      const killLogText = fs.readFileSync(killLogPath, 'utf8');
+      expect(killLogText).toContain(`compute:killLocalJob:${longJob.id}`);
+    } finally {
+      setProcessKillLogDir(null);
+      mgr1.closeAll();
+      mgr2?.closeAll();
+      store.close();
     }
   }, 30_000);
 });

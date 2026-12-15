@@ -32,6 +32,34 @@ MAX_STDERR_LINES = 120
 ORPHAN_RUNNING_TIMEOUT_SEC = 240.0
 ORPHAN_FINISHED_TIMEOUT_SEC = 90.0
 EOF_GRACE_SEC = 2.0
+MCP_DISCONNECT_FAIL_SEC = float(os.environ.get("MYHARNESS_MCP_DISCONNECT_FAIL_SEC", "25.0"))
+
+
+def _build_mcp_error_line(raw_req_line: bytes, message: str) -> bytes | None:
+    try:
+        parsed = json.loads(raw_req_line.decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(parsed, dict) or parsed.get("id") is None:
+        return None
+    req_id = parsed.get("id")
+    method = str(parsed.get("method") or "")
+    if method == "tools/call":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "content": [{"type": "text", "text": f"Error: {message}"}],
+                "isError": True,
+            },
+        }
+    else:
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32001, "message": message},
+        }
+    return (json.dumps(resp) + "\n").encode("utf-8")
 
 
 def _pick_ram_temp_base() -> str | None:
@@ -92,6 +120,7 @@ class McpProxyForwarder:
         self._upstream_sock: socket.socket | None = None
         self._pending: OrderedDict[str, bytes] = OrderedDict()
         self._notifications: list[bytes] = []
+        self._disconnected_since: float | None = None
 
         self._server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -106,6 +135,7 @@ class McpProxyForwarder:
         if new_port <= 0:
             return
         with self._cond:
+            self._disconnected_since = None
             if new_port != self._upstream_port:
                 self._upstream_port = new_port
                 self._upstream_gen += 1
@@ -124,7 +154,24 @@ class McpProxyForwarder:
             else:
                 self._cond.notify_all()
 
+    def _fail_all_pending(self, message: str) -> None:
+        with self._cond:
+            pending_lines = list(self._pending.values())
+            self._pending.clear()
+            self._disconnected_since = None
+            relay = self._relay_sock
+        if relay is None or not pending_lines:
+            return
+        for raw_line in pending_lines:
+            err_line = _build_mcp_error_line(raw_line, message)
+            if err_line is not None:
+                try:
+                    relay.sendall(err_line)
+                except Exception:
+                    break
+
     def stop(self) -> None:
+        self._fail_all_pending("The Team harness session closed -- please retry this tool call.")
         with self._cond:
             self._stopped = True
             socks = [self._relay_sock, self._upstream_sock, self._server]
@@ -209,8 +256,12 @@ class McpProxyForwarder:
                     except Exception:
                         pass
                     self._upstream_sock = None
+                    if self._pending and self._disconnected_since is None:
+                        self._disconnected_since = time.monotonic()
                     self._cond.notify_all()
             else:
+                if self._pending and self._disconnected_since is None:
+                    self._disconnected_since = time.monotonic()
                 self._cond.notify_all()
 
     def _upstream_loop(self) -> None:
@@ -244,12 +295,16 @@ class McpProxyForwarder:
                         sock.sendall(notif_line)
                     self._notifications.clear()
 
+                connected_at = time.monotonic()
                 rfile = sock.makefile("rb", buffering=0)
                 while True:
                     resp_line = rfile.readline()
                     if not resp_line:
                         break
                     self._deliver_to_relay(resp_line)
+                if time.monotonic() - connected_at >= 2.0:
+                    with self._cond:
+                        self._disconnected_since = None
             except Exception:
                 pass
             finally:
@@ -261,6 +316,26 @@ class McpProxyForwarder:
                         sock.close()
                     except Exception:
                         pass
+
+            # Fail pending calls promptly if local harness stays disconnected beyond MCP_DISCONNECT_FAIL_SEC
+            # (instead of letting Claude wait 180s for MCP_TOOL_TIMEOUT when desktop restarted/crashed).
+            should_fail_msg: str | None = None
+            with self._cond:
+                if self._stopped:
+                    return
+                if self._pending:
+                    if self._disconnected_since is None:
+                        self._disconnected_since = time.monotonic()
+                    elif time.monotonic() - self._disconnected_since >= MCP_DISCONNECT_FAIL_SEC:
+                        should_fail_msg = (
+                            f"The Team local harness disconnected or is restarting "
+                            f"(no reconnect after {MCP_DISCONNECT_FAIL_SEC:g}s). "
+                            f"This tool call may not have executed; please retry once reconnected."
+                        )
+                else:
+                    self._disconnected_since = None
+            if should_fail_msg is not None:
+                self._fail_all_pending(should_fail_msg)
 
             # Brief wait before reconnect attempt (wakes immediately on set_upstream_port)
             with self._cond:
@@ -279,6 +354,7 @@ class McpProxyForwarder:
             pass
 
         with self._cond:
+            self._disconnected_since = None
             if resp_key is not None:
                 self._pending.pop(resp_key, None)
             relay = self._relay_sock

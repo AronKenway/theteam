@@ -49,6 +49,48 @@ describe('VirtualPathMapper', () => {
     expect(clean).toContain('/workspace');
     expect(clean).not.toContain(root);
     expect(clean).not.toContain(os.homedir());
+    if (os.hostname().length > 2) {
+      expect(clean).toContain('on workstation');
+    }
+  });
+
+  it('preserves filenames containing hostname and redacts JSON-escaped Windows root paths consistently', async () => {
+    const root = makeTempDir();
+    const host = os.hostname();
+    const logName = `bench_${host}.log`;
+    fs.writeFileSync(path.join(root, logName), `benchmark output for ${logName}\n`, 'utf8');
+    fs.writeFileSync(path.join(root, host), 'bare hostname file\n', 'utf8');
+
+    const mapper = new VirtualPathMapper(root);
+
+    // JSON-escaped double backslashes (e.g. from compute_run / workspace_shell JSON payloads) MUST also redact to /workspace
+    const jsonPayload = JSON.stringify({ cwd: root, file: path.join(root, logName), host });
+    const sanitizedJson = mapper.sanitizeOutput(jsonPayload);
+    expect(sanitizedJson).toContain('"/workspace"');
+    expect(sanitizedJson).toContain(logName);
+    expect(sanitizedJson).not.toContain(root.replace(/\\/g, '\\\\'));
+    if (host.length > 2) {
+      expect(sanitizedJson).toContain('"host":"workstation"');
+    }
+
+    // End-to-end MCP: workspace_tree must return the real readable filename so workspace_read never gets ENOENT
+    const mcp = new LocalMcpBridgeHandler({
+      runId: 'run-host-fname',
+      provider: 'claude-vps',
+      workspaceRoot: root,
+      permission: 'read-only',
+      emit: () => {},
+      requestApproval: async () => 'deny',
+    });
+    const tree = await mcp.executeTool('workspace_tree', {});
+    expect(tree).toContain(`/workspace/${logName}`);
+    expect(tree).toContain(`/workspace/${host}`);
+
+    const readLog = await mcp.executeTool('workspace_read', { path: `/workspace/${logName}` });
+    expect(readLog).toContain(`benchmark output for ${logName}`);
+
+    const readBare = await mcp.executeTool('workspace_read', { path: `/workspace/${host}` });
+    expect(readBare).toContain('bare hostname file');
   });
 
   it('builds sanitized env without leaking arbitrary secrets', () => {

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  BookOpen,
   CheckCircle2,
   Cpu,
   Download,
@@ -47,11 +48,12 @@ import {
   getSupportedEfforts,
 } from '../lib/modelCatalog';
 import { AgentAvatar, GROUP_MEMBERS, USER_AVATAR_PRESETS, type MemberConfig } from './MemberAvatars';
+import { LiteratureSettingsPanel } from './LiteratureSettingsPanel';
 import { RemoteAccessPanel } from './RemoteAccessPanel';
 import { VpsSetupPanel } from './VpsSetupPanel';
 
 export type PrismThemeId = 'obsidian' | 'warm-dark' | 'daylight' | 'alabaster';
-export type SettingsTabId = 'appearance' | 'profile' | 'models' | 'mcp' | 'skills' | 'remote';
+export type SettingsTabId = 'appearance' | 'profile' | 'models' | 'mcp' | 'skills' | 'literature' | 'remote';
 
 export const PRISM_THEMES: Array<{
   id: PrismThemeId;
@@ -143,6 +145,7 @@ const TABS: Array<{ id: SettingsTabId; label: string; desc: string; icon: React.
   { id: 'models', label: '模型与连接', desc: '三家参数 & VPS', icon: <Cpu className="h-4 w-4" /> },
   { id: 'mcp', label: 'MCP 服务', desc: '桥接与工具扩展', icon: <Plug className="h-4 w-4" /> },
   { id: 'skills', label: 'Skills 技能', desc: '/ 指令与工作流', icon: <Wand2 className="h-4 w-4" /> },
+  { id: 'literature', label: '文献检索增强', desc: '官方学术 API 与权限', icon: <BookOpen className="h-4 w-4" /> },
   { id: 'remote', label: '手机 / 多端', desc: '局域网扫码远程访问', icon: <Smartphone className="h-4 w-4" /> },
 ];
 
@@ -2081,6 +2084,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   )}
                 </div>
               </>
+            )}
+
+            {activeTab === 'literature' && (
+              <LiteratureSettingsPanel
+                activeWorkspace={activeWorkspace}
+                remoteMode={remoteMode}
+              />
             )}
 
             {activeTab === 'remote' && (

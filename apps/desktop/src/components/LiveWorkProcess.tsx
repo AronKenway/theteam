@@ -21,8 +21,25 @@ function formatDuration(sec: number): string {
   return `${m}m ${rem}s`;
 }
 
+const SUBAGENT_TOOL_NAMES = new Set([
+  'agent',
+  'task',
+  'invoke_subagent',
+  'define_subagent',
+  'run_workflow',
+  'spawn_agent',
+  'send_input',
+  'wait_agent',
+  'collab_agent',
+  'collab_agent_tool_call',
+  'collabagenttoolcall',
+  'subagent',
+]);
+
 function groupToolName(rawName: string): string {
   if (rawName.startsWith('workspace_')) return 'workspace';
+  if (rawName.startsWith('literature_')) return 'literature';
+  if (SUBAGENT_TOOL_NAMES.has(rawName.toLowerCase())) return 'subagent';
   if (rawName.startsWith('mcp__')) {
     const parts = rawName.split('__');
     return parts[1] || 'mcp';
@@ -32,6 +49,8 @@ function groupToolName(rawName: string): string {
 
 function formatGroupLabel(groupKey: string, count: number): string {
   if (groupKey === 'workspace') return `Used workspace tools ${count} ${count === 1 ? 'time' : 'times'}`;
+  if (groupKey === 'literature') return `Searched academic literature ${count} ${count === 1 ? 'time' : 'times'}`;
+  if (groupKey === 'subagent') return `Ran internal subagents ${count} ${count === 1 ? 'time' : 'times'}`;
   if (groupKey === 'peer_consult') return `Consulted peer models ${count} ${count === 1 ? 'time' : 'times'}`;
   return `Used ${groupKey} ${count} ${count === 1 ? 'time' : 'times'}`;
 }

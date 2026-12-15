@@ -259,4 +259,112 @@ describe('LocalMcpBridgeHandler', () => {
     const attImages = attRes.content.filter((b) => b.type === 'image' && b.mimeType === 'image/jpeg');
     expect(attImages).toHaveLength(2);
   }, 30_000);
+
+  it('keeps JS String.replace special patterns ($&, $\', $1) literal in workspace_edit and enforces uniqueness', async () => {
+    const root = makeTempDir();
+    const matlabFile = path.join(root, 'go_night.m');
+    const original = [
+      'function ok = go_night(t)',
+      "  pat = 'OLD_PATTERN';",
+      '  ok = ~isempty(regexp(t, pat, "once"));',
+      '  disp("TAIL_LINE_MUST_APPEAR_ONCE");',
+      'end',
+      '',
+    ].join('\n');
+    fs.writeFileSync(matlabFile, original, 'utf8');
+
+    const handler = new LocalMcpBridgeHandler({
+      runId: 'run-edit-dollar',
+      provider: 'claude-vps',
+      workspaceRoot: root,
+      permission: 'full-auto',
+      emit: () => {},
+      requestApproval: async () => 'allow-once',
+    });
+
+    // Exact regression from MATLAB regex containing `$'` (JS replace would have duplicated the tail of the file!)
+    const editResp = await handler.handleJsonRpc({
+      jsonrpc: '2.0',
+      id: 40,
+      method: 'tools/call',
+      params: {
+        name: 'workspace_edit',
+        arguments: {
+          path: '/workspace/go_night.m',
+          oldText: "  pat = 'OLD_PATTERN';",
+          newText: "  pat = '^\\d{1,2}:\\d{2}$'; % keep $& $` $$ $1 literal",
+        },
+      },
+    });
+    expect((editResp?.result as { isError: boolean }).isError).toBe(false);
+
+    const after = fs.readFileSync(matlabFile, 'utf8');
+    expect(after).toContain("pat = '^\\d{1,2}:\\d{2}$'; % keep $& $` $$ $1 literal");
+    expect(after.split('TAIL_LINE_MUST_APPEAR_ONCE')).toHaveLength(2);
+    // Ensure atomic write leaves no temporary .theteam-tmp-* artifacts behind
+    expect(fs.readdirSync(root).filter((f) => f.startsWith('.theteam-tmp-'))).toEqual([]);
+
+    // Ambiguous oldText must fail cleanly by default
+    const dupFile = path.join(root, 'dup.txt');
+    fs.writeFileSync(dupFile, 'alpha\nbeta\nalpha\n', 'utf8');
+    const dupErr = await handler.handleJsonRpc({
+      jsonrpc: '2.0',
+      id: 41,
+      method: 'tools/call',
+      params: {
+        name: 'workspace_edit',
+        arguments: { path: '/workspace/dup.txt', oldText: 'alpha', newText: 'gamma' },
+      },
+    });
+    expect((dupErr?.result as { isError: boolean }).isError).toBe(true);
+    expect(JSON.stringify(dupErr?.result)).toContain('2 occurrences');
+    expect(fs.readFileSync(dupFile, 'utf8')).toBe('alpha\nbeta\nalpha\n');
+
+    // Explicit replaceAll: true replaces every match safely even with $'
+    const dupAll = await handler.handleJsonRpc({
+      jsonrpc: '2.0',
+      id: 42,
+      method: 'tools/call',
+      params: {
+        name: 'workspace_edit',
+        arguments: { path: '/workspace/dup.txt', oldText: 'alpha', newText: "$'", replaceAll: true },
+      },
+    });
+    expect((dupAll?.result as { isError: boolean }).isError).toBe(false);
+    expect(fs.readFileSync(dupFile, 'utf8')).toBe("$'\nbeta\n$'\n");
+  });
+
+  it('attaches a non-blocking harnessHint when workspace_shell uses detached launchers alongside computeBridge', async () => {
+    const root = makeTempDir();
+    const handler = new LocalMcpBridgeHandler({
+      runId: 'run-shell-hint',
+      provider: 'claude-vps',
+      workspaceRoot: root,
+      permission: 'full-auto',
+      computeBridge: {
+        getStatus: async () => '{}',
+        runJob: async () => '{}',
+        getJobLogs: async () => '{}',
+        killJob: async () => '{}',
+        syncPull: async () => '{}',
+      },
+      emit: () => {},
+      requestApproval: async () => 'allow-once',
+    });
+
+    const resp = await handler.handleJsonRpc({
+      jsonrpc: '2.0',
+      id: 50,
+      method: 'tools/call',
+      params: {
+        name: 'workspace_shell',
+        arguments: { command: 'echo "testing Start-Process hint"' },
+      },
+    });
+    const res = resp?.result as { isError: boolean; content: Array<{ text: string }> };
+    expect(res.isError).toBe(false);
+    const parsed = JSON.parse(res.content[0].text) as { exitCode: number; harnessHint?: string };
+    expect(parsed.exitCode).toBe(0);
+    expect(parsed.harnessHint).toContain('compute_run');
+  }, 30_000);
 });

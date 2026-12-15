@@ -19,7 +19,46 @@ export interface ActiveMcpTcpBridge {
   remotePort: number;
   token: string;
   stats: McpTcpBridgeStats;
-  close: () => Promise<void>;
+  close: (reason?: string) => Promise<void>;
+}
+
+const activeMcpBridges = new Set<ActiveMcpTcpBridge>();
+
+/**
+ * Gracefully shuts down every active local MCP TCP bridge (e.g. during daemon restart),
+ * fast-failing in-flight JSON-RPC calls with a clear restart error so remote Claude
+ * does not hang waiting for MCP_TOOL_TIMEOUT.
+ */
+export async function shutdownAllMcpBridges(reason = 'harness-restarting'): Promise<void> {
+  const list = Array.from(activeMcpBridges);
+  if (list.length === 0) return;
+  await Promise.allSettled(list.map((b) => b.close(reason)));
+}
+
+function buildRestartErrorResponse(
+  id: string | number | null,
+  method: string,
+  reason: string,
+): Record<string, unknown> {
+  const text =
+    reason === 'harness-restarting'
+      ? 'Error: The Team harness is restarting — this tool call did not complete and can be safely retried once reconnected.'
+      : `Error: The Team MCP bridge closed (${reason}) — please retry this tool call.`;
+  if (method === 'tools/call') {
+    return {
+      jsonrpc: '2.0',
+      id,
+      result: {
+        content: [{ type: 'text', text }],
+        isError: true,
+      },
+    };
+  }
+  return {
+    jsonrpc: '2.0',
+    id,
+    error: { code: -32001, message: text },
+  };
 }
 
 /**
@@ -32,6 +71,15 @@ export async function startLocalMcpTcpBridge(
   const token = randomBytes(24).toString('hex');
   const remotePort = 43000 + Math.floor(Math.random() * 14000);
   const sockets = new Set<net.Socket>();
+  interface InFlightEntry {
+    id: string | number | null;
+    method: string;
+    toolName?: string;
+    promise: Promise<unknown>;
+  }
+  const inFlightBySocket = new Map<net.Socket, Map<string, InFlightEntry>>();
+  let closingReason: string | null = null;
+  let closed = false;
   const stats: McpTcpBridgeStats = {
     connections: 0,
     authenticated: 0,
@@ -42,6 +90,8 @@ export async function startLocalMcpTcpBridge(
   const server = net.createServer((socket) => {
     stats.connections += 1;
     sockets.add(socket);
+    const socketInFlight = new Map<string, InFlightEntry>();
+    inFlightBySocket.set(socket, socketInFlight);
     socket.setKeepAlive(true, 10000);
     let authed = false;
     let buf = '';
@@ -73,16 +123,49 @@ export async function startLocalMcpTcpBridge(
         }
 
         stats.requests += 1;
-        void handler.handleJsonRpc(msg as unknown as JsonRpcRequest).then((resp) => {
+        const rpc = msg as unknown as JsonRpcRequest;
+        const hasId = rpc.id !== undefined;
+        const id = rpc.id ?? null;
+        const method = String(rpc.method ?? '');
+        const toolName =
+          method === 'tools/call' && rpc.params && typeof rpc.params === 'object'
+            ? String((rpc.params as { name?: unknown }).name ?? '')
+            : undefined;
+
+        if (closingReason) {
+          if (hasId && !socket.destroyed) {
+            const errResp = buildRestartErrorResponse(id, method, closingReason);
+            socket.write(`${JSON.stringify(errResp)}\n`, 'utf8');
+          }
+          continue;
+        }
+
+        const reqKey = hasId ? `${Date.now()}-${Math.random().toString(36).slice(2, 8)}` : null;
+        const work = handler.handleJsonRpc(rpc).then((resp) => {
+          if (reqKey) {
+            // If shutdown already sent a fast-fail response for this request, suppress duplicate response
+            if (!socketInFlight.has(reqKey)) return;
+            socketInFlight.delete(reqKey);
+          }
           if (resp && !socket.destroyed) {
             socket.write(`${JSON.stringify(resp)}\n`, 'utf8');
           }
         });
+        if (reqKey) {
+          socketInFlight.set(reqKey, { id, method, toolName, promise: work });
+        }
+        void work.catch(() => {
+          if (reqKey) socketInFlight.delete(reqKey);
+        });
       }
     });
 
-    socket.on('close', () => sockets.delete(socket));
-    socket.on('error', () => sockets.delete(socket));
+    const cleanupSocket = () => {
+      sockets.delete(socket);
+      inFlightBySocket.delete(socket);
+    };
+    socket.on('close', cleanupSocket);
+    socket.on('error', cleanupSocket);
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -96,17 +179,71 @@ export async function startLocalMcpTcpBridge(
     throw new Error('Failed to bind local MCP bridge loopback port');
   }
 
-  return {
+  const bridge: ActiveMcpTcpBridge = {
     localPort: addr.port,
     remotePort,
     token,
     stats,
-    close: async () => {
+    close: async (reason?: string) => {
+      if (closed) return;
+      closed = true;
+      activeMcpBridges.delete(bridge);
+
+      if (reason) {
+        closingReason = reason;
+        // Briefly let already-executing fast atomic file writes finish cleanly before failing remaining RPCs
+        const fastWritePromises: Array<Promise<unknown>> = [];
+        for (const map of inFlightBySocket.values()) {
+          for (const entry of map.values()) {
+            if (entry.toolName === 'workspace_write' || entry.toolName === 'workspace_edit') {
+              fastWritePromises.push(entry.promise);
+            }
+          }
+        }
+        if (fastWritePromises.length > 0) {
+          await Promise.race([
+            Promise.allSettled(fastWritePromises),
+            new Promise((r) => setTimeout(r, 350)),
+          ]);
+        }
+
+        // Fast-fail every remaining in-flight RPC so remote Claude gets an explicit restart error immediately
+        let flushedAny = false;
+        for (const [sock, map] of inFlightBySocket.entries()) {
+          if (sock.destroyed || map.size === 0) continue;
+          const entries = Array.from(map.values());
+          map.clear();
+          for (const entry of entries) {
+            const errResp = buildRestartErrorResponse(entry.id, entry.method, reason);
+            try {
+              sock.write(`${JSON.stringify(errResp)}\n`, 'utf8');
+              flushedAny = true;
+            } catch {
+              // ignore broken socket
+            }
+          }
+        }
+        if (flushedAny) {
+          for (const s of sockets) {
+            try {
+              if (!s.destroyed) s.end();
+            } catch {
+              // ignore
+            }
+          }
+          await new Promise((r) => setTimeout(r, 150));
+        }
+      }
+
       for (const s of sockets) s.destroy();
       sockets.clear();
+      inFlightBySocket.clear();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     },
   };
+
+  activeMcpBridges.add(bridge);
+  return bridge;
 }
 
 export function pickRemoteForwardPort(): number {

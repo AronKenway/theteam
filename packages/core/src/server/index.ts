@@ -33,6 +33,7 @@ import type {
   RunComputeJobInput,
   SaveComputeNodeInput,
   SaveLabEntryInput,
+  SaveLiteratureConfigInput,
   SaveNasStorageInput,
   SaveVpsProfileInput,
   RemoteAccessConfig,
@@ -87,6 +88,8 @@ import {
   upsertLabEntry,
 } from '../storage/lab-notebook-store.js';
 import { RemoteGatewayManager } from './remote-gateway.js';
+import { setProcessKillLogDir } from '../process-utils.js';
+import { shutdownAllMcpBridges } from '../bridge/ssh-relay.js';
 
 export interface DaemonServerOptions {
   host?: string;
@@ -94,6 +97,7 @@ export interface DaemonServerOptions {
   orchestrator?: HarnessOrchestrator;
   webDistDir?: string | null;
   disableRemoteAutoStart?: boolean;
+  onShutdownRequested?: () => void;
 }
 
 export interface RunningDaemonServer {
@@ -109,6 +113,7 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
   const host = options.host ?? '127.0.0.1';
   const port = options.port ?? Number(process.env.THETEAM_PORT ?? process.env.MYHARNESS_PORT ?? 47821);
   const orchestrator = options.orchestrator ?? new HarnessOrchestrator();
+  setProcessKillLogDir(orchestrator.store.dataDir);
   const vpsBrowserManager = new VpsBrowserManager();
   const vpsClaudeLoginManager = new VpsClaudeLoginManager();
   const computeManager = orchestrator.compute;
@@ -273,6 +278,19 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
       // Health
       if (method === 'GET' && pathname === '/api/health') {
         return sendJson(res, 200, { ok: true, pid: process.pid, dataDir: orchestrator.store.dataDir });
+      }
+
+      // Loopback-only graceful shutdown hook invoked by desktop shell before exit/upgrade
+      if (method === 'POST' && pathname === '/api/internal/shutdown') {
+        if (opts.isRemote) {
+          return sendJson(res, 403, { error: 'Remote clients cannot shut down the local daemon.' });
+        }
+        await shutdownAllMcpBridges('harness-restarting');
+        sendJson(res, 200, { ok: true, shuttingDown: true });
+        if (options.onShutdownRequested) {
+          setImmediate(() => options.onShutdownRequested?.());
+        }
+        return;
       }
 
       // Remote auth status (loopback always trusted local mode)
@@ -1832,6 +1850,102 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         return sendJson(res, status ? 200 : 404, status ?? { error: 'Peer run not found' });
       }
 
+      const peerCancelMatch = pathname.match(/^\/api\/runs\/([^/]+)\/peer-cancel$/);
+      if (method === 'POST' && peerCancelMatch) {
+        const runId = decodeURIComponent(peerCancelMatch[1]);
+        const authHeader = String(req.headers.authorization ?? '');
+        const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+        const body = await readJsonBody<{ peerRunId?: string; runId?: string; reason?: string }>(req);
+        const targetId = String(body.peerRunId ?? body.runId ?? '').trim();
+        if (!targetId) {
+          return sendJson(res, 400, { error: 'peerRunId is required' });
+        }
+        const result = await orchestrator.handleLocalPeerCancel(runId, token, targetId, body.reason);
+        return sendJson(res, 200, result);
+      }
+
+      // ---- Literature Search Enhancement (文献检索增强：官方学术 API 与自定义入口) ----
+      if (pathname === '/api/literature/config') {
+        if (method === 'GET') {
+          return sendJson(res, 200, { config: orchestrator.store.getLiteratureConfig() });
+        }
+        if (method === 'PUT') {
+          if (opts.isRemote) {
+            return sendJson(res, 403, { error: '远程设备不可修改宿主机文献检索密钥配置，请在电脑桌面端操作。' });
+          }
+          const body = await readJsonBody<SaveLiteratureConfigInput>(req);
+          const config = orchestrator.store.saveLiteratureConfig(body);
+          return sendJson(res, 200, { config });
+        }
+      }
+
+      if (method === 'POST' && pathname === '/api/literature/test') {
+        const results = await orchestrator.literature.testConnections();
+        return sendJson(res, 200, { results });
+      }
+
+      if (method === 'POST' && pathname === '/api/literature/search') {
+        const body = await readJsonBody<{
+          query?: string;
+          limit?: number;
+          yearFrom?: number;
+          yearTo?: number;
+          providers?: Array<
+            'openalex' | 'crossref' | 'semantic-scholar' | 'arxiv' | 'unpaywall' | 'elsevier' | 'springer' | 'ieee'
+          >;
+          openAccessOnly?: boolean;
+        }>(req);
+        if (!body.query?.trim()) {
+          return sendJson(res, 400, { error: 'query is required' });
+        }
+        const result = await orchestrator.literature.search({
+          query: body.query.trim(),
+          limit: body.limit,
+          yearFrom: body.yearFrom,
+          yearTo: body.yearTo,
+          providers: body.providers,
+          openAccessOnly: body.openAccessOnly,
+        });
+        return sendJson(res, 200, result);
+      }
+
+      if (method === 'POST' && pathname === '/api/literature/resolve-doi') {
+        const body = await readJsonBody<{ doi?: string }>(req);
+        if (!body.doi?.trim()) {
+          return sendJson(res, 400, { error: 'doi is required' });
+        }
+        const result = await orchestrator.literature.resolveDoi(body.doi.trim());
+        return sendJson(res, 200, result);
+      }
+
+      if (method === 'POST' && pathname === '/api/literature/fetch') {
+        const body = await readJsonBody<{
+          workspaceId?: string;
+          doi?: string;
+          arxivId?: string;
+          subdir?: string;
+          filename?: string;
+        }>(req);
+        const ws = body.workspaceId ? orchestrator.store.getWorkspace(body.workspaceId) : undefined;
+        if (!ws) {
+          return sendJson(res, 400, { error: '请先选择有效的工作区 (workspaceId)' });
+        }
+        const result = await orchestrator.literature.fetchFullText({
+          doi: body.doi,
+          arxivId: body.arxivId,
+          workspaceRoot: ws.rootPath,
+          subdir: body.subdir,
+          filename: body.filename,
+        });
+        if (result.ok && result.localPath) {
+          const art = detectArtifactFromPath(result.localPath, 'literature-manual', ws.id);
+          if (art) {
+            orchestrator.store.saveArtifact(art);
+          }
+        }
+        return sendJson(res, 200, result);
+      }
+
       // ---- Activity Heatmap (多模型协作真实热图) ----
       if (method === 'GET' && pathname === '/api/activity/heatmap') {
         const daysRaw = Number(url.searchParams.get('days') ?? 84);
@@ -2202,6 +2316,7 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
     orchestrator,
     remoteGateway,
     close: async () => {
+      await shutdownAllMcpBridges('harness-restarting');
       clearInterval(wsHeartbeatTimer);
       orchestrator.off('event', onEvent);
       orchestrator.off('research', onResearch);
