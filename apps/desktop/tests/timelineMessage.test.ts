@@ -77,6 +77,14 @@ describe('parseTimelineMessage', () => {
     expect(parsedPeer.systemBanner).toBe('背靠背盲评求助 · 来自 Claude 的无偏见第二视角请求');
   });
 
+  it('renders silent ask-user fallback replies as quiet system pills instead of loud user bubbles', () => {
+    const msg = '[交互选择已确认]\n我选：B91 抛光不锈钢 + B92 机加工不锈钢';
+    const parsed = parseTimelineMessage(msg);
+    expect(parsed.isSystemTurn).toBe(true);
+    expect(parsed.systemBanner).toBe('已确认选择');
+    expect(parsed.systemPreview).toBe('我选：B91 抛光不锈钢 + B92 机加工不锈钢');
+  });
+
   it('leaves normal user messages untouched', () => {
     const parsed = parseTimelineMessage('检查一下你的状态和订阅');
     expect(parsed.isSystemTurn).toBe(false);

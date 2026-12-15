@@ -1195,6 +1195,7 @@ export class HarnessStore {
 
   private readRawLiteratureRecord(): {
     enabled: boolean;
+    preferNonOa: boolean;
     contactEmail?: string;
     downloadSubdir: string;
     encryptedElsevierApiKey?: string;
@@ -1212,6 +1213,7 @@ export class HarnessStore {
       .get('literature_config') as { value_json: string; updated_at: string } | undefined;
     const defaults = {
       enabled: true,
+      preferNonOa: false,
       contactEmail: undefined as string | undefined,
       downloadSubdir: 'literature',
       encryptedElsevierApiKey: undefined as string | undefined,
@@ -1239,6 +1241,7 @@ export class HarnessStore {
         .filter((p) => Boolean(p.name && /^https?:\/\//i.test(p.url)));
       return {
         enabled: parsed.enabled !== false,
+        preferNonOa: parsed.preferNonOa === true,
         contactEmail:
           typeof parsed.contactEmail === 'string' && parsed.contactEmail.trim()
             ? parsed.contactEmail.trim()
@@ -1275,6 +1278,7 @@ export class HarnessStore {
     const rec = this.readRawLiteratureRecord();
     return {
       enabled: rec.enabled,
+      preferNonOa: rec.preferNonOa,
       contactEmail: rec.contactEmail,
       downloadSubdir: rec.downloadSubdir,
       hasElsevierApiKey: Boolean(rec.encryptedElsevierApiKey),
@@ -1381,6 +1385,7 @@ export class HarnessStore {
 
     const next = {
       enabled: input.enabled !== undefined ? Boolean(input.enabled) : cur.enabled,
+      preferNonOa: input.preferNonOa !== undefined ? Boolean(input.preferNonOa) : cur.preferNonOa,
       contactEmail,
       downloadSubdir,
       encryptedElsevierApiKey: updateEnc(

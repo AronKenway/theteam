@@ -640,11 +640,14 @@ export class LiteratureService {
     yearTo?: number;
     providers?: LiteratureProviderId[];
     openAccessOnly?: boolean;
+    preferNonOa?: boolean;
   }): Promise<LiteratureSearchResult> {
     const query = input.query.trim();
     if (!query) throw new Error('文献检索关键词不能为空');
     const limit = Math.min(25, Math.max(1, Math.round(input.limit ?? 10)));
+    const cfg = this.store.getLiteratureConfig();
     const secrets = this.store.getLiteratureSecrets();
+    const preferNonOa = input.openAccessOnly ? false : (input.preferNonOa ?? cfg.preferNonOa);
 
     let providers: LiteratureProviderId[];
     if (input.providers && input.providers.length > 0) {
@@ -734,13 +737,25 @@ export class LiteratureService {
       }
     }
 
-    // Rank: multi-source corroboration + has DOI + OA availability + citations
+    // Rank: multi-source corroboration + DOI + citations + user OA/non-OA preference
     mergedList.sort((a, b) => {
-      const score = (p: LiteraturePaperItem) =>
-        p.sources.length * 10 +
-        (p.doi ? 5 : 0) +
-        (p.openAccessPdfUrl ? 3 : 0) +
-        Math.min(12, Math.log10(1 + (p.citationCount ?? 0)) * 3);
+      const score = (p: LiteraturePaperItem) => {
+        const base =
+          p.sources.length * 10 +
+          (p.doi ? 5 : 0) +
+          Math.min(12, Math.log10(1 + (p.citationCount ?? 0)) * 3);
+        if (preferNonOa) {
+          const isPreprintOnly = Boolean(p.arxivId && !p.doi);
+          const isTraditionalNonOa = Boolean(p.doi && !p.isOpenAccess && !p.arxivId);
+          return (
+            base +
+            (isTraditionalNonOa ? 10 : 0) -
+            (p.isOpenAccess ? 4 : 0) -
+            (isPreprintOnly ? 6 : 0)
+          );
+        }
+        return base + (p.openAccessPdfUrl ? 3 : 0);
+      };
       return score(b) - score(a);
     });
 
@@ -1302,6 +1317,11 @@ export class LiteratureService {
       `Official academic search & DOI verification is enabled. Active engines: ${activeSources.join(', ')}.`,
       'ALWAYS verify DOIs, authors, years, and abstracts via these official APIs instead of guessing or fabricating citations.',
     ];
+    if (cfg.preferNonOa) {
+      lines.push(
+        'USER PREFERENCE (Non-OA Priority): Prioritize traditional non-OA subscription peer-reviewed journals (e.g., Elsevier, IEEE, Springer, Optica, ASME subscription venues) over OA-only journals or arXiv preprints when ranking, selecting, and citing papers. Only include OA or preprint papers when seminal or explicitly requested.',
+      );
+    }
 
     if (params.provider === 'claude-vps') {
       lines.push(

@@ -617,6 +617,10 @@ const ALL_TOOLS: McpToolDef[] = [
           description: 'Optional subset of official engines to query (omit to auto-query all active engines).',
         },
         openAccessOnly: { type: 'boolean', default: false },
+        preferNonOa: {
+          type: 'boolean',
+          description: 'Prioritize traditional non-OA subscription peer-reviewed journals over OA/preprints (defaults to user Settings preference).',
+        },
       },
       required: ['query'],
     },
@@ -1031,6 +1035,7 @@ export class LocalMcpBridgeHandler {
             yearTo: typeof args.yearTo === 'number' ? args.yearTo : undefined,
             providers: Array.isArray(args.providers) ? args.providers.map((x) => String(x)) : undefined,
             openAccessOnly: Boolean(args.openAccessOnly),
+            preferNonOa: typeof args.preferNonOa === 'boolean' ? args.preferNonOa : undefined,
           });
           break;
         case 'literature_resolve_doi':

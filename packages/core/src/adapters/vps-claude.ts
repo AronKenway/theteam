@@ -955,6 +955,9 @@ export class VpsClaudeAdapter implements WorkerAdapter {
       ctx.literatureBridge
         ? 'Official academic literature tools (`mcp__myharness__literature_search`, `literature_resolve_doi`, `literature_fetch_oa`) are available per <literature_tools>. Always use them to search papers, verify DOIs, and pull legal OA or subscribed Elsevier/Springer full text into /workspace/ before citing.'
         : '',
+      ctx.askUserQuestion
+        ? 'Live mid-turn interactive questioning tool `mcp__myharness__ask_user_question` is ENABLED. Whenever you need the user to choose among 2-4 substantive options (design/parameter/path forks or during /grill-me), ALWAYS call `mcp__myharness__ask_user_question` mid-turn — it pops up a live floating choice sheet above the user input bar, pauses cleanly inside the same turn without creating any user chat bubble, and returns their structured selection so you seamlessly keep working. NEVER end your turn with a ```ask-user Markdown code block when `mcp__myharness__ask_user_question` is available.'
+        : '',
     ]
       .filter(Boolean)
       .join(' ');

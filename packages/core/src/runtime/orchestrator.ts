@@ -523,6 +523,14 @@ export class HarnessOrchestrator extends EventEmitter {
       cancelPeerDispatch?: PeerDispatchCancelHandler;
     }
   >();
+  private readonly activeQuestionBridges = new Map<
+    string,
+    {
+      token: string;
+      provider: ProviderId;
+      abortSignal: AbortSignal;
+    }
+  >();
   private readonly dispatchedChildrenByParent = new Map<string, Set<string>>();
   private readonly peerCancelledReasons = new Map<string, string>();
   private readonly runDispatchChains = new Map<string, DispatchChainState>();
@@ -4074,6 +4082,7 @@ export class HarnessOrchestrator extends EventEmitter {
                 'openalex' | 'crossref' | 'semantic-scholar' | 'arxiv' | 'unpaywall' | 'elsevier' | 'springer' | 'ieee'
               > | undefined,
               openAccessOnly: req.openAccessOnly,
+              preferNonOa: req.preferNonOa,
             });
             return JSON.stringify(res, null, 2);
           },
@@ -4100,6 +4109,31 @@ export class HarnessOrchestrator extends EventEmitter {
             return JSON.stringify(sanitized, null, 2);
           },
         };
+      }
+
+      // Live mid-turn interactive question HTTP bridge for local Gemini & Codex runs
+      // so ALL 3 models can hot-ask mid-turn via the docked floating choice sheet with zero chat clutter.
+      if (!request.noSessionPersistence && request.provider !== 'claude-vps') {
+        const questionToken = randomBytes(16).toString('hex');
+        this.activeQuestionBridges.set(request.runId, {
+          token: questionToken,
+          provider: request.provider,
+          abortSignal: abortController.signal,
+        });
+        if (request.permission !== 'read-only') {
+          const qUrl = `http://127.0.0.1:${daemonPort}/api/runs/${request.runId}/ask-question`;
+          request.questionBridgePrompt = [
+            '<interactive_question_bridge>',
+            'Live mid-turn interactive questioning (Antigravity-style hot ask_question) is ENABLED for this run.',
+            'Whenever you need the user to decide among 2-4 substantive options (design/parameter/scheduling forks or /grill-me), call this blocking local HTTP endpoint MID-TURN instead of ending your turn with plain text A/B/C or a ```ask-user code block:',
+            `- POST ${qUrl}`,
+            `- Header: Authorization: Bearer ${questionToken}`,
+            '- Body JSON: {"title":"简短标题","questions":[{"question":"问题","options":["(推荐) 选项A","选项B","选项C"],"isMultiSelect":false}]}',
+            '- The UI immediately pops up a floating choice sheet above the user input bar (with auto-numbered choices + "其他" custom input), pauses cleanly without creating any user chat bubble, and returns JSON {"cancelled":false,"answers":[...],"summary":"..."} directly into this same turn so you keep working seamlessly.',
+            `PowerShell example (UTF-8 safe, long timeout): $b = [Text.Encoding]::UTF8.GetBytes((@{ title = "方案确认"; questions = @(@{ question = "..."; options = @("(推荐) 选项A", "选项B") }) } | ConvertTo-Json -Depth 6 -Compress)); Invoke-RestMethod -Method Post -TimeoutSec 1800 -Uri "${qUrl}" -Headers @{ Authorization = "Bearer ${questionToken}" } -ContentType "application/json; charset=utf-8" -Body $b | ConvertTo-Json -Depth 6`,
+            '</interactive_question_bridge>',
+          ].join('\n');
+        }
       }
 
       const renderedPrompt = this.context.renderDispatchPrompt(request, { resumeMode, peerUpdates, contextUpdate });
@@ -4298,6 +4332,7 @@ export class HarnessOrchestrator extends EventEmitter {
       this.activeControllers.delete(request.runId);
       this.activeComputeBridges.delete(request.runId);
       this.activePeerBridges.delete(request.runId);
+      this.activeQuestionBridges.delete(request.runId);
       this.dispatchedChildrenByParent.delete(request.runId);
       this.peerCancelledReasons.delete(request.runId);
       this.runDispatchChains.delete(request.runId);
@@ -5157,5 +5192,82 @@ export class HarnessOrchestrator extends EventEmitter {
       throw new Error('当前轮次不允许撤回派发子任务（例如只读模式）。');
     }
     return entry.cancelPeerDispatch(peerRunId, reason);
+  }
+
+  async handleLocalAskQuestion(
+    runId: string,
+    token: string,
+    body: {
+      title?: string;
+      questions?: Array<{
+        question?: string;
+        options?: unknown[];
+        isMultiSelect?: boolean;
+        is_multi_select?: boolean;
+      }>;
+    },
+  ): Promise<{
+    cancelled: boolean;
+    answers?: InteractiveQuestionResolution['answers'];
+    summary?: string;
+    message?: string;
+  }> {
+    const entry = this.activeQuestionBridges.get(runId);
+    if (!entry) {
+      throw new Error('该运行已结束或未启用实时交互提问桥。');
+    }
+    const a = Buffer.from(token.trim(), 'utf8');
+    const b = Buffer.from(entry.token, 'utf8');
+    if (a.length !== b.length || !timingSafeEqual(a, b)) {
+      throw new Error('无效的实时交互提问令牌。');
+    }
+    const rawList = Array.isArray(body.questions) ? body.questions : [];
+    const questions: Array<{ question: string; options: string[]; isMultiSelect?: boolean }> = [];
+    for (const item of rawList.slice(0, 4)) {
+      if (!item || typeof item !== 'object') continue;
+      const q = String(item.question ?? '').trim();
+      const opts = Array.isArray(item.options)
+        ? item.options
+            .map((o) => String(o ?? '').trim())
+            .filter((o) => Boolean(o) && !/^(其他|其它|other)$/i.test(o))
+            .slice(0, 6)
+        : [];
+      if (!q || opts.length < 2) continue;
+      questions.push({
+        question: q,
+        options: opts,
+        isMultiSelect: Boolean(item.isMultiSelect ?? item.is_multi_select),
+      });
+    }
+    if (questions.length === 0) {
+      throw new Error('questions 必须包含至少 1 个带 2 个以上选项的有效问题。');
+    }
+    const title = typeof body.title === 'string' && body.title.trim() ? body.title.trim().slice(0, 80) : undefined;
+    const resolution = await this.questions.request(
+      {
+        runId,
+        provider: entry.provider,
+        title,
+        questions,
+      },
+      (ev) => this.emitEvent(ev),
+      entry.abortSignal,
+    );
+    if (resolution.cancelled) {
+      return {
+        cancelled: true,
+        message: '用户取消了交互选择卡片，请简洁总结当前分岔点并等待用户自由回复。',
+      };
+    }
+    const summaryLines = resolution.answers.map((ans, idx) => {
+      const chosen = [...ans.selectedOptions];
+      if (ans.otherText?.trim()) chosen.push(`其他：${ans.otherText.trim()}`);
+      return `Q${idx + 1} (${ans.question}): ${chosen.join('；') || '未选择'}`;
+    });
+    return {
+      cancelled: false,
+      answers: resolution.answers,
+      summary: summaryLines.join('\n'),
+    };
   }
 }

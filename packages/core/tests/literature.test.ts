@@ -375,4 +375,78 @@ describe('LiteratureService & Encrypted Literature Config', () => {
     expect(oaFetch.source).toBe('springer-oa-api');
     expect(seenUrls.some((u) => u.includes('/openaccess/jats') && u.includes('api_key=oa-dedicated-key'))).toBe(true);
   });
+
+  it('prioritizes traditional non-OA peer-reviewed journals over OA/preprints when preferNonOa is enabled', async () => {
+    const dataDir = makeTempDir('theteam-lit-nonoa-');
+    const store = new HarnessStore(dataDir);
+    stores.push(store);
+    const saved = store.saveLiteratureConfig({ preferNonOa: true });
+    expect(saved.preferNonOa).toBe(true);
+
+    const mockFetch: FetchLike = async (input) => {
+      const url = String(input);
+      if (url.startsWith('https://api.openalex.org/works?')) {
+        return mockResponse(
+          JSON.stringify({
+            results: [
+              {
+                title: 'Open Access MDPI Study on Thermal Imaging',
+                publication_year: 2024,
+                doi: 'https://doi.org/10.3390/s24010001',
+                cited_by_count: 35,
+                authorships: [{ author: { display_name: 'OA Author' } }],
+                primary_location: {
+                  pdf_url: 'https://mdpi.example/paper.pdf',
+                  source: { display_name: 'Sensors' },
+                },
+                open_access: { is_oa: true, oa_url: 'https://mdpi.example/paper.pdf' },
+              },
+              {
+                title: 'Subscription Non-OA Combustion and Flame Benchmark',
+                publication_year: 2024,
+                doi: 'https://doi.org/10.1016/j.combustflame.2024.113500',
+                cited_by_count: 25,
+                authorships: [{ author: { display_name: 'Sub Author' } }],
+                primary_location: {
+                  landing_page_url: 'https://doi.org/10.1016/j.combustflame.2024.113500',
+                  source: { display_name: 'Combustion and Flame' },
+                },
+                open_access: { is_oa: false },
+              },
+            ],
+          }),
+        );
+      }
+      if (url.startsWith('https://api.crossref.org/works?')) {
+        return mockResponse(JSON.stringify({ message: { items: [] } }));
+      }
+      if (url.startsWith('https://export.arxiv.org/api/query?')) {
+        return mockResponse(
+          `<?xml version="1.0" encoding="UTF-8"?>
+          <feed xmlns="http://www.w3.org/2005/Atom">
+            <entry>
+              <id>http://arxiv.org/abs/2405.12345v1</id>
+              <published>2024-05-01T00:00:00Z</published>
+              <title>Preprint Thermal Imaging Draft</title>
+              <summary>Draft preprint.</summary>
+              <author><name>Preprint Author</name></author>
+            </entry>
+          </feed>`,
+          200,
+          'application/atom+xml',
+        );
+      }
+      return mockResponse('not found', 404);
+    };
+
+    const svc = new LiteratureService(store, mockFetch);
+    const res = await svc.search({ query: 'thermal imaging', limit: 10 });
+    expect(res.papers[0]?.doi).toBe('10.1016/j.combustflame.2024.113500');
+    expect(res.papers[0]?.isOpenAccess).toBe(false);
+    // Still keeps OA and preprint results available rather than blindly deleting them
+    expect(res.papers.some((p) => p.doi === '10.3390/s24010001')).toBe(true);
+
+    const prompt = svc.buildPromptGuidance({ provider: 'claude-vps' }) ?? '';
+    expect(prompt).toContain('Non-OA Priority');
+  });
 });

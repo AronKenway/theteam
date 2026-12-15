@@ -1,11 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, ChevronDown, ChevronRight, Loader2, Wrench } from 'lucide-react';
+import { Check, CheckCircle2, ChevronDown, ChevronRight, HelpCircle, Loader2, Wrench } from 'lucide-react';
+import type { InteractiveQuestionRequest, InteractiveQuestionResolution } from '@theteam/shared';
 import { describeToolAction } from '../lib/liveActivity';
 import type { ToolCallView } from './TimelinePanel';
 
 interface LiveWorkProcessProps {
   thinking: string;
   tools: ToolCallView[];
+  questions?: Array<{ request: InteractiveQuestionRequest; resolution?: InteractiveQuestionResolution }>;
   liveStatus?: string;
   isRunning: boolean;
   startedAt: string;
@@ -64,6 +66,7 @@ function formatGroupLabel(groupKey: string, count: number): string {
 export const LiveWorkProcess: React.FC<LiveWorkProcessProps> = ({
   thinking,
   tools,
+  questions = [],
   liveStatus,
   isRunning,
   startedAt,
@@ -126,21 +129,29 @@ export const LiveWorkProcess: React.FC<LiveWorkProcessProps> = ({
   }, [tools]);
 
   const activeTool = tools.find((t) => !t.finished);
-  const hasContent = Boolean(thinking.trim() || tools.length > 0 || liveStatus || isRunning);
+  const pendingQuestion = isRunning ? questions.find((q) => !q.resolution) : undefined;
+  const answeredQuestions = useMemo(() => questions.filter((q) => Boolean(q.resolution)), [questions]);
+  const hasContent = Boolean(
+    thinking.trim() || tools.length > 0 || questions.length > 0 || liveStatus || isRunning,
+  );
   if (!hasContent) return null;
 
-  const liveActivityText = activeTool
-    ? describeToolAction(activeTool)
-    : liveStatus
-      ? liveStatus
-      : thinking.trim()
-        ? '深度思考中...'
-        : '正在准备执行...';
+  const liveActivityText = pendingQuestion
+    ? `等待你拍板：${pendingQuestion.request.title || pendingQuestion.request.questions[0]?.question || '请在下方浮层确认'}`
+    : activeTool
+      ? describeToolAction(activeTool)
+      : liveStatus
+        ? liveStatus
+        : thinking.trim()
+          ? '深度思考中...'
+          : '正在准备执行...';
 
   const finishedToolCount = tools.filter((t) => t.finished).length;
   const summaryParts: string[] = [];
   if (isRunning) {
-    if (expanded) {
+    if (pendingQuestion) {
+      summaryParts.push('思考暂停 · 等待你在下方选择');
+    } else if (expanded) {
       summaryParts.push(
         tools.length > 0 ? `正在执行 · 工具调用 ${finishedToolCount}/${tools.length}` : '实时工作进程',
       );
@@ -151,6 +162,9 @@ export const LiveWorkProcess: React.FC<LiveWorkProcessProps> = ({
     summaryParts.push(elapsedSec > 0 ? `Thought & worked for ${formatDuration(elapsedSec)}` : 'Completed work process');
     if (tools.length > 0) {
       summaryParts.push(`Used ${tools.length} ${tools.length === 1 ? 'tool' : 'tools'}`);
+    }
+    if (answeredQuestions.length > 0) {
+      summaryParts.push(`Confirmed ${answeredQuestions.length} ${answeredQuestions.length === 1 ? 'choice' : 'choices'}`);
     }
   }
 
@@ -171,7 +185,10 @@ export const LiveWorkProcess: React.FC<LiveWorkProcessProps> = ({
           {isRunning ? (
             <span
               className="h-2 w-2 shrink-0 animate-pulse rounded-full"
-              style={{ background: accentColor, boxShadow: `0 0 8px ${accentColor}` }}
+              style={{
+                background: pendingQuestion ? '#5CC6FC' : accentColor,
+                boxShadow: `0 0 8px ${pendingQuestion ? '#5CC6FC' : accentColor}`,
+              }}
             />
           ) : (
             <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400/80" />
@@ -279,6 +296,40 @@ export const LiveWorkProcess: React.FC<LiveWorkProcessProps> = ({
             );
           })}
 
+          {/* Stealth Mid-Turn Confirmed Choice Audit (quietly tucked inside work process rail, never cluttering main prose) */}
+          {answeredQuestions.length > 0 && (
+            <div className="space-y-1">
+              {answeredQuestions.map(({ request, resolution }) => {
+                if (!resolution) return null;
+                const summary = resolution.cancelled
+                  ? '已跳过'
+                  : resolution.answers
+                      .map((a) => {
+                        const vals = [...a.selectedOptions, ...(a.otherText ? [`其他：${a.otherText}`] : [])];
+                        return vals.join('；');
+                      })
+                      .filter(Boolean)
+                      .join(' | ');
+                return (
+                  <div
+                    key={request.questionId}
+                    className="flex flex-wrap items-baseline gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/45 px-2.5 py-1.5 text-[11px]"
+                  >
+                    {resolution.cancelled ? (
+                      <HelpCircle className="h-3 w-3 shrink-0 self-center text-[var(--text-muted)]" />
+                    ) : (
+                      <Check className="h-3 w-3 shrink-0 self-center text-emerald-400" />
+                    )}
+                    <span className="shrink-0 font-medium text-[var(--text-secondary)]">
+                      {request.title || request.questions[0]?.question || '已确认选择'}：
+                    </span>
+                    <span className="min-w-0 text-[var(--text-primary)]">{summary || '已确认'}</span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
           {/* Streaming Thought / Reasoning Stream */}
           {thinking.trim() && (
             <div
@@ -294,9 +345,16 @@ export const LiveWorkProcess: React.FC<LiveWorkProcessProps> = ({
             <div className="flex min-w-0 items-center gap-2 pt-0.5 text-[11px] text-[var(--text-secondary)]">
               <span
                 className="h-2 w-2 shrink-0 animate-pulse rounded-full"
-                style={{ background: accentColor, boxShadow: `0 0 8px ${accentColor}` }}
+                style={{
+                  background: pendingQuestion ? '#5CC6FC' : accentColor,
+                  boxShadow: `0 0 8px ${pendingQuestion ? '#5CC6FC' : accentColor}`,
+                }}
               />
-              <span className="min-w-0 truncate font-medium text-[var(--text-primary)]">
+              <span
+                className={`min-w-0 truncate font-medium ${
+                  pendingQuestion ? 'text-[#7AD3FF]' : 'text-[var(--text-primary)]'
+                }`}
+              >
                 {liveActivityText}
               </span>
               <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">

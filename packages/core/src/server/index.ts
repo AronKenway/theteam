@@ -1864,6 +1864,27 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         return sendJson(res, 200, result);
       }
 
+      const askQuestionMatch = pathname.match(/^\/api\/runs\/([^/]+)\/ask-question$/);
+      if (method === 'POST' && askQuestionMatch) {
+        const runId = decodeURIComponent(askQuestionMatch[1]);
+        const authHeader = String(req.headers.authorization ?? '');
+        const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+        const body = await readJsonBody<{
+          title?: string;
+          questions?: Array<{
+            question?: string;
+            options?: unknown[];
+            isMultiSelect?: boolean;
+            is_multi_select?: boolean;
+          }>;
+        }>(req);
+        // Disable default 5-min HTTP socket timeout so mid-turn interactive questions wait patiently for the user.
+        req.setTimeout(0);
+        res.setTimeout(0);
+        const result = await orchestrator.handleLocalAskQuestion(runId, token, body);
+        return sendJson(res, 200, result);
+      }
+
       // ---- Literature Search Enhancement (文献检索增强：官方学术 API 与自定义入口) ----
       if (pathname === '/api/literature/config') {
         if (method === 'GET') {
@@ -1894,6 +1915,7 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
             'openalex' | 'crossref' | 'semantic-scholar' | 'arxiv' | 'unpaywall' | 'elsevier' | 'springer' | 'ieee'
           >;
           openAccessOnly?: boolean;
+          preferNonOa?: boolean;
         }>(req);
         if (!body.query?.trim()) {
           return sendJson(res, 400, { error: 'query is required' });
@@ -1905,6 +1927,7 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
           yearTo: body.yearTo,
           providers: body.providers,
           openAccessOnly: body.openAccessOnly,
+          preferNonOa: body.preferNonOa,
         });
         return sendJson(res, 200, result);
       }

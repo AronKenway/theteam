@@ -157,6 +157,21 @@ export function parseTimelineMessage(msg: string): ParsedTimelineMessage {
     };
   }
 
+  if (msg.startsWith('[交互选择已确认]')) {
+    const body = stripFirstLine(msg);
+    const firstLine = body.split('\n').find((line) => line.trim())?.trim() || '';
+    return {
+      isSystemTurn: true,
+      systemBanner: '已确认选择',
+      userCollabBadge: null,
+      displayUserText: msg,
+      systemPreview: firstLine || body.replace(/\s+/g, ' ').trim() || null,
+      systemBody: body || null,
+      expandLabel: '选择明细',
+      dispatchInfo: null,
+    };
+  }
+
   if (msg.startsWith('[远程算力任务完成回报')) {
     const header = msg.split('\n')[0].replace(/^\[|\]$/g, '');
     const body = stripFirstLine(msg);

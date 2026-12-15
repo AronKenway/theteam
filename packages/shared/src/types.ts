@@ -268,6 +268,8 @@ export interface RunRequest {
   peerBridgePrompt?: string;
   /** Sanitized academic literature API guidance (active engines & endpoints, never raw API keys). */
   literaturePrompt?: string;
+  /** Local mid-turn interactive question HTTP bridge instructions for Gemini/Codex runs. */
+  questionBridgePrompt?: string;
   /** Optional invisible runtime instructions injected into the model prompt without appearing in chat bubbles. */
   hiddenContext?: string;
   /**
@@ -1511,6 +1513,8 @@ export interface LiteratureCustomPortal {
 
 export interface LiteratureConfig {
   enabled: boolean;
+  /** When true, search ranking & AI guidance prioritize traditional non-OA subscription journals over OA-only journals/preprints. */
+  preferNonOa: boolean;
   /** Polite-pool contact email used by Crossref / OpenAlex / Unpaywall (free, no registration required). */
   contactEmail?: string;
   /** Default relative download directory inside each workspace (default: 'literature'). */
@@ -1528,6 +1532,7 @@ export interface LiteratureConfig {
 
 export interface SaveLiteratureConfigInput {
   enabled?: boolean;
+  preferNonOa?: boolean;
   contactEmail?: string;
   downloadSubdir?: string;
   elsevierApiKey?: string;

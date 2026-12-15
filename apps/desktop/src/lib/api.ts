@@ -1340,6 +1340,7 @@ export const daemonApi = {
     yearTo?: number;
     providers?: LiteratureProviderId[];
     openAccessOnly?: boolean;
+    preferNonOa?: boolean;
   }) =>
     apiFetch<LiteratureSearchResult>('/api/literature/search', {
       method: 'POST',

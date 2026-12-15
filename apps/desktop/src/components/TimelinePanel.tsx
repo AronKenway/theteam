@@ -63,7 +63,7 @@ import { getProviderContextSpec } from '../lib/modelCatalog';
 import { parseTimelineMessage, stripHandoffForDisplay } from '../lib/timelineMessage';
 import { useCompactViewport } from '../lib/useCompactViewport';
 import { AmbientAuraCanvas } from './AmbientAuraCanvas';
-import { AskUserCard, formatAskUserReplyText } from './AskUserCard';
+import { AskUserCard, formatSilentAskUserReplyText } from './AskUserCard';
 import { ImageLightbox } from './ImageLightbox';
 import { ArtifactContextMenu, type ArtifactMenuState } from './ArtifactContextMenu';
 import { ComputeRoutingApprovalCard } from './ComputeRoutingApprovalCard';
@@ -548,7 +548,6 @@ const RunBubbleRow = memo(function RunBubbleRow({
   onChangeProvider,
   onAbort,
   onResolveApproval,
-  onAnswerQuestion,
   onSubmitAskUserBlock,
   onLaunchGoalFromGrillMe,
   onOpenArtifact,
@@ -568,7 +567,6 @@ const RunBubbleRow = memo(function RunBubbleRow({
   onChangeProvider: (p: ProviderId) => void;
   onAbort: (runId: string) => Promise<void>;
   onResolveApproval: (approvalId: string, decision: ApprovalDecision) => Promise<void>;
-  onAnswerQuestion: (questionId: string, resolution: InteractiveQuestionResolution) => Promise<void>;
   onSubmitAskUserBlock: (provider: ProviderId, resolution: InteractiveQuestionResolution) => Promise<void>;
   onLaunchGoalFromGrillMe?: (provider: ProviderId, conclusionText: string) => Promise<void>;
   onOpenArtifact: (artifact: ArtifactItem) => void;
@@ -972,6 +970,7 @@ const RunBubbleRow = memo(function RunBubbleRow({
             <LiveWorkProcess
               thinking={run.thinking}
               tools={run.tools}
+              questions={run.questions}
               liveStatus={run.liveStatus}
               isRunning={isRunning}
               startedAt={run.record.startedAt}
@@ -1064,23 +1063,7 @@ const RunBubbleRow = memo(function RunBubbleRow({
               </div>
             )}
 
-            {/* Interactive Multiple-Choice Question Cards (mid-turn MCP ask_user_question) */}
-            {run.questions.length > 0 && (
-              <div className="space-y-2.5">
-                {run.questions.map(({ request, resolution }) => (
-                  <AskUserCard
-                    key={request.questionId}
-                    title={request.title}
-                    questions={request.questions}
-                    resolution={resolution}
-                    allowCancel
-                    onSubmit={(res) => onAnswerQuestion(request.questionId, res)}
-                  />
-                ))}
-              </div>
-            )}
-
-            {/* Bubble Text Content (Markdown + KaTeX + Mermaid + Inline Images + Interactive Widgets + ask-user) */}
+            {/* Bubble Text Content (Markdown + KaTeX + Mermaid + Inline Images + Interactive Widgets + ask-user fallback) */}
             {run.text ? (
               <div data-side-ask-provider={run.record.provider} data-side-ask-run-id={run.record.id}>
                 <RichMarkdown
@@ -1561,6 +1544,20 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
         .sort((a, b) => (a.queuePosition ?? 999) - (b.queuePosition ?? 999)),
     [runs],
   );
+
+  // Active mid-turn hot questions (Antigravity-style floating prompt sheet docked right above the composer)
+  const pendingLiveQuestions = useMemo(() => {
+    const items: Array<{ run: LiveRunView; request: InteractiveQuestionRequest }> = [];
+    for (const r of runs) {
+      if (r.record.status !== 'running') continue;
+      for (const q of r.questions) {
+        if (!q.resolution) {
+          items.push({ run: r, request: q.request });
+        }
+      }
+    }
+    return items;
+  }, [runs]);
 
   // Compute each provider's TRUE independent single-step context window occupancy (never mixing providers
   // and never miscounting multi-step cumulative tool-call billing totals as window occupancy).
@@ -2241,9 +2238,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                   onChangeProvider={onChangeProvider}
                   onAbort={onAbort}
                   onResolveApproval={onResolveApproval}
-                  onAnswerQuestion={onAnswerQuestion}
                   onSubmitAskUserBlock={async (targetProvider, res) => {
-                    await onSend(formatAskUserReplyText(res), [targetProvider]);
+                    await onSend(formatSilentAskUserReplyText(res), [targetProvider]);
                   }}
                   onLaunchGoalFromGrillMe={
                     onStartGoal
@@ -2605,6 +2601,34 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                   })}
             </div>
           )}
+
+          {/* Antigravity-Style Docked Live Mid-Turn Question Sheet (disappears cleanly on submit, zero chat clutter) */}
+          {pendingLiveQuestions.length > 0 && (() => {
+            const activeQ = pendingLiveQuestions[0];
+            const askingMember = GROUP_MEMBERS[activeQ.run.record.provider];
+            return (
+              <AskUserCard
+                key={activeQ.request.questionId}
+                variant="docked"
+                title={activeQ.request.title}
+                questions={activeQ.request.questions}
+                allowCancel
+                queueLabel={
+                  pendingLiveQuestions.length > 1
+                    ? `1 / ${pendingLiveQuestions.length}`
+                    : undefined
+                }
+                headerMeta={
+                  <span className="inline-flex items-center gap-1.5">
+                    <AgentAvatar who={activeQ.run.record.provider} size={18} />
+                    <span style={{ color: askingMember.color }}>{askingMember.shortName}</span>
+                    <span className="font-normal text-[var(--text-secondary)]">思考中向你确认</span>
+                  </span>
+                }
+                onSubmit={(res) => onAnswerQuestion(activeQ.request.questionId, res)}
+              />
+            );
+          })()}
 
           <div
             ref={composerBoxRef}

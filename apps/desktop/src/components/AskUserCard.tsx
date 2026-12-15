@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { Check, CheckSquare, Circle, HelpCircle, Loader2, Send, Square } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Check, CheckSquare, Circle, CornerDownLeft, HelpCircle, Loader2, Send, Square } from 'lucide-react';
 import type {
   InteractiveQuestionAnswer,
   InteractiveQuestionItem,
@@ -77,6 +77,12 @@ export function formatAskUserReplyText(resolution: InteractiveQuestionResolution
     : `我选：${parts[0] || ''}`;
 }
 
+export const ASK_USER_REPLY_HEADER = '[交互选择已确认]';
+
+export function formatSilentAskUserReplyText(resolution: InteractiveQuestionResolution): string {
+  return `${ASK_USER_REPLY_HEADER}\n${formatAskUserReplyText(resolution)}`;
+}
+
 interface AskUserCardProps {
   title?: string;
   questions: InteractiveQuestionItem[];
@@ -87,6 +93,12 @@ interface AskUserCardProps {
   /** Submit handler (either resolves mid-turn MCP question or sends a reply message). */
   onSubmit?: (resolution: InteractiveQuestionResolution) => Promise<void> | void;
   disabled?: boolean;
+  /** 'docked' renders the Antigravity-style floating live prompt sheet above the composer with keyboard shortcuts. */
+  variant?: 'inline' | 'docked';
+  /** Optional asking-agent pill rendered in the docked header (e.g. avatar + "Claude · 思考中向你确认"). */
+  headerMeta?: React.ReactNode;
+  /** Optional queue badge when multiple models ask concurrently (e.g. "1 / 2"). */
+  queueLabel?: string;
 }
 
 export const AskUserCard: React.FC<AskUserCardProps> = ({
@@ -96,50 +108,77 @@ export const AskUserCard: React.FC<AskUserCardProps> = ({
   allowCancel = false,
   onSubmit,
   disabled = false,
+  variant = 'inline',
+  headerMeta,
+  queueLabel,
 }) => {
   const [selectedByQ, setSelectedByQ] = useState<Record<number, string[]>>({});
   const [otherEnabledByQ, setOtherEnabledByQ] = useState<Record<number, boolean>>({});
   const [otherTextByQ, setOtherTextByQ] = useState<Record<number, string>>({});
+  const [activeQIdx, setActiveQIdx] = useState<number>(0);
   const [localResolution, setLocalResolution] = useState<InteractiveQuestionResolution | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   const effectiveResolution = resolution ?? localResolution;
+  const isDocked = variant === 'docked';
+
+  const isQuestionAnswered = useCallback(
+    (idx: number, selMap = selectedByQ, otherOnMap = otherEnabledByQ, otherTxtMap = otherTextByQ) => {
+      const sel = selMap[idx] ?? [];
+      const otherOn = Boolean(otherOnMap[idx]);
+      const otherTxt = (otherTxtMap[idx] ?? '').trim();
+      return sel.length > 0 || (otherOn && otherTxt.length > 0);
+    },
+    [selectedByQ, otherEnabledByQ, otherTextByQ],
+  );
 
   const canSubmit = useMemo(() => {
     if (disabled || submitting || effectiveResolution) return false;
-    return questions.every((_, idx) => {
-      const sel = selectedByQ[idx] ?? [];
-      const otherOn = Boolean(otherEnabledByQ[idx]);
-      const otherTxt = (otherTextByQ[idx] ?? '').trim();
-      return sel.length > 0 || (otherOn && otherTxt.length > 0);
-    });
-  }, [disabled, submitting, effectiveResolution, questions, selectedByQ, otherEnabledByQ, otherTextByQ]);
+    return questions.every((_, idx) => isQuestionAnswered(idx));
+  }, [disabled, submitting, effectiveResolution, questions, isQuestionAnswered]);
 
-  const toggleOption = (qIdx: number, optLabel: string, isMulti: boolean) => {
-    if (effectiveResolution || disabled) return;
-    setSelectedByQ((prev) => {
-      const cur = prev[qIdx] ?? [];
-      if (isMulti) {
-        const next = cur.includes(optLabel) ? cur.filter((x) => x !== optLabel) : [...cur, optLabel];
-        return { ...prev, [qIdx]: next };
-      }
-      setOtherEnabledByQ((o) => ({ ...o, [qIdx]: false }));
-      return { ...prev, [qIdx]: [optLabel] };
-    });
-  };
+  const toggleOption = useCallback(
+    (qIdx: number, optLabel: string, isMulti: boolean) => {
+      if (effectiveResolution || disabled || submitting) return;
+      setActiveQIdx(qIdx);
+      setSelectedByQ((prev) => {
+        const cur = prev[qIdx] ?? [];
+        if (isMulti) {
+          const next = cur.includes(optLabel) ? cur.filter((x) => x !== optLabel) : [...cur, optLabel];
+          return { ...prev, [qIdx]: next };
+        }
+        setOtherEnabledByQ((o) => ({ ...o, [qIdx]: false }));
+        const nextMap = { ...prev, [qIdx]: [optLabel] };
+        if (questions.length > 1) {
+          const nextUnanswered = questions.findIndex(
+            (_, idx) => idx > qIdx && !isQuestionAnswered(idx, nextMap),
+          );
+          if (nextUnanswered >= 0) {
+            setActiveQIdx(nextUnanswered);
+          }
+        }
+        return nextMap;
+      });
+    },
+    [effectiveResolution, disabled, submitting, questions, isQuestionAnswered],
+  );
 
-  const toggleOther = (qIdx: number, isMulti: boolean) => {
-    if (effectiveResolution || disabled) return;
-    setOtherEnabledByQ((prev) => {
-      const nextOn = !prev[qIdx];
-      if (!isMulti && nextOn) {
-        setSelectedByQ((s) => ({ ...s, [qIdx]: [] }));
-      }
-      return { ...prev, [qIdx]: nextOn };
-    });
-  };
+  const toggleOther = useCallback(
+    (qIdx: number, isMulti: boolean) => {
+      if (effectiveResolution || disabled || submitting) return;
+      setActiveQIdx(qIdx);
+      setOtherEnabledByQ((prev) => {
+        const nextOn = !prev[qIdx];
+        if (!isMulti && nextOn) {
+          setSelectedByQ((s) => ({ ...s, [qIdx]: [] }));
+        }
+        return { ...prev, [qIdx]: nextOn };
+      });
+    },
+    [effectiveResolution, disabled, submitting],
+  );
 
-  const handleConfirm = async () => {
+  const handleConfirm = useCallback(async () => {
     if (!canSubmit || !onSubmit) return;
     const answers: InteractiveQuestionAnswer[] = questions.map((q, idx) => ({
       questionIndex: idx,
@@ -155,9 +194,9 @@ export const AskUserCard: React.FC<AskUserCardProps> = ({
     } finally {
       setSubmitting(false);
     }
-  };
+  }, [canSubmit, onSubmit, questions, selectedByQ, otherEnabledByQ, otherTextByQ]);
 
-  const handleCancel = async () => {
+  const handleCancel = useCallback(async () => {
     if (!onSubmit || submitting || effectiveResolution) return;
     const res: InteractiveQuestionResolution = { cancelled: true, answers: [] };
     setSubmitting(true);
@@ -167,7 +206,68 @@ export const AskUserCard: React.FC<AskUserCardProps> = ({
     } finally {
       setSubmitting(false);
     }
-  };
+  }, [onSubmit, submitting, effectiveResolution]);
+
+  // Antigravity-style keyboard shortcuts when docked above the composer:
+  // 1-9 picks option on the active question (last digit opens "其他"), Enter submits, Esc skips.
+  useEffect(() => {
+    if (!isDocked || effectiveResolution || disabled || submitting) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      const isEditable =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable);
+      if (e.key === 'Escape' && allowCancel) {
+        e.preventDefault();
+        void handleCancel();
+        return;
+      }
+      if (isEditable) return;
+      if (e.key === 'Enter' && canSubmit) {
+        e.preventDefault();
+        void handleConfirm();
+        return;
+      }
+      if (questions.length > 1 && (e.key === 'Tab' || e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+        e.preventDefault();
+        const delta = e.key === 'ArrowUp' || (e.key === 'Tab' && e.shiftKey) ? -1 : 1;
+        setActiveQIdx((idx) => (idx + delta + questions.length) % questions.length);
+        return;
+      }
+      if (/^[1-9]$/.test(e.key)) {
+        const num = Number(e.key);
+        const q = questions[activeQIdx] ?? questions[0];
+        if (!q) return;
+        const isMulti = Boolean(q.isMultiSelect);
+        if (num >= 1 && num <= q.options.length) {
+          e.preventDefault();
+          const { label } = splitRecommended(q.options[num - 1]);
+          toggleOption(activeQIdx, label, isMulti);
+        } else if (num === q.options.length + 1) {
+          e.preventDefault();
+          toggleOther(activeQIdx, isMulti);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    isDocked,
+    effectiveResolution,
+    disabled,
+    submitting,
+    allowCancel,
+    canSubmit,
+    questions,
+    activeQIdx,
+    handleCancel,
+    handleConfirm,
+    toggleOption,
+    toggleOther,
+  ]);
 
   if (effectiveResolution) {
     return (
@@ -202,24 +302,72 @@ export const AskUserCard: React.FC<AskUserCardProps> = ({
   }
 
   return (
-    <div className="my-3 rounded-2xl border border-[#5CC6FC]/40 bg-[var(--bg-card)]/90 p-4 shadow-sm space-y-3.5">
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
-          <HelpCircle className="h-4 w-4 shrink-0 text-[#5CC6FC]" />
-          <span>{title || '请你拍板选择'}</span>
+    <div
+      className={
+        isDocked
+          ? 'mb-2.5 overflow-hidden rounded-2xl border border-[#5CC6FC]/45 bg-[var(--bg-elevated)]/96 shadow-[0_14px_40px_-14px_rgba(0,0,0,0.65)] backdrop-blur-xl'
+          : 'my-3 rounded-2xl border border-[#5CC6FC]/40 bg-[var(--bg-card)]/90 p-4 shadow-sm space-y-3.5'
+      }
+      style={
+        isDocked
+          ? { boxShadow: 'var(--specular-top), 0 14px 40px -14px rgba(0,0,0,0.65)' }
+          : undefined
+      }
+    >
+      <div
+        className={
+          isDocked
+            ? 'flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-gradient-to-r from-[#5CC6FC]/12 via-transparent to-transparent px-4 py-2.5'
+            : 'flex items-center justify-between gap-2'
+        }
+      >
+        <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
+          {headerMeta ? (
+            headerMeta
+          ) : (
+            <HelpCircle className="h-4 w-4 shrink-0 text-[#5CC6FC]" />
+          )}
+          {title && (
+            <>
+              {headerMeta && <span className="text-[var(--text-muted)]">·</span>}
+              <span className="truncate">{title}</span>
+            </>
+          )}
+          {!headerMeta && !title && <span>请你拍板选择</span>}
+          {queueLabel && (
+            <span className="rounded-full bg-[#5CC6FC]/18 px-1.5 py-0.2 font-mono text-[10px] font-medium text-[#7AD3FF]">
+              {queueLabel}
+            </span>
+          )}
         </div>
-        <span className="text-[10.5px] text-[var(--text-muted)]">
-          {questions.length > 1 ? `共 ${questions.length} 题` : questions[0]?.isMultiSelect ? '可多选' : '单选'}
-        </span>
+        <div className="flex shrink-0 items-center gap-2 text-[10.5px] text-[var(--text-muted)]">
+          {isDocked && (
+            <span className="hidden font-mono text-[10px] opacity-80 sm:inline">
+              1–9 直选 · Enter 提交 · Esc 跳过
+            </span>
+          )}
+          <span>
+            {questions.length > 1 ? `共 ${questions.length} 题` : questions[0]?.isMultiSelect ? '可多选' : '单选'}
+          </span>
+        </div>
       </div>
 
-      <div className="space-y-4">
+      <div className={isDocked ? 'max-h-[44vh] space-y-3.5 overflow-y-auto px-4 py-3' : 'space-y-4'}>
         {questions.map((q, qIdx) => {
           const isMulti = Boolean(q.isMultiSelect);
           const selected = selectedByQ[qIdx] ?? [];
           const otherOn = Boolean(otherEnabledByQ[qIdx]);
+          const isActiveFocus = isDocked && questions.length > 1 && activeQIdx === qIdx;
           return (
-            <div key={qIdx} className="space-y-2">
+            <div
+              key={qIdx}
+              onClick={() => setActiveQIdx(qIdx)}
+              className={`space-y-2 ${
+                isActiveFocus
+                  ? 'rounded-xl border border-[#5CC6FC]/25 bg-[#5CC6FC]/[0.03] p-2.5 -mx-1'
+                  : ''
+              }`}
+            >
               <div className="text-[13px] font-medium leading-snug text-[var(--text-primary)]">
                 {questions.length > 1 && (
                   <span className="mr-1.5 font-mono text-xs text-[#5CC6FC]">{qIdx + 1}.</span>
@@ -330,26 +478,45 @@ export const AskUserCard: React.FC<AskUserCardProps> = ({
         })}
       </div>
 
-      <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
-        {allowCancel && (
+      <div
+        className={
+          isDocked
+            ? 'flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/45 px-4 py-2.5'
+            : 'flex flex-wrap items-center justify-end gap-2 pt-1'
+        }
+      >
+        {isDocked && (
+          <span className="text-[10.5px] text-[var(--text-muted)]">
+            选完将在当前轮无缝继续，不产生额外用户气泡
+          </span>
+        )}
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+          {allowCancel && (
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => void handleCancel()}
+              className="rounded-xl border border-[var(--border-subtle)] px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-45"
+            >
+              跳过
+            </button>
+          )}
           <button
             type="button"
-            disabled={submitting}
-            onClick={() => void handleCancel()}
-            className="rounded-xl border border-[var(--border-subtle)] px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-45"
+            disabled={!canSubmit || !onSubmit}
+            onClick={() => void handleConfirm()}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent-solid)] px-4 py-1.5 text-xs font-semibold text-white transition hover:opacity-90 disabled:opacity-40"
           >
-            跳过 / 我自己打字
+            {submitting ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : isDocked ? (
+              <CornerDownLeft className="h-3.5 w-3.5" />
+            ) : (
+              <Send className="h-3.5 w-3.5" />
+            )}
+            <span>{isDocked ? '确认并继续' : '提交选择'}</span>
           </button>
-        )}
-        <button
-          type="button"
-          disabled={!canSubmit || !onSubmit}
-          onClick={() => void handleConfirm()}
-          className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent-solid)] px-4 py-1.5 text-xs font-semibold text-white transition hover:opacity-90 disabled:opacity-40"
-        >
-          {submitting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
-          <span>提交选择</span>
-        </button>
+        </div>
       </div>
     </div>
   );

@@ -119,6 +119,10 @@ export function describeToolAction(tool: ToolActionInput): string {
   if (low === 'peer_dispatch_cancel') {
     return '正在撤回已派发子任务...';
   }
+  if (low === 'ask_user_question' || low === 'ask_question' || low === 'request_user_input') {
+    const titleVal = extractSummaryField(sum, ['title', 'question']);
+    return titleVal ? `等待你确认：${truncateText(titleVal, 34)}` : '等待你拍板选择...';
+  }
   if (low === 'literature_search') {
     return queryVal ? `正在检索学术文献：${truncateText(queryVal, 34)}` : '正在检索官方学术文献库...';
   }

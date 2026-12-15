@@ -157,6 +157,7 @@ export const LiteratureSettingsPanel: React.FC<LiteratureSettingsPanelProps> = (
 
   // Editable form state
   const [enabled, setEnabled] = useState(true);
+  const [preferNonOa, setPreferNonOa] = useState(false);
   const [contactEmail, setContactEmail] = useState('');
   const [downloadSubdir, setDownloadSubdir] = useState('literature');
   const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({});
@@ -173,6 +174,7 @@ export const LiteratureSettingsPanel: React.FC<LiteratureSettingsPanelProps> = (
   const [searchQuery, setSearchQuery] = useState('');
   const [searchYearFrom, setSearchYearFrom] = useState('');
   const [searchOaOnly, setSearchOaOnly] = useState(false);
+  const [searchPreferNonOa, setSearchPreferNonOa] = useState(false);
   const [searching, setSearching] = useState(false);
   const [searchPapers, setSearchPapers] = useState<LiteraturePaperItem[]>([]);
   const [searchWarnings, setSearchWarnings] = useState<string[]>([]);
@@ -188,6 +190,8 @@ export const LiteratureSettingsPanel: React.FC<LiteratureSettingsPanelProps> = (
       const res = await daemonApi.getLiteratureConfig();
       setConfig(res.config);
       setEnabled(res.config.enabled);
+      setPreferNonOa(Boolean(res.config.preferNonOa));
+      setSearchPreferNonOa(Boolean(res.config.preferNonOa));
       setContactEmail(res.config.contactEmail || '');
       setDownloadSubdir(res.config.downloadSubdir || 'literature');
       setPortals(res.config.customPortals || []);
@@ -209,6 +213,7 @@ export const LiteratureSettingsPanel: React.FC<LiteratureSettingsPanelProps> = (
     try {
       const payload: SaveLiteratureConfigInput = {
         enabled,
+        preferNonOa,
         contactEmail: contactEmail.trim(),
         downloadSubdir: downloadSubdir.trim() || 'literature',
         customPortals: portals.map((p) => ({ id: p.id, name: p.name, url: p.url, note: p.note })),
@@ -225,6 +230,8 @@ export const LiteratureSettingsPanel: React.FC<LiteratureSettingsPanelProps> = (
       const res = await daemonApi.saveLiteratureConfig(payload);
       setConfig(res.config);
       setEnabled(res.config.enabled);
+      setPreferNonOa(Boolean(res.config.preferNonOa));
+      setSearchPreferNonOa(Boolean(res.config.preferNonOa));
       setContactEmail(res.config.contactEmail || '');
       setDownloadSubdir(res.config.downloadSubdir || 'literature');
       setPortals(res.config.customPortals || []);
@@ -289,6 +296,7 @@ export const LiteratureSettingsPanel: React.FC<LiteratureSettingsPanelProps> = (
           limit: 8,
           yearFrom: Number.isFinite(yFrom) ? yFrom : undefined,
           openAccessOnly: searchOaOnly,
+          preferNonOa: searchOaOnly ? false : searchPreferNonOa,
         });
         setSearchPapers(res.papers);
         if (res.warnings?.length) setSearchWarnings(res.warnings);
@@ -411,6 +419,24 @@ export const LiteratureSettingsPanel: React.FC<LiteratureSettingsPanelProps> = (
             />
           </div>
         </div>
+
+        <label className="mt-3 flex cursor-pointer items-start justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-3.5 py-2.5 transition hover:border-[var(--border-strong)]">
+          <div className="space-y-0.5">
+            <div className="text-xs font-medium text-[var(--text-primary)]">
+              非 OA 优先（传统订阅同行评审期刊优先）
+            </div>
+            <div className="text-[11px] leading-relaxed text-[var(--text-secondary)]">
+              开启后，检索排序会优先将 Elsevier / IEEE / Springer 等传统非 OA 订阅期刊置顶，并自动提示三家 AI 选刊引文时优先参考非 OA 期刊（仍保留高影响 OA/预印本，不会一刀切屏蔽）。
+            </div>
+          </div>
+          <input
+            type="checkbox"
+            checked={preferNonOa}
+            disabled={remoteMode === 'remote'}
+            onChange={(e) => setPreferNonOa(e.target.checked)}
+            className="mt-1 h-4 w-4 shrink-0 accent-[#5CC6FC]"
+          />
+        </label>
       </div>
 
       {/* Official API Keys */}
@@ -577,8 +603,23 @@ export const LiteratureSettingsPanel: React.FC<LiteratureSettingsPanelProps> = (
           <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-[var(--text-secondary)]">
             <input
               type="checkbox"
+              checked={searchPreferNonOa && !searchOaOnly}
+              onChange={(e) => {
+                setSearchPreferNonOa(e.target.checked);
+                if (e.target.checked) setSearchOaOnly(false);
+              }}
+              className="accent-[#5CC6FC]"
+            />
+            <span>非 OA 优先</span>
+          </label>
+          <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-[var(--text-secondary)]">
+            <input
+              type="checkbox"
               checked={searchOaOnly}
-              onChange={(e) => setSearchOaOnly(e.target.checked)}
+              onChange={(e) => {
+                setSearchOaOnly(e.target.checked);
+                if (e.target.checked) setSearchPreferNonOa(false);
+              }}
               className="accent-[#5CC6FC]"
             />
             <span>仅 OA</span>

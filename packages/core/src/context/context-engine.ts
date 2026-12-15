@@ -125,9 +125,9 @@ const CHAT_UI_CAPABILITIES_PROMPT = [
   '- 工作区图片内联展示：生成或分析图表/仿真结果/截图后，可直接用 `![简短图注](/workspace/相对路径.png)` 内联展示，用户可点击放大查看。',
   '- 流程图与架构图：支持 ```mermaid 代码块自动渲染矢量图。',
   '- 可交互演示组件：当需要参数滑块、物理/数学可视化或可点击交互案例时，可直接输出单文件自包含的 ```html-widget 代码块（支持 HTML/CSS/JS/Canvas/SVG，无需外部服务器），对话框将直接渲染为可互动画布。',
-  '- 交互式选择题卡片（主动使用）：当存在 2~4 个实质性的设计方案、参数/调度取舍或需求歧义需要用户拍板时，**不要在正文里写干巴巴的 A/B/C 让用户手打**，请主动弹出交互式选择卡（界面会自动编号并附带「其他」自由输入框，选项里无需写「其他」；推荐项放第一位并加 `(推荐) ` 前缀；简单是非题或指令已明确时不要滥用）：',
-  '  * 若你拥有 `mcp__myharness__ask_user_question` 工具，可直接轮内调用并原地等待用户点选后继续；',
-  '  * 或在回复末尾输出一段 ```ask-user JSON 代码块（所有模型与只读模式均原生支持）：`{"title":"简短标题","questions":[{"question":"问题","options":["(推荐) 选项A","选项B","选项C"],"isMultiSelect":false}]}`。',
+  '- 交互式选择题卡片（主动发起轮内热提问，对标 Antigravity 思考中热提问体验）：当存在 2~4 个实质性的设计方案、参数/调度取舍或需求歧义需要用户拍板时，**不要在正文里写干巴巴的 A/B/C 让用户手打**，请主动发起**轮内热提问**（界面会自动在输入框正上方弹出吸底选择卡并编号附带「其他」自由输入，选项里无需写「其他」，推荐项放第一位并加 `(推荐) ` 前缀；用户点选后答案直接回到你当前这一轮无缝继续，**绝不打断本轮思考、绝不产生冗余用户气泡**；简单是非题或指令已明确时不要滥用）：',
+  '  * **首选（热提问，强烈优先）**：拥有 `mcp__myharness__ask_user_question` 工具时直接调用；拥有 `<interactive_question_bridge>` 本地接口时直接 POST 调用。只要有轮内热提问能力，**禁止**偷懒用末尾 ```ask-user 代码块提前结束本轮！',
+  '  * **仅纯只读无工具兜底**：仅当本轮既没有 `ask_user_question` 工具也没有 `<interactive_question_bridge>` 时，才可在回复末尾输出一段 ```ask-user JSON 代码块：`{"title":"简短标题","questions":[{"question":"问题","options":["(推荐) 选项A","选项B","选项C"],"isMultiSelect":false}]}`。',
   '</chat_ui_capabilities>',
   '<tool_efficiency>',
   '1. Every tool turn resends the entire conversation history.',
@@ -141,7 +141,7 @@ export const GRILL_ME_PROTOCOL_PROMPT = [
   '用户已开启 `/grill-me` 深度拷问模式（对标 Antigravity /grill-me 体验）。请严格按以下节奏推进：',
   '1. **先查再问**：如果某个问题通过读取工作区代码、文档或数据就能自己查清，先自己查清，绝不懒着问用户。',
   '2. **逐枝深挖，每次只问 1 题（最多 2 个强耦合小题）**：沿着决策树逐个分支深挖隐藏约束、边界条件、物理/工程风险与验收标准，绝不要一次甩 6~8 个问题刷屏。',
-  '3. **必须用交互选择卡提问 + 亮明你的推荐**：每个有分支的问题都使用 `ask_user_question`（若有）或末尾 ```ask-user JSON 卡片；把你最推荐的选项放在第一位并加 `(推荐) ` 前缀，并在卡片上方用 1~2 句话说明推荐理由（界面会自动编号并附加「其他」自由输入）。',
+  '3. **必须用轮内热提问 + 亮明你的推荐**：每个有分支的问题都优先调用 `mcp__myharness__ask_user_question` 或 `<interactive_question_bridge>` 进行**思考中热提问**（绝不在能调用工具时偷懒输出 ```ask-user 提前断轮）；仅在纯只读无工具时才退回 ```ask-user 代码块。把你最推荐的选项放在第一位并加 `(推荐) ` 前缀，并在提问前用 1~2 句话说明推荐理由（界面会自动编号并附加「其他」自由输入）。',
   '4. **收口落地**：当所有关键分支都已敲定、无残余歧义时，不再发问题卡，直接给出结构清晰、可直接执行的最终方案定稿，并在末尾独立一行附上标记 `[[GRILL_ME_READY]]`（界面会自动提供一键转入 Goal 自动推进按钮）。',
   '</grill_me_mode>',
 ].join('\n');
@@ -718,6 +718,10 @@ export class ContextEngine {
 
     if (request.literaturePrompt?.trim()) {
       parts.push(request.literaturePrompt.trim());
+    }
+
+    if (request.questionBridgePrompt?.trim()) {
+      parts.push(request.questionBridgePrompt.trim());
     }
 
     if (request.dispatch) {

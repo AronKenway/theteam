@@ -481,6 +481,66 @@ export class CodexAppServerClient {
       return;
     }
 
+    if (method === 'item/tool/requestUserInput') {
+      if (!active || !active.ctx.askUserQuestion) {
+        this.respondToServer(id, { answers: {} });
+        return;
+      }
+      const rawQs = Array.isArray(params.questions) ? params.questions : [];
+      const mappedIds: string[] = [];
+      const items: Array<{ question: string; options: string[]; isMultiSelect?: boolean }> = [];
+      for (const rawQ of rawQs.slice(0, 4)) {
+        if (!rawQ || typeof rawQ !== 'object') continue;
+        const rec = rawQ as Record<string, unknown>;
+        const qId = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : `q${items.length + 1}`;
+        const qText = typeof rec.question === 'string' ? rec.question.trim() : '';
+        const rawOpts = Array.isArray(rec.options) ? rec.options : [];
+        const opts = rawOpts
+          .map((o) => {
+            if (typeof o === 'string') return o.trim();
+            if (o && typeof o === 'object') {
+              const label = String((o as Record<string, unknown>).label ?? '').trim();
+              const desc = String((o as Record<string, unknown>).description ?? '').trim();
+              return desc && !label.includes(desc) ? `${label} — ${desc}` : label;
+            }
+            return '';
+          })
+          .filter((o) => Boolean(o) && !/^(其他|其它|other)$/i.test(o))
+          .slice(0, 6);
+        if (!qText || opts.length < 2) continue;
+        mappedIds.push(qId);
+        items.push({ question: qText, options: opts, isMultiSelect: false });
+      }
+      if (items.length === 0) {
+        this.respondToServer(id, { answers: {} });
+        return;
+      }
+      try {
+        const res = await active.ctx.askUserQuestion({
+          runId: active.runId,
+          provider: 'codex-local',
+          title: 'Codex 确认选择',
+          questions: items,
+        });
+        if (res.cancelled) {
+          this.respondToServer(id, { answers: {} });
+          return;
+        }
+        const answersObj: Record<string, { answers: string[] }> = {};
+        for (const ans of res.answers) {
+          const targetId = mappedIds[ans.questionIndex];
+          if (!targetId) continue;
+          const vals = [...ans.selectedOptions];
+          if (ans.otherText?.trim()) vals.push(ans.otherText.trim());
+          answersObj[targetId] = { answers: vals };
+        }
+        this.respondToServer(id, { answers: answersObj });
+      } catch {
+        this.respondToServer(id, { answers: {} });
+      }
+      return;
+    }
+
     // Default safe response for any other interactive server request in headless mode
     this.respondToServer(id, { decision: 'decline' });
   }

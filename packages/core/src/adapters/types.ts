@@ -78,6 +78,7 @@ export interface LiteratureToolBridge {
     yearTo?: number;
     providers?: string[];
     openAccessOnly?: boolean;
+    preferNonOa?: boolean;
   }) => Promise<string>;
   resolveDoi: (req: { doi: string }) => Promise<string>;
   fetchFullText: (req: {
