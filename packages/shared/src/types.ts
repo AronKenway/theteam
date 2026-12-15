@@ -1520,6 +1520,7 @@ export interface LiteratureConfig {
   hasSemanticScholarApiKey: boolean;
   hasOpenAlexApiKey: boolean;
   hasSpringerApiKey: boolean;
+  hasSpringerOpenAccessApiKey: boolean;
   hasIeeeApiKey: boolean;
   customPortals: LiteratureCustomPortal[];
   updatedAt?: string;
@@ -1539,6 +1540,8 @@ export interface SaveLiteratureConfigInput {
   clearOpenAlexApiKey?: boolean;
   springerApiKey?: string;
   clearSpringerApiKey?: boolean;
+  springerOpenAccessApiKey?: string;
+  clearSpringerOpenAccessApiKey?: boolean;
   ieeeApiKey?: string;
   clearIeeeApiKey?: boolean;
   customPortals?: Array<{ id?: string; name: string; url: string; note?: string }>;

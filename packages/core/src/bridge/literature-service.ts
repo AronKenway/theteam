@@ -601,6 +601,9 @@ export class LiteratureService {
       { 'User-Agent': USER_AGENT_BASE },
     );
     if (!res.ok || !Array.isArray(res.data?.articles)) {
+      if (res.status === 403 && /Developer Inactive/i.test(res.text ?? '')) {
+        throw new Error('IEEE Key 尚在审核激活中（Developer Inactive），通常 1~2 个工作日通过邮件通知后自动生效');
+      }
       throw new Error(`IEEE Xplore HTTP ${res.status}`);
     }
     const items: LiteraturePaperItem[] = [];
@@ -864,7 +867,7 @@ export class LiteratureService {
       eligible = 'oa-pdf';
     } else if (/^10\.1016\//i.test(doi) && secrets.elsevierApiKey) {
       eligible = 'elsevier-api';
-    } else if (/^10\.(1007|1038)\//i.test(doi) && secrets.springerApiKey) {
+    } else if (/^10\.(1007|1038)\//i.test(doi) && (secrets.springerOpenAccessApiKey || secrets.springerApiKey)) {
       eligible = 'springer-oa-api';
     }
 
@@ -973,11 +976,12 @@ export class LiteratureService {
 
   private async tryFetchSpringerOaFullText(doi: string): Promise<{ ok: boolean; text?: string }> {
     const secrets = this.store.getLiteratureSecrets();
-    if (!secrets.springerApiKey) return { ok: false };
+    const oaKey = secrets.springerOpenAccessApiKey || secrets.springerApiKey;
+    if (!oaKey) return { ok: false };
     try {
       const params = new URLSearchParams({
         q: `doi:${doi}`,
-        api_key: secrets.springerApiKey,
+        api_key: oaKey,
       });
       const res = await this.fetchFn(`https://api.springernature.com/openaccess/jats?${params.toString()}`, {
         method: 'GET',
@@ -1231,9 +1235,29 @@ export class LiteratureService {
           : '检索正常（全文拉取需校园网 IP 或 InstToken）';
         return `命中 ${items.length} 条 · ${fullTag}`;
       }),
-      probe('springer', 'Springer Nature', Boolean(secrets.springerApiKey), async () => {
-        const items = await this.searchSpringer('optics', 1);
-        return `正常（命中 ${items.length} 条）`;
+      probe('springer', 'Springer Nature', Boolean(secrets.springerApiKey || secrets.springerOpenAccessApiKey), async () => {
+        const parts: string[] = [];
+        if (secrets.springerApiKey) {
+          const items = await this.searchSpringer('optics', 1);
+          parts.push(`Meta 正常（命中 ${items.length} 条）`);
+        }
+        if (secrets.springerOpenAccessApiKey) {
+          const oaProbe = await this.fetchFn(
+            `https://api.springernature.com/openaccess/jats?q=optics&p=1&api_key=${encodeURIComponent(secrets.springerOpenAccessApiKey)}`,
+            { method: 'GET', headers: { 'User-Agent': USER_AGENT_BASE }, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
+          );
+          if (!oaProbe.ok) {
+            const hint =
+              oaProbe.status === 401 || oaProbe.status === 403
+                ? '（请确认填写的是 Springer 后台 Open Access 专属 Key，而非 Meta Key）'
+                : '';
+            throw new Error(`Open Access API HTTP ${oaProbe.status}${hint}`);
+          }
+          parts.push('OA 全文接口可用 ✅');
+        } else {
+          parts.push('未填 Open Access 独立 Key（可选）');
+        }
+        return parts.join(' · ');
       }),
       probe('ieee', 'IEEE Xplore', Boolean(secrets.ieeeApiKey), async () => {
         const items = await this.searchIeee('tomography', 1);
@@ -1262,7 +1286,15 @@ export class LiteratureService {
           : 'Elsevier/ScienceDirect (API Key)',
       );
     }
-    if (cfg.hasSpringerApiKey) activeSources.push('Springer Nature (API Key)');
+    if (cfg.hasSpringerApiKey || cfg.hasSpringerOpenAccessApiKey) {
+      activeSources.push(
+        cfg.hasSpringerApiKey && cfg.hasSpringerOpenAccessApiKey
+          ? 'Springer Nature (Meta + OA Full-Text API)'
+          : cfg.hasSpringerOpenAccessApiKey
+            ? 'Springer Nature (OA Full-Text API)'
+            : 'Springer Nature (Meta API)',
+      );
+    }
     if (cfg.hasIeeeApiKey) activeSources.push('IEEE Xplore (API Key)');
 
     const lines: string[] = [

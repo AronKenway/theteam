@@ -52,6 +52,7 @@ describe('LiteratureService & Encrypted Literature Config', () => {
       elsevierInstToken: instSecret,
       semanticScholarApiKey: s2Secret,
       springerApiKey: 'spr-secret-key',
+      springerOpenAccessApiKey: 'spr-oa-secret-key',
       ieeeApiKey: 'ieee-secret-key',
       openAlexApiKey: 'oa-secret-key',
       customPortals: [{ name: '校图书馆', url: 'https://lib.cjlu.edu.cn/', note: '校园网直连' }],
@@ -64,18 +65,21 @@ describe('LiteratureService & Encrypted Literature Config', () => {
     expect(saved.hasElsevierInstToken).toBe(true);
     expect(saved.hasSemanticScholarApiKey).toBe(true);
     expect(saved.hasSpringerApiKey).toBe(true);
+    expect(saved.hasSpringerOpenAccessApiKey).toBe(true);
     expect(saved.hasIeeeApiKey).toBe(true);
     expect(saved.hasOpenAlexApiKey).toBe(true);
     expect(saved.customPortals).toHaveLength(1);
     expect(JSON.stringify(saved)).not.toContain(elsSecret);
     expect(JSON.stringify(saved)).not.toContain(instSecret);
     expect(JSON.stringify(saved)).not.toContain(s2Secret);
+    expect(JSON.stringify(saved)).not.toContain('spr-oa-secret-key');
 
     // Secrets decrypt cleanly internally
     const secrets = store.getLiteratureSecrets();
     expect(secrets.elsevierApiKey).toBe(elsSecret);
     expect(secrets.elsevierInstToken).toBe(instSecret);
     expect(secrets.semanticScholarApiKey).toBe(s2Secret);
+    expect(secrets.springerOpenAccessApiKey).toBe('spr-oa-secret-key');
 
     // Prompt guidance mentions active engines but NEVER leaks raw keys
     const svc = new LiteratureService(store);
@@ -294,5 +298,81 @@ describe('LiteratureService & Encrypted Literature Config', () => {
     expect(rwTools).toEqual(
       expect.arrayContaining(['literature_search', 'literature_resolve_doi', 'literature_fetch_oa']),
     );
+  });
+
+  it('uses dedicated Springer Open Access key for JATS full-text and explains IEEE 403 Developer Inactive', async () => {
+    const dataDir = makeTempDir('theteam-lit-spr-ieee-');
+    const wsRoot = makeTempDir('theteam-lit-spr-ws-');
+    const store = new HarnessStore(dataDir);
+    stores.push(store);
+    store.saveLiteratureConfig({
+      springerApiKey: 'meta-key-only',
+      springerOpenAccessApiKey: 'oa-dedicated-key',
+      ieeeApiKey: 'pending-ieee-key',
+    });
+
+    const seenUrls: string[] = [];
+    const jatsXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <response><records><article><body><p>${'Laser absorption spectroscopy measurements in reactive boundary layers. '.repeat(35)}</p></body></article></records></response>`;
+
+    const mockFetch: FetchLike = async (input) => {
+      const url = String(input);
+      seenUrls.push(url);
+      if (url.startsWith('https://ieeexploreapi.ieee.org/')) {
+        return mockResponse('<h1>Developer Inactive</h1>', 403, 'text/html');
+      }
+      if (url.startsWith('https://api.springernature.com/meta/v2/json')) {
+        return mockResponse(JSON.stringify({ records: [{ title: 'Optics paper', doi: '10.1038/s41598-024-00001-x' }] }));
+      }
+      if (url.startsWith('https://api.springernature.com/openaccess/jats')) {
+        if (!url.includes('api_key=oa-dedicated-key')) {
+          return mockResponse(JSON.stringify({ status: 'Fail', message: 'Authentication failed' }), 401);
+        }
+        return mockResponse(jatsXml, 200, 'application/xml');
+      }
+      if (url.startsWith('https://api.crossref.org/works/10.1038')) {
+        return mockResponse(
+          JSON.stringify({
+            message: {
+              DOI: '10.1038/s41598-024-00001-x',
+              title: ['Nature Scientific Reports OA Study'],
+              author: [{ given: 'Mei', family: 'Chen' }],
+              'published-print': { 'date-parts': [[2024]] },
+              'container-title': ['Scientific Reports'],
+            },
+          }),
+        );
+      }
+      if (url.startsWith('https://api.openalex.org/works?')) {
+        return mockResponse(JSON.stringify({ results: [{ title: 't' }] }));
+      }
+      if (url.startsWith('https://api.crossref.org/works?')) {
+        return mockResponse(JSON.stringify({ message: { items: [{ title: ['t'] }] } }));
+      }
+      if (url.startsWith('https://export.arxiv.org/api/query?')) {
+        return mockResponse('<feed><entry><id>http://arxiv.org/abs/2401.00001</id><title>t</title></entry></feed>', 200, 'application/atom+xml');
+      }
+      return mockResponse('not found', 404);
+    };
+
+    const svc = new LiteratureService(store, mockFetch);
+
+    // 1. Connectivity probe reports Springer Meta + OA both healthy and explains IEEE Developer Inactive clearly
+    const statuses = await svc.testConnections();
+    const sprStatus = statuses.find((s) => s.provider === 'springer');
+    expect(sprStatus?.ok).toBe(true);
+    expect(sprStatus?.detail).toContain('Meta 正常');
+    expect(sprStatus?.detail).toContain('OA 全文接口可用');
+
+    const ieeeStatus = statuses.find((s) => s.provider === 'ieee');
+    expect(ieeeStatus?.ok).toBe(false);
+    expect(ieeeStatus?.detail).toContain('审核激活中');
+    expect(ieeeStatus?.detail).toContain('Developer Inactive');
+
+    // 2. Full-text fetch uses the dedicated Springer OA key (NOT the Meta key)
+    const oaFetch = await svc.fetchFullText({ doi: '10.1038/s41598-024-00001-x', workspaceRoot: wsRoot });
+    expect(oaFetch.ok).toBe(true);
+    expect(oaFetch.source).toBe('springer-oa-api');
+    expect(seenUrls.some((u) => u.includes('/openaccess/jats') && u.includes('api_key=oa-dedicated-key'))).toBe(true);
   });
 });

@@ -1202,6 +1202,7 @@ export class HarnessStore {
     encryptedSemanticScholarApiKey?: string;
     encryptedOpenAlexApiKey?: string;
     encryptedSpringerApiKey?: string;
+    encryptedSpringerOpenAccessApiKey?: string;
     encryptedIeeeApiKey?: string;
     customPortals: LiteratureCustomPortal[];
     updatedAt?: string;
@@ -1218,6 +1219,7 @@ export class HarnessStore {
       encryptedSemanticScholarApiKey: undefined as string | undefined,
       encryptedOpenAlexApiKey: undefined as string | undefined,
       encryptedSpringerApiKey: undefined as string | undefined,
+      encryptedSpringerOpenAccessApiKey: undefined as string | undefined,
       encryptedIeeeApiKey: undefined as string | undefined,
       customPortals: [] as LiteratureCustomPortal[],
       updatedAt: row?.updated_at,
@@ -1255,6 +1257,10 @@ export class HarnessStore {
           typeof parsed.encryptedOpenAlexApiKey === 'string' ? parsed.encryptedOpenAlexApiKey : undefined,
         encryptedSpringerApiKey:
           typeof parsed.encryptedSpringerApiKey === 'string' ? parsed.encryptedSpringerApiKey : undefined,
+        encryptedSpringerOpenAccessApiKey:
+          typeof parsed.encryptedSpringerOpenAccessApiKey === 'string'
+            ? parsed.encryptedSpringerOpenAccessApiKey
+            : undefined,
         encryptedIeeeApiKey:
           typeof parsed.encryptedIeeeApiKey === 'string' ? parsed.encryptedIeeeApiKey : undefined,
         customPortals,
@@ -1276,6 +1282,7 @@ export class HarnessStore {
       hasSemanticScholarApiKey: Boolean(rec.encryptedSemanticScholarApiKey),
       hasOpenAlexApiKey: Boolean(rec.encryptedOpenAlexApiKey),
       hasSpringerApiKey: Boolean(rec.encryptedSpringerApiKey),
+      hasSpringerOpenAccessApiKey: Boolean(rec.encryptedSpringerOpenAccessApiKey),
       hasIeeeApiKey: Boolean(rec.encryptedIeeeApiKey),
       customPortals: rec.customPortals,
       updatedAt: rec.updatedAt,
@@ -1288,6 +1295,7 @@ export class HarnessStore {
     semanticScholarApiKey?: string;
     openAlexApiKey?: string;
     springerApiKey?: string;
+    springerOpenAccessApiKey?: string;
     ieeeApiKey?: string;
   } {
     const rec = this.readRawLiteratureRecord();
@@ -1306,6 +1314,9 @@ export class HarnessStore {
         : undefined,
       springerApiKey: rec.encryptedSpringerApiKey
         ? this.secrets.decrypt(rec.encryptedSpringerApiKey) ?? undefined
+        : undefined,
+      springerOpenAccessApiKey: rec.encryptedSpringerOpenAccessApiKey
+        ? this.secrets.decrypt(rec.encryptedSpringerOpenAccessApiKey) ?? undefined
         : undefined,
       ieeeApiKey: rec.encryptedIeeeApiKey
         ? this.secrets.decrypt(rec.encryptedIeeeApiKey) ?? undefined
@@ -1396,6 +1407,11 @@ export class HarnessStore {
         cur.encryptedSpringerApiKey,
         input.springerApiKey,
         input.clearSpringerApiKey,
+      ),
+      encryptedSpringerOpenAccessApiKey: updateEnc(
+        cur.encryptedSpringerOpenAccessApiKey,
+        input.springerOpenAccessApiKey,
+        input.clearSpringerOpenAccessApiKey,
       ),
       encryptedIeeeApiKey: updateEnc(
         cur.encryptedIeeeApiKey,

@@ -34,7 +34,7 @@ interface LiteratureSettingsPanelProps {
 }
 
 interface KeyFieldSpec {
-  id: 'elsevier' | 'elsevierInst' | 'semanticScholar' | 'openAlex' | 'springer' | 'ieee';
+  id: 'elsevier' | 'elsevierInst' | 'semanticScholar' | 'openAlex' | 'springer' | 'springerOa' | 'ieee';
   label: string;
   hasProp: keyof Pick<
     LiteratureConfig,
@@ -43,6 +43,7 @@ interface KeyFieldSpec {
     | 'hasSemanticScholarApiKey'
     | 'hasOpenAlexApiKey'
     | 'hasSpringerApiKey'
+    | 'hasSpringerOpenAccessApiKey'
     | 'hasIeeeApiKey'
   >;
   saveProp: keyof SaveLiteratureConfigInput;
@@ -89,14 +90,25 @@ const KEY_FIELDS: KeyFieldSpec[] = [
   },
   {
     id: 'springer',
-    label: 'Springer Nature API Key',
+    label: 'Springer Nature Meta API Key',
     hasProp: 'hasSpringerApiKey',
     saveProp: 'springerApiKey',
     clearProp: 'clearSpringerApiKey',
-    placeholder: '粘贴 Springer Nature Meta/OA API Key',
+    placeholder: '粘贴 Springer Nature Meta API Key',
     applyUrl: 'https://dev.springernature.com/',
     applyLabel: 'dev.springernature.com 免费申请',
-    hint: '覆盖 Nature / Springer / Experiments in Fluids / Applied Physics B 等期刊元数据与 OA 全文 XML。',
+    hint: '对应后台的 Meta API Key，覆盖 Nature / Springer / Experiments in Fluids / Applied Physics B 等期刊元数据检索。',
+  },
+  {
+    id: 'springerOa',
+    label: 'Springer Nature Open Access API Key（独立 Key · 拉全文用）',
+    hasProp: 'hasSpringerOpenAccessApiKey',
+    saveProp: 'springerOpenAccessApiKey',
+    clearProp: 'clearSpringerOpenAccessApiKey',
+    placeholder: '粘贴 Springer Nature Open Access API Key（与 Meta Key 不同）',
+    applyUrl: 'https://dev.springernature.com/',
+    applyLabel: '后台查看 OA Key',
+    hint: 'Springer 官方将 Meta 与 Open Access 拆成了两把独立 Key；填入这把 Key 后可直接拉取 Nature / Scientific Reports / Springer OA 论文全文 XML。',
   },
   {
     id: 'ieee',
