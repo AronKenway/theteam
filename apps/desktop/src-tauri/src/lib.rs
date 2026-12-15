@@ -321,20 +321,83 @@ fn get_daemon_url(state: tauri::State<'_, DaemonState>) -> String {
     format!("http://127.0.0.1:{}", state.port)
 }
 
+#[cfg(target_os = "windows")]
+mod win_shell {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut core::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    /// Launches a URL or local file/directory via native Win32 ShellExecuteW — NEVER via `cmd /C start`,
+    /// so `&` query parameters in URLs (Google Scholar, GitHub, etc.) are never truncated or interpreted as shell commands.
+    pub fn open_target(target: &str) -> Result<(), String> {
+        const SW_SHOWNORMAL: i32 = 1;
+        let op = to_wide_null("open");
+        let file = to_wide_null(target);
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if rc > 32 {
+            Ok(())
+        } else {
+            Err(format!("ShellExecuteW failed with code {rc}"))
+        }
+    }
+}
+
 #[tauri::command]
 fn open_in_ide(target_path: String) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        let code_res = Command::new("cmd")
-            .args(["/C", "code", &target_path])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        if code_res.is_ok() {
-            return Ok(());
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let normalized = target_path.replace('/', "\\");
+        // Resolve VS Code binary directly (never pass target_path through `cmd /C` shell parsing)
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            candidates.push(PathBuf::from(&local).join(r"Programs\Microsoft VS Code\Code.exe"));
+        }
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            candidates.push(PathBuf::from(&pf).join(r"Microsoft VS Code\Code.exe"));
+        }
+        for bin in candidates {
+            if bin.is_file() {
+                if Command::new(&bin)
+                    .arg(&normalized)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+            }
         }
         Command::new("explorer")
-            .arg(&target_path)
+            .arg(&normalized)
             .spawn()
             .map_err(|e| e.to_string())?;
         return Ok(());
@@ -353,17 +416,11 @@ fn open_in_ide(target_path: String) -> Result<(), String> {
 fn open_external_path(target_path: String) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let normalized = target_path.replace('/', "\\");
-        Command::new("cmd")
-            .args(["/C", "start", "", &normalized])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        return Ok(());
+        let normalized = target_path.trim().replace('/', "\\");
+        if normalized.is_empty() {
+            return Err("路径为空".to_string());
+        }
+        return win_shell::open_target(&normalized);
     }
     #[cfg(target_os = "macos")]
     {
@@ -696,22 +753,22 @@ fn is_app_origin(url: &tauri::Url) -> bool {
 }
 
 fn open_url_in_default_browser(url: &str) {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")) {
+        return;
+    }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let _ = Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+        let _ = win_shell::open_target(trimmed);
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("open").arg(url).spawn();
+        let _ = Command::new("open").arg(trimmed).spawn();
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = Command::new("xdg-open").arg(url).spawn();
+        let _ = Command::new("xdg-open").arg(trimmed).spawn();
     }
 }
 

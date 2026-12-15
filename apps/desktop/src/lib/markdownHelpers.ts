@@ -124,12 +124,24 @@ export function buildInteractiveWidgetSrcDoc(
 })();
 </script>`;
 
+  // Offline-only CSP: preserves smooth instant Canvas/SVG/JS interactivity while blocking ALL network/127.0.0.1 access.
+  const offlineCspMeta =
+    `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none';" />`;
+
   const isFullHtml = /<!doctype\s+html|<html\b/i.test(trimmed);
   if (isFullHtml) {
-    if (/<\/body>/i.test(trimmed)) {
-      return trimmed.replace(/<\/body>/i, `${resizeScript}\n</body>`);
+    let html = trimmed;
+    if (/<head\b[^>]*>/i.test(html)) {
+      html = html.replace(/<head\b[^>]*>/i, (m) => `${m}\n${offlineCspMeta}`);
+    } else if (/<html\b[^>]*>/i.test(html)) {
+      html = html.replace(/<html\b[^>]*>/i, (m) => `${m}\n<head>${offlineCspMeta}</head>`);
+    } else {
+      html = `${offlineCspMeta}\n${html}`;
     }
-    return `${trimmed}\n${resizeScript}`;
+    if (/<\/body>/i.test(html)) {
+      return html.replace(/<\/body>/i, `${resizeScript}\n</body>`);
+    }
+    return `${html}\n${resizeScript}`;
   }
 
   const baseBg = isDark ? '#11131a' : '#ffffff';
@@ -143,6 +155,7 @@ export function buildInteractiveWidgetSrcDoc(
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
+${offlineCspMeta}
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <style>
   :root { color-scheme: ${isDark ? 'dark' : 'light'}; }

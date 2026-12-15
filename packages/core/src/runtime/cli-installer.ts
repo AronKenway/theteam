@@ -115,7 +115,7 @@ export async function installOrUpdateLocalCli(
   clearPreferredCliCaches();
   // Restart cached codex app-server so quota/runs immediately pick up the freshly upgraded binary!
   try {
-    (sharedCodexAppServer as unknown as { close?: () => void }).close?.();
+    sharedCodexAppServer.dispose();
   } catch {
     // ignore
   }

@@ -126,7 +126,8 @@ export function readLabNotebook(ws: WorkspaceConfig): LabNotebookDocument {
     };
   }
   try {
-    const raw = JSON.parse(fs.readFileSync(jsonPath, 'utf8')) as Partial<LabNotebookDocument>;
+    const rawText = fs.readFileSync(jsonPath, 'utf8').replace(/^\uFEFF/, '');
+    const raw = JSON.parse(rawText) as Partial<LabNotebookDocument>;
     const rawEntries = Array.isArray(raw.entries) ? raw.entries : [];
     const entries: LabNotebookEntry[] = rawEntries.map((item, idx) => ({
       id: String(item.id || randomUUID()),
@@ -152,15 +153,22 @@ export function readLabNotebook(ws: WorkspaceConfig): LabNotebookDocument {
       markdownFilePath: NOTEBOOK_MD_FILENAME,
       updatedAt: String(raw.updatedAt || ''),
     };
-  } catch {
-    return {
-      workspaceId: ws.id,
-      workspaceName: ws.name,
-      sectionOrder: [],
-      entries: [],
-      markdownFilePath: NOTEBOOK_MD_FILENAME,
-      updatedAt: '',
-    };
+  } catch (err) {
+    // NEVER silently return empty entries on parse failure (next save would wipe the entire lab notebook!).
+    // Preserve a timestamped backup of the corrupt file and surface a clear recovery error.
+    let backupNote = '';
+    try {
+      if (fs.existsSync(jsonPath) && fs.statSync(jsonPath).size > 0) {
+        const backupPath = `${jsonPath}.corrupt-${Date.now()}.bak`;
+        fs.copyFileSync(jsonPath, backupPath);
+        backupNote = `，原文件已备份至 ${path.basename(backupPath)}`;
+      }
+    } catch {
+      // best effort backup
+    }
+    throw new Error(
+      `实验记录本文件解析失败（已拒绝用空记录覆盖${backupNote}）：${err instanceof Error ? err.message : String(err)}`,
+    );
   }
 }
 
@@ -186,14 +194,15 @@ export function saveLabNotebook(ws: WorkspaceConfig, doc: LabNotebookDocument): 
 
   const jsonPath = getNotebookJsonPath(ws);
   fs.mkdirSync(path.dirname(jsonPath), { recursive: true });
-  const tmpJson = `${jsonPath}.tmp`;
+  const suffix = `${process.pid}.${Date.now()}.tmp`;
+  const tmpJson = `${jsonPath}.${suffix}`;
   fs.writeFileSync(tmpJson, JSON.stringify(nextDoc, null, 2), 'utf8');
   fs.renameSync(tmpJson, jsonPath);
 
   // Sync human-readable Markdown mirror right inside the project directory
   const mdPath = getNotebookMdPath(ws);
   const mdContent = renderLabNotebookMarkdown(ws, nextDoc);
-  const tmpMd = `${mdPath}.tmp`;
+  const tmpMd = `${mdPath}.${suffix}`;
   fs.writeFileSync(tmpMd, mdContent, 'utf8');
   fs.renameSync(tmpMd, mdPath);
 

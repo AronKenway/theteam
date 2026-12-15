@@ -535,6 +535,7 @@ class ComputeAgentState:
         self,
         provided: str,
         client_ip: Optional[str] = None,
+        device_id: Optional[str] = None,
     ) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
         tok = (provided or "").strip()
         if not tok:
@@ -544,6 +545,8 @@ class ComputeAgentState:
         matched_uid: Optional[str] = None
         matched_label: str = ""
         expired = False
+        device_mismatch = False
+        provided_dev = (device_id or "").strip()
         now_ts = time.time()
         with self._users_lock:
             for user in self._users.values():
@@ -553,6 +556,10 @@ class ComputeAgentState:
                 if hmac.compare_digest(tok, stored_tok):
                     if is_iso_expired(user.get("accessExpiresAt")):
                         expired = True
+                        break
+                    bound_dev = str(user.get("deviceId") or "").strip()
+                    if bound_dev and provided_dev and not hmac.compare_digest(provided_dev, bound_dev):
+                        device_mismatch = True
                         break
                     matched_uid = str(user["userId"])
                     matched_label = str(user.get("label") or matched_uid)
@@ -570,6 +577,8 @@ class ComputeAgentState:
                     break
         if expired:
             return None, "访问权限已到期，请联系管理员续期"
+        if device_mismatch:
+            return None, "设备绑定不匹配：该访问凭证已绑定至其他设备"
         if matched_uid:
             return {
                 "userId": matched_uid,
@@ -1953,7 +1962,12 @@ def make_handler(state: ComputeAgentState):
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
                 return None
             provided = header[7:].strip()
-            identity, err_msg = state.authenticate_token(provided, client_ip=self._client_ip())
+            req_dev_id = (self.headers.get("X-Compute-Device-Id") or "").strip() or None
+            identity, err_msg = state.authenticate_token(
+                provided,
+                client_ip=self._client_ip(),
+                device_id=req_dev_id,
+            )
             if not identity:
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": err_msg or "Invalid token"})
                 return None

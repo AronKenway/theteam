@@ -183,14 +183,7 @@ function safeHexEqual(a: string, b: string): boolean {
 }
 
 export function extractClientIp(req: http.IncomingMessage): string {
-  const cfIp = req.headers['cf-connecting-ip'];
-  if (typeof cfIp === 'string' && cfIp.trim()) {
-    return cfIp.trim();
-  }
-  const xff = req.headers['x-forwarded-for'];
-  if (typeof xff === 'string' && xff.trim()) {
-    return xff.split(',')[0].trim();
-  }
+  // Always trust the real TCP socket address (never spoofable X-Forwarded-For / CF headers from untrusted clients).
   const raw = req.socket.remoteAddress || 'unknown';
   return raw.replace(/^::ffff:/, '');
 }
@@ -199,7 +192,7 @@ export class RemoteGatewayManager {
   private server: http.Server | null = null;
   private runningPort: number | null = null;
   private lastError: string | undefined;
-  private activePairingCode: { code: string; expiresAtMs: number } | null = null;
+  private activePairingCode: { code: string; expiresAtMs: number; failedAttempts: number } | null = null;
   private readonly failedAttemptsByIp = new Map<string, number[]>();
   private readonly remoteSocketsBySession = new Map<string, Set<WebSocket>>();
   private readonly webDistDirOverride?: string | null;
@@ -600,7 +593,7 @@ export class RemoteGatewayManager {
   generatePairingCode(): RemotePairingCodeInfo {
     const code = String(randomInt(100000, 1000000));
     const expiresAtMs = Date.now() + PAIR_CODE_TTL_MS;
-    this.activePairingCode = { code, expiresAtMs };
+    this.activePairingCode = { code, expiresAtMs, failedAttempts: 0 };
     return {
       code,
       expiresAt: new Date(expiresAtMs).toISOString(),
@@ -852,6 +845,12 @@ export class RemoteGatewayManager {
           authorized = true;
           // One-time 6-digit code consumed; rotate automatically for next device
           this.activePairingCode = null;
+        } else if (this.activePairingCode) {
+          this.activePairingCode.failedAttempts += 1;
+          // Invalidate 6-digit pairing code after 5 failed guesses to prevent brute-force enumeration
+          if (this.activePairingCode.failedAttempts >= 5) {
+            this.activePairingCode = null;
+          }
         }
       }
 

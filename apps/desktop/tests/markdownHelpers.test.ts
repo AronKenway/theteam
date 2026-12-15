@@ -57,10 +57,11 @@ describe('markdownHelpers', () => {
     });
   });
 
-  it('wraps interactive widgets with auto-height postMessage script', () => {
+  it('wraps interactive widgets with auto-height postMessage script and offline CSP', () => {
     const frag = buildInteractiveWidgetSrcDoc('html-widget', '<button>Click</button>', 'w-1', true);
     expect(frag).toContain('<!DOCTYPE html>');
     expect(frag).toContain('theteam-widget-height');
+    expect(frag).toContain("connect-src 'none'");
     expect(frag).toContain('<button>Click</button>');
 
     const fullDoc = buildInteractiveWidgetSrcDoc(
@@ -70,6 +71,7 @@ describe('markdownHelpers', () => {
       false,
     );
     expect(fullDoc).toContain('theteam-widget-height');
+    expect(fullDoc).toContain("connect-src 'none'");
     expect(fullDoc).toContain('<canvas></canvas>');
   });
 });

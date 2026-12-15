@@ -308,7 +308,7 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
                   className="h-full w-full border-0 bg-white"
                   sandbox={
                     selectedArtifact.kind === 'html'
-                      ? 'allow-scripts allow-same-origin allow-forms allow-popups'
+                      ? 'allow-scripts allow-forms allow-popups'
                       : undefined
                   }
                 />

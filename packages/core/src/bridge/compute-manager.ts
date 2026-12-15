@@ -146,6 +146,7 @@ function httpJsonRequest<T>(params: {
   method: 'GET' | 'POST';
   urlPath: string;
   token: string;
+  deviceId?: string;
   body?: unknown;
   timeoutMs: number;
 }): Promise<{ status: number; data: T }> {
@@ -159,6 +160,7 @@ function httpJsonRequest<T>(params: {
         method: params.method,
         headers: {
           Authorization: `Bearer ${params.token}`,
+          ...(params.deviceId ? { 'X-Compute-Device-Id': params.deviceId } : {}),
           Accept: 'application/json',
           ...(payload
             ? {
@@ -1045,13 +1047,12 @@ export class ComputeManager {
     let cwd = os.homedir();
     if (input.subdir?.trim()) {
       const candidate = path.resolve(input.subdir.trim());
-      try {
-        if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
-          cwd = candidate;
-        }
-      } catch {
-        // fallback to homedir
+      if (!fs.existsSync(candidate) || !fs.statSync(candidate).isDirectory()) {
+        throw new Error(
+          `指定的工作目录不存在或不是有效文件夹：${candidate}（拒绝静默回退到用户主目录，请检查项目根目录绑定）。`,
+        );
       }
+      cwd = candidate;
     }
 
     const { bin, args } = this.buildLocalSpawnSpec(input.kind, cmdText);
@@ -2079,6 +2080,7 @@ export class ComputeManager {
     if (!secrets?.authToken) throw new Error('节点认证 Token 缺失');
 
     // 1. Optional direct path first (fast 1.2s probe for LAN / Tailscale / public IP)
+    const localDeviceId = this.getOrCreateLocalDeviceId();
     if (node.directHost) {
       const t0 = Date.now();
       try {
@@ -2088,6 +2090,7 @@ export class ComputeManager {
           method,
           urlPath,
           token: secrets.authToken,
+          deviceId: localDeviceId,
           body,
           timeoutMs: node.connectionMode === 'direct' ? timeoutMs : Math.min(1500, timeoutMs),
         });
@@ -2126,6 +2129,7 @@ export class ComputeManager {
         method,
         urlPath,
         token: secrets.authToken,
+        deviceId: localDeviceId,
         body,
         timeoutMs,
       });

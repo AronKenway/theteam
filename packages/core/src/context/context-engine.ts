@@ -521,6 +521,8 @@ export class ContextEngine {
       peerUpdates?: string;
       /** Research layers changed since this resumed session last saw them (e.g. a sibling got rejected). */
       contextUpdate?: string;
+      /** Optional pre-extracted attachment texts (populated asynchronously so PDF extraction never blocks the event loop). */
+      preExtractedAttachments?: Map<string, { format: string; text: string }>;
     },
   ): string {
     const mode = options?.resumeMode ?? 'full';
@@ -665,7 +667,8 @@ export class ContextEngine {
             if (fsSync.existsSync(att.localPath)) {
               if (isExtractableDocumentPath(att.name) || isExtractableDocumentPath(att.localPath)) {
                 try {
-                  const extracted = extractDocumentTextSync(att.localPath, att.name);
+                  const pre = options?.preExtractedAttachments?.get(att.id);
+                  const extracted = pre ?? extractDocumentTextSync(att.localPath, att.name);
                   if (extracted && extracted.text.trim()) {
                     inlineText = extracted.text;
                     extractedFormat = extracted.format.toUpperCase();

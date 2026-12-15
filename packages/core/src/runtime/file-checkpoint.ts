@@ -79,6 +79,7 @@ const SKIP_BINARY_EXTS = new Set([
 
 const MAX_SNAPSHOT_FILE_BYTES = 512 * 1024; // 512 KiB per tracked code/doc file
 const MAX_TRACKED_FILES = 3000;
+const MAX_EXISTING_PATH_INDEX = 50_000;
 const MAX_SCAN_DEPTH = 10;
 
 interface PreRunFileEntry {
@@ -92,6 +93,8 @@ interface StoredCheckpointChange {
   relPath: string;
   kind: 'modified' | 'created' | 'deleted';
   beforeSha256?: string;
+  /** Content hash recorded right after the run finished (used for conflict protection on rewind). */
+  afterSha256?: string;
 }
 
 interface StoredRunCheckpoint {
@@ -111,6 +114,12 @@ interface PendingRunSnapshot {
   workspaceRoot: string;
   capturedAt: string;
   files: Map<string, PreRunFileEntry>;
+  /**
+   * Full set of relative file paths that ALREADY existed on disk before the run
+   * (including files >512 KiB, binary/UTF-16 files, locked files, or files beyond MAX_TRACKED_FILES).
+   * Prevents rewind from ever misclassifying a pre-existing file as newly "created" and deleting it!
+   */
+  preExistingPaths: Set<string>;
 }
 
 /**
@@ -190,13 +199,17 @@ export class FileCheckpointManager {
     }
   }
 
-  private scanWorkspace(workspaceRoot: string, persistBlobs: boolean): Map<string, PreRunFileEntry> {
+  private scanWorkspace(
+    workspaceRoot: string,
+    persistBlobs: boolean,
+  ): { files: Map<string, PreRunFileEntry>; allExistingPaths: Set<string> } {
     const files = new Map<string, PreRunFileEntry>();
+    const allExistingPaths = new Set<string>();
     const rootAbs = path.resolve(workspaceRoot);
-    if (!fs.existsSync(rootAbs)) return files;
+    if (!fs.existsSync(rootAbs)) return { files, allExistingPaths };
 
     const walk = (dir: string, depth: number) => {
-      if (depth > MAX_SCAN_DEPTH || files.size >= MAX_TRACKED_FILES) return;
+      if (depth > MAX_SCAN_DEPTH || allExistingPaths.size >= MAX_EXISTING_PATH_INDEX) return;
       let entries: fs.Dirent[];
       try {
         entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -204,7 +217,7 @@ export class FileCheckpointManager {
         return;
       }
       for (const ent of entries) {
-        if (files.size >= MAX_TRACKED_FILES) return;
+        if (allExistingPaths.size >= MAX_EXISTING_PATH_INDEX) return;
         if (ent.isSymbolicLink()) continue;
         if (ent.isDirectory()) {
           if (SKIP_DIRS.has(ent.name)) continue;
@@ -213,6 +226,12 @@ export class FileCheckpointManager {
         }
         if (!ent.isFile()) continue;
         const abs = path.join(dir, ent.name);
+        const relPath = path.relative(rootAbs, abs).replace(/\\/g, '/');
+        if (!relPath || relPath.startsWith('..')) continue;
+        // Record EVERY pre-existing path unconditionally BEFORE size/binary/cap filters so rewind can never delete it.
+        allExistingPaths.add(relPath);
+
+        if (files.size >= MAX_TRACKED_FILES) continue;
         let st: fs.Stats;
         try {
           st = fs.statSync(abs);
@@ -222,14 +241,12 @@ export class FileCheckpointManager {
         if (!this.shouldTrackFile(ent.name, st.size)) continue;
         const sha256 = this.hashAndCacheFile(abs, st.size, st.mtimeMs, persistBlobs);
         if (!sha256) continue;
-        const relPath = path.relative(rootAbs, abs).replace(/\\/g, '/');
-        if (!relPath || relPath.startsWith('..')) continue;
         files.set(relPath, { relPath, size: st.size, mtimeMs: st.mtimeMs, sha256 });
       }
     };
 
     walk(rootAbs, 0);
-    return files;
+    return { files, allExistingPaths };
   }
 
   /** Captures lightweight content-addressed pre-run snapshot right before a writable run starts. */
@@ -241,12 +258,13 @@ export class FileCheckpointManager {
   }): void {
     try {
       this.ensureDirs();
-      const files = this.scanWorkspace(params.workspaceRoot, true);
+      const { files, allExistingPaths } = this.scanWorkspace(params.workspaceRoot, true);
       this.pending.set(params.runId, {
         ...params,
         workspaceRoot: path.resolve(params.workspaceRoot),
         capturedAt: new Date().toISOString(),
         files,
+        preExistingPaths: allExistingPaths,
       });
     } catch {
       // non-fatal: never block AI execution on checkpoint scan issues
@@ -260,7 +278,7 @@ export class FileCheckpointManager {
     this.pending.delete(runId);
 
     try {
-      const afterFiles = this.scanWorkspace(snap.workspaceRoot, false);
+      const { files: afterFiles } = this.scanWorkspace(snap.workspaceRoot, false);
       const changes: StoredCheckpointChange[] = [];
 
       for (const [relPath, before] of snap.files.entries()) {
@@ -268,12 +286,19 @@ export class FileCheckpointManager {
         if (!after) {
           changes.push({ relPath, kind: 'deleted', beforeSha256: before.sha256 });
         } else if (after.sha256 !== before.sha256) {
-          changes.push({ relPath, kind: 'modified', beforeSha256: before.sha256 });
+          changes.push({
+            relPath,
+            kind: 'modified',
+            beforeSha256: before.sha256,
+            afterSha256: after.sha256,
+          });
         }
       }
-      for (const [relPath] of afterFiles.entries()) {
-        if (!snap.files.has(relPath)) {
-          changes.push({ relPath, kind: 'created' });
+      for (const [relPath, after] of afterFiles.entries()) {
+        // Guard against data loss: ONLY mark as newly created if the file truly did NOT exist
+        // anywhere on disk before the run (never delete shrunk >512KB / binary / UTF-16 / locked files).
+        if (!snap.files.has(relPath) && !snap.preExistingPaths.has(relPath)) {
+          changes.push({ relPath, kind: 'created', afterSha256: after.sha256 });
         }
       }
 
@@ -311,18 +336,24 @@ export class FileCheckpointManager {
    * Computes the earliest pre-change state for every file touched across a chronological slice of runs
    * (`runIds` ordered oldest -> newest, starting at the rewound turn).
    */
-  private mergeRewindChanges(runIds: string[]): Map<string, StoredCheckpointChange> {
-    const earliestByPath = new Map<string, StoredCheckpointChange>();
+  private mergeRewindChanges(
+    runIds: string[],
+  ): Map<string, StoredCheckpointChange & { latestAfterSha256?: string }> {
+    const merged = new Map<string, StoredCheckpointChange & { latestAfterSha256?: string }>();
     for (const rid of runIds) {
       const cp = this.readRunCheckpoint(rid);
       if (!cp) continue;
       for (const ch of cp.changes) {
-        if (!earliestByPath.has(ch.relPath)) {
-          earliestByPath.set(ch.relPath, ch);
+        const existing = merged.get(ch.relPath);
+        if (!existing) {
+          merged.set(ch.relPath, { ...ch, latestAfterSha256: ch.afterSha256 });
+        } else {
+          // Keep the earliest pre-change state, but advance expected post-run hash to the latest run in slice
+          existing.latestAfterSha256 = ch.kind === 'deleted' ? undefined : ch.afterSha256;
         }
       }
     }
-    return earliestByPath;
+    return merged;
   }
 
   previewRewind(runIds: string[]): RewindPreviewResult {
@@ -353,8 +384,27 @@ export class FileCheckpointManager {
         continue;
       }
       try {
+        const currentFileSha = (): string | null => {
+          if (!fs.existsSync(targetAbs)) return null;
+          try {
+            return createHash('sha256').update(fs.readFileSync(targetAbs)).digest('hex');
+          } catch {
+            return null;
+          }
+        };
+
         if (ch.kind === 'created') {
           if (fs.existsSync(targetAbs)) {
+            if (ch.latestAfterSha256) {
+              const curSha = currentFileSha();
+              if (curSha && curSha !== ch.latestAfterSha256) {
+                failedFiles.push({
+                  relPath: ch.relPath,
+                  error: '文件在运行后已被手动或其他任务修改，已跳过删除以防丢失',
+                });
+                continue;
+              }
+            }
             fs.rmSync(targetAbs, { force: true });
           }
           // Prune empty parent directories created exclusively for this file (stopping at workspace root)
@@ -379,6 +429,26 @@ export class FileCheckpointManager {
           if (!fs.existsSync(bp)) {
             failedFiles.push({ relPath: ch.relPath, error: '快照对象已过期丢失' });
             continue;
+          }
+          // Conflict check: if the user or another task modified this file AFTER the run, skip overwriting!
+          if (ch.kind === 'modified' && ch.latestAfterSha256 && fs.existsSync(targetAbs)) {
+            const curSha = currentFileSha();
+            if (curSha && curSha !== ch.latestAfterSha256 && curSha !== ch.beforeSha256) {
+              failedFiles.push({
+                relPath: ch.relPath,
+                error: '文件在运行后已被手动或其他任务修改，已跳过覆盖以防丢失',
+              });
+              continue;
+            }
+          } else if (ch.kind === 'deleted' && fs.existsSync(targetAbs)) {
+            const curSha = currentFileSha();
+            if (curSha && curSha !== ch.beforeSha256) {
+              failedFiles.push({
+                relPath: ch.relPath,
+                error: '文件在删除后已被重新创建，已跳过覆盖以防丢失',
+              });
+              continue;
+            }
           }
           fs.mkdirSync(path.dirname(targetAbs), { recursive: true });
           fs.copyFileSync(bp, targetAbs);

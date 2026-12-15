@@ -112,7 +112,25 @@ export function compareSemver(a: string, b: string): number {
 }
 
 export function validateReleaseDownloadUrl(url: string, assetName: string): { safeName: string } {
-  if (!url.startsWith(ALLOWED_DOWNLOAD_PREFIX)) {
+  const raw = url.trim();
+  // Reject raw path-traversal segments (plain or percent-encoded) BEFORE URL normalization
+  if (/(?:^|[\\/])\.\.(?:[\\/]|$)|%2e%2e/i.test(raw)) {
+    throw new Error('非法的更新下载地址：禁止包含路径穿越段');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error('非法的更新下载地址');
+  }
+  const expectedPrefix = `/AronKenway/theteam/releases/download/`;
+  if (
+    parsed.protocol !== 'https:' ||
+    parsed.origin !== 'https://github.com' ||
+    !parsed.pathname.startsWith(expectedPrefix) ||
+    parsed.pathname.includes('..') ||
+    !raw.startsWith(ALLOWED_DOWNLOAD_PREFIX)
+  ) {
     throw new Error('仅允许从官方 GitHub Releases (AronKenway/theteam) 下载安装包');
   }
   const safeName = path.basename(assetName || 'TheTeam-setup.exe').replace(/[<>:"/\\|?*]/g, '_');

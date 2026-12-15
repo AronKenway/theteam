@@ -72,6 +72,7 @@ import { ComputeWatchdog } from '../bridge/compute-watchdog.js';
 import { LiteratureService } from '../bridge/literature-service.js';
 import { NasStorageManager } from '../bridge/nas-storage.js';
 import { FileCheckpointManager } from './file-checkpoint.js';
+import { extractDocumentTextAsync, isExtractableDocumentPath } from './document-extractor.js';
 import { LocalCodexAdapter } from '../adapters/local-codex.js';
 import { LocalGeminiAdapter } from '../adapters/local-gemini.js';
 import { VpsClaudeAdapter } from '../adapters/vps-claude.js';
@@ -843,6 +844,11 @@ export class HarnessOrchestrator extends EventEmitter {
     if (!goalText) throw new Error('请填写 Goal 目标描述');
     const ws = this.store.getWorkspace(input.workspaceId);
     if (!ws) throw new Error(`Workspace not found: ${input.workspaceId}`);
+    if (!fs.existsSync(ws.rootPath) || !fs.statSync(ws.rootPath).isDirectory()) {
+      throw new Error(
+        `项目「${ws.name}」绑定的本地目录不存在：${ws.rootPath}。请恢复该文件夹，或在项目设置中重新指定有效的本地根目录。`,
+      );
+    }
     const task = this.store.getTask(input.taskId);
     if (!task) throw new Error(`Task not found: ${input.taskId}`);
     if (!this.adapters.has(input.provider)) {
@@ -1565,6 +1571,11 @@ export class HarnessOrchestrator extends EventEmitter {
   ): Promise<{ text: string }> {
     const ws = this.store.getWorkspace(input.workspaceId);
     if (!ws) throw new Error(`Workspace not found: ${input.workspaceId}`);
+    if (!fs.existsSync(ws.rootPath) || !fs.statSync(ws.rootPath).isDirectory()) {
+      throw new Error(
+        `项目「${ws.name}」绑定的本地目录不存在：${ws.rootPath}。请恢复该文件夹，或在项目设置中重新指定有效的本地根目录。`,
+      );
+    }
     const adapter = this.adapters.get(input.provider);
     if (!adapter) throw new Error(`Unsupported provider: ${input.provider}`);
 
@@ -1694,6 +1705,11 @@ export class HarnessOrchestrator extends EventEmitter {
   async startRoundtable(input: RoundtableInput): Promise<{ roundtableId: string; participants: ProviderId[] }> {
     const ws = this.store.getWorkspace(input.workspaceId);
     if (!ws) throw new Error(`Workspace not found: ${input.workspaceId}`);
+    if (!fs.existsSync(ws.rootPath) || !fs.statSync(ws.rootPath).isDirectory()) {
+      throw new Error(
+        `项目「${ws.name}」绑定的本地目录不存在：${ws.rootPath}。请恢复该文件夹，或在项目设置中重新指定有效的本地根目录。`,
+      );
+    }
     const task = this.store.getTask(input.taskId);
     if (!task) throw new Error(`Task not found: ${input.taskId}`);
 
@@ -3061,6 +3077,11 @@ export class HarnessOrchestrator extends EventEmitter {
   async importVpsClaudeWebSession(input: ImportVpsSessionInput): Promise<ImportVpsSessionResult> {
     const ws = this.store.getWorkspace(input.workspaceId);
     if (!ws) throw new Error(`Workspace not found: ${input.workspaceId}`);
+    if (!fs.existsSync(ws.rootPath) || !fs.statSync(ws.rootPath).isDirectory()) {
+      throw new Error(
+        `项目「${ws.name}」绑定的本地目录不存在：${ws.rootPath}。请恢复该文件夹，或在项目设置中重新指定有效的本地根目录。`,
+      );
+    }
 
     const { profile, password } = this.resolveVpsCredentials(input.workspaceId, input.vpsProfileId);
     const payload = await fetchVpsClaudeSessionPayload(
@@ -3257,6 +3278,11 @@ export class HarnessOrchestrator extends EventEmitter {
   ) {
     const ws = this.store.getWorkspace(input.workspaceId);
     if (!ws) throw new Error(`Workspace not found: ${input.workspaceId}`);
+    if (!fs.existsSync(ws.rootPath) || !fs.statSync(ws.rootPath).isDirectory()) {
+      throw new Error(
+        `项目「${ws.name}」绑定的本地目录不存在：${ws.rootPath}。请恢复该文件夹，或在项目设置中重新指定有效的本地根目录。`,
+      );
+    }
     const task = this.store.getTask(input.taskId);
     if (!task) throw new Error(`Task not found: ${input.taskId}`);
     const adapter = this.adapters.get(input.provider);
@@ -4136,7 +4162,38 @@ export class HarnessOrchestrator extends EventEmitter {
         }
       }
 
-      const renderedPrompt = this.context.renderDispatchPrompt(request, { resumeMode, peerUpdates, contextUpdate });
+      // Pre-extract Office/PDF attachments asynchronously so PDF subprocesses never block the daemon event loop.
+      let preExtractedAttachments: Map<string, { format: string; text: string }> | undefined;
+      if (request.attachments?.length) {
+        const extractables = request.attachments.filter(
+          (att) =>
+            !att.isImage &&
+            fs.existsSync(att.localPath) &&
+            (isExtractableDocumentPath(att.name) || isExtractableDocumentPath(att.localPath)),
+        );
+        if (extractables.length > 0) {
+          preExtractedAttachments = new Map();
+          await Promise.all(
+            extractables.map(async (att) => {
+              try {
+                const extracted = await extractDocumentTextAsync(att.localPath, att.name);
+                if (extracted && extracted.text.trim()) {
+                  preExtractedAttachments!.set(att.id, extracted);
+                }
+              } catch {
+                // ignore unreadable attachment
+              }
+            }),
+          );
+        }
+      }
+
+      const renderedPrompt = this.context.renderDispatchPrompt(request, {
+        resumeMode,
+        peerUpdates,
+        contextUpdate,
+        preExtractedAttachments,
+      });
 
       const emit = (ev: NormalizedEvent) => this.emitEvent(ev);
       emit({
@@ -4860,6 +4917,19 @@ export class HarnessOrchestrator extends EventEmitter {
         if (res.job.status !== 'running') {
           this.markFinishedJobInspected(node.id, res.job.id);
         }
+        const MAX_INLINE_CHARS = 24_000;
+        let content = res.content;
+        let truncated = Boolean(res.truncated);
+        if (content.length > MAX_INLINE_CHARS) {
+          truncated = true;
+          const headChars = 4_000;
+          const tailChars = 19_500;
+          const omitted = content.length - headChars - tailChars;
+          content =
+            `${content.slice(0, headChars)}\n` +
+            `\n... [日志过长，中间已省略 ${omitted} 字符；如需查看指定区间请传 offset 分页读取] ...\n\n` +
+            `${content.slice(-tailChars)}`;
+        }
         return JSON.stringify(
           {
             nodeId: node.id,
@@ -4869,8 +4939,9 @@ export class HarnessOrchestrator extends EventEmitter {
             exitCode: res.job.exitCode ?? null,
             offset: res.offset,
             nextOffset: res.nextOffset,
-            truncated: res.truncated,
-            content: res.content.slice(-24_000),
+            truncated,
+            totalReturnedChars: res.content.length,
+            content,
           },
           null,
           2,

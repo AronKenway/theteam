@@ -32,8 +32,27 @@ const execFileAsync = promisify(execFile);
 const SAFE_READONLY_SHELL_RE =
   /^(git\s+(status|diff|log|branch|show)\b|ls\b|dir\b|pwd\b|echo\b|node\s+-v\b|pnpm\s+-v\b|npm\s+-v\b|python\s+--version\b|Get-ChildItem\b|Get-Content\b|Get-Command\b|Select-String\b|Test-Path\b)/i;
 
+const SAFE_READONLY_PIPE_STAGE_RE =
+  /^(Format-Table|Format-List|Select-Object|Where-Object|Sort-Object|Measure-Object|Select-String|Out-String|ft|fl|select|sort|head|tail|wc|findstr|grep)\b/i;
+
 const WRITE_OR_EXEC_SHELL_RE =
-  /[<>]|\b(Remove-Item|Set-Content|Add-Content|Out-File|New-Item|Move-Item|Copy-Item|Rename-Item|Clear-Content|Start-Process|Invoke-Expression|Invoke-WebRequest|iex|iwr|rm|del|rmdir|mv|cp|mkdir|chmod|chown|kill|Stop-Process)\b/i;
+  /[<>;&`]|\|\||\$\(|\r|\n|\b(Remove-Item|Set-Content|Add-Content|Out-File|New-Item|Move-Item|Copy-Item|Rename-Item|Clear-Content|Start-Process|Invoke-Expression|Invoke-WebRequest|iex|iwr|rm|del|rmdir|mv|cp|mkdir|chmod|chown|kill|Stop-Process|ri|ni|mi|cpi|sc|ac|clc)\b/i;
+
+function isSafeReadOnlyShellCommand(command: string): boolean {
+  if (WRITE_OR_EXEC_SHELL_RE.test(command) || HIGH_RISK_SHELL_RE.test(command)) {
+    return false;
+  }
+  const stages = command.split('|').map((s) => s.trim());
+  if (stages.length === 0 || !stages[0] || !SAFE_READONLY_SHELL_RE.test(stages[0])) {
+    return false;
+  }
+  for (let i = 1; i < stages.length; i++) {
+    if (!stages[i] || !SAFE_READONLY_PIPE_STAGE_RE.test(stages[i])) {
+      return false;
+    }
+  }
+  return true;
+}
 
 const HIGH_RISK_SHELL_RE =
   /(?:^|[;&|]\s*)format(?:\.com)?\s+[a-z]:|\b(rm\s+-rf|del\s+\/s|rmdir\s+\/s|shutdown\b|reboot\b|reg\s+delete|powershell.*-enc|curl\s+.*\|\s*(sh|bash)|iwr\s+.*\|\s*iex)\b/i;
@@ -1248,10 +1267,11 @@ export class LocalMcpBridgeHandler {
     const start = Math.max(1, Number(args.startLine ?? 1));
     const end = Math.min(lines.length, Number(args.endLine ?? Math.min(lines.length, start + 399)));
     const slice = lines.slice(start - 1, end);
-    const clean = this.mapper.sanitizeOutput(slice.map((l, idx) => `${start + idx}: ${l}`).join('\n'));
+    // Preserve verbatim file body (never rewrite MATLAB/Python local paths inside source files!).
+    const numbered = slice.map((l, idx) => `${start + idx}: ${l}`).join('\n');
     return {
-      blocks: [{ type: 'text', text: clean }],
-      summary: clean,
+      blocks: [{ type: 'text', text: numbered }],
+      summary: numbered,
     };
   }
 
@@ -1262,6 +1282,20 @@ export class LocalMcpBridgeHandler {
     const startDirs = explicitPath
       ? [this.mapper.toHostPath(explicitPath)]
       : [this.mapper.toHostPath('/workspace'), ...this.mapper.extraMounts.map((m) => m.realHostRoot)];
+    // Fail fast with a clear message if the primary workspace root is missing instead of silently returning "No matches found."
+    try {
+      const rootStat = await fs.stat(startDirs[0]);
+      if (!rootStat.isDirectory()) {
+        throw new Error(`目标路径不是有效目录：${explicitPath || '/workspace'}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        throw new Error(
+          `工作区目录不存在（${explicitPath || '/workspace'}），请确认项目绑定的本地文件夹是否存在或在项目设置中重新定位。`,
+        );
+      }
+      throw err;
+    }
     const maxResults = Math.min(200, Math.max(1, Number(args.maxResults ?? 50)));
     const matches: string[] = [];
     const lowerQuery = query.toLowerCase();
@@ -1529,8 +1563,7 @@ export class LocalMcpBridgeHandler {
 
     if (this.ctx.permission === 'guided') {
       const isHighRisk = HIGH_RISK_SHELL_RE.test(command);
-      const isReadOnlySafe =
-        SAFE_READONLY_SHELL_RE.test(command) && !WRITE_OR_EXEC_SHELL_RE.test(command) && !isHighRisk;
+      const isReadOnlySafe = isSafeReadOnlyShellCommand(command);
       if (!isReadOnlySafe && (!this.shellApprovedForRun || isHighRisk)) {
         const decision = await this.ctx.requestApproval({
           runId: this.ctx.runId,

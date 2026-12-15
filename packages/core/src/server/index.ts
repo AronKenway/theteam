@@ -213,6 +213,7 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
     socket: import('node:stream').Duplex,
     head: Buffer,
     onConnected?: (ws: WebSocket) => void,
+    isRemote = false,
   ) => {
     socket.on('error', () => {
       try {
@@ -221,6 +222,28 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         // ignore
       }
     });
+    // Reject cross-origin WebSocket hijacking (external webpages / null-origin iframes) and DNS rebinding on loopback
+    if (!isRemote) {
+      const origin = req.headers.origin;
+      if (origin && !isAllowedLocalOrigin(origin)) {
+        try {
+          socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        } catch {
+          // ignore
+        }
+        socket.destroy();
+        return;
+      }
+      if (!isAllowedLoopbackHost(req.headers.host)) {
+        try {
+          socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        } catch {
+          // ignore
+        }
+        socket.destroy();
+        return;
+      }
+    }
     try {
       const reqUrl = new URL(req.url || '/', `http://${host}`);
       if (reqUrl.pathname === '/ws') {
@@ -262,12 +285,36 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
     const sendJson = (targetRes: http.ServerResponse, status: number, data: unknown) =>
       sendJsonMaybeGzip(req, targetRes, status, data, opts.isRemote);
     if (!opts.isRemote) {
+      if (!isAllowedLoopbackHost(req.headers.host)) {
+        return sendJson(res, 403, { error: 'Forbidden host header' });
+      }
+      const origin = req.headers.origin;
+      if (origin && !isAllowedLocalOrigin(origin)) {
+        return sendJson(res, 403, { error: 'Forbidden origin' });
+      }
       setCorsHeaders(req, res);
     }
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
       res.end();
       return;
+    }
+    // Block browser-originated simple-request CSRF (e.g. text/plain POST from arbitrary pages/iframes)
+    if (
+      !opts.isRemote &&
+      req.headers.origin &&
+      (req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH' || req.method === 'DELETE')
+    ) {
+      const ct = String(req.headers['content-type'] ?? '').toLowerCase();
+      const contentLen = Number(req.headers['content-length'] ?? '0');
+      const hasBody = contentLen > 0 || Boolean(req.headers['transfer-encoding']);
+      const allowedCt =
+        ct.startsWith('application/json') ||
+        ct.startsWith('multipart/form-data') ||
+        ct.startsWith('application/octet-stream');
+      if (hasBody && !allowedCt) {
+        return sendJson(res, 415, { error: 'Unsupported Content-Type: expected application/json' });
+      }
     }
 
     try {
@@ -339,11 +386,16 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         return sendJson(res, 200, getAppUpdateProgress());
       }
       if (method === 'POST' && pathname === '/api/app/update-install') {
-        const body = await readJsonBody<{ downloadUrl?: string; assetName?: string }>(req);
-        if (!body.downloadUrl || !body.assetName) {
-          return sendJson(res, 400, { error: 'Missing downloadUrl or assetName' });
+        if (opts.isRemote) {
+          return sendJson(res, 403, { error: '远程设备不可触发宿主机安装包下载与升级，请在电脑桌面端操作。' });
         }
-        const progress = startDownloadAndInstallUpdate(body.downloadUrl, body.assetName);
+        // Always resolve the official installer URL authoritatively on the server from latest GitHub release
+        // rather than blindly trusting a client-supplied downloadUrl.
+        const latest = await checkForAppUpdate({ product: 'desktop' });
+        if (!latest.downloadUrl || !latest.assetName) {
+          return sendJson(res, 400, { error: '当前没有可用的官方 Windows 安装包' });
+        }
+        const progress = startDownloadAndInstallUpdate(latest.downloadUrl, latest.assetName);
         return sendJson(res, 202, progress);
       }
 
@@ -2292,7 +2344,7 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
     orchestrator.store,
     {
       handleApiRequest: (req, res) => handleApiRequest(req, res, { isRemote: true }),
-      handleWsUpgrade,
+      handleWsUpgrade: (req, socket, head, onConnected) => handleWsUpgrade(req, socket, head, onConnected, true),
     },
     { webDistDir: options.webDistDir },
   );
@@ -2362,14 +2414,39 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
   };
 }
 
+export function isAllowedLocalOrigin(origin: string | undefined): boolean {
+  if (!origin) return false;
+  const trimmed = origin.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'null') return false;
+  if (trimmed === 'tauri://localhost' || trimmed === 'http://tauri.localhost' || trimmed === 'https://tauri.localhost') {
+    return true;
+  }
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    return u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
+export function isAllowedLoopbackHost(hostHeader: string | undefined): boolean {
+  if (!hostHeader) return true;
+  const trimmed = hostHeader.trim().toLowerCase();
+  if (!trimmed) return true;
+  // Strip IPv6 brackets + optional :port
+  const hostOnly = trimmed.startsWith('[')
+    ? trimmed.slice(0, trimmed.indexOf(']') + 1)
+    : trimmed.split(':')[0];
+  return hostOnly === 'localhost' || hostOnly === '127.0.0.1' || hostOnly === '[::1]';
+}
+
 function setCorsHeaders(req: http.IncomingMessage, res: http.ServerResponse): void {
   const origin = req.headers.origin;
-  if (origin) {
+  if (origin && isAllowedLocalOrigin(origin)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Access-Control-Allow-Credentials', 'true');
     res.setHeader('Vary', 'Origin');
-  } else {
-    res.setHeader('Access-Control-Allow-Origin', '*');
   }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');

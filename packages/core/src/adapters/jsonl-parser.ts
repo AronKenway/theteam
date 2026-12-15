@@ -1,9 +1,13 @@
+import { StringDecoder } from 'node:string_decoder';
+
 /**
  * Incrementally parses UTF-8 chunks into newline-delimited JSON objects,
  * passing non-JSON diagnostic lines to an optional callback.
+ * Uses StringDecoder so multi-byte UTF-8 characters (e.g. Chinese) split across chunks never corrupt into U+FFFD.
  */
 export class JsonLineParser {
   private buffer = '';
+  private readonly decoder = new StringDecoder('utf8');
 
   constructor(
     private readonly onJson: (obj: Record<string, unknown>) => void,
@@ -11,7 +15,7 @@ export class JsonLineParser {
   ) {}
 
   feed(chunk: Buffer | string): void {
-    this.buffer += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+    this.buffer += typeof chunk === 'string' ? chunk : this.decoder.write(chunk);
     let idx: number;
     while ((idx = this.buffer.indexOf('\n')) !== -1) {
       const line = this.buffer.slice(0, idx).trim();
@@ -22,6 +26,8 @@ export class JsonLineParser {
   }
 
   flush(): void {
+    const tail = this.decoder.end();
+    if (tail) this.buffer += tail;
     const line = this.buffer.trim();
     this.buffer = '';
     if (line) {
