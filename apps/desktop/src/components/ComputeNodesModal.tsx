@@ -169,6 +169,9 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
   const [newMemberLabel, setNewMemberLabel] = useState('');
   const [inviteDirectOnly, setInviteDirectOnly] = useState(false);
   const [inviteIncludeNas, setInviteIncludeNas] = useState(false);
+  const [inviteClaimTtlMinutes, setInviteClaimTtlMinutes] = useState<number>(30);
+  const [inviteAccessTtlDays, setInviteAccessTtlDays] = useState<number | null>(null);
+  const [extendingUserId, setExtendingUserId] = useState<string | null>(null);
   const [issuingInvite, setIssuingInvite] = useState(false);
   const [latestInvite, setLatestInvite] = useState<ComputeInviteResult | null>(null);
   const [copiedInvite, setCopiedInvite] = useState(false);
@@ -433,6 +436,8 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
         rotate: Boolean(opts?.rotate),
         preferDirectOnly: inviteDirectOnly,
         includeNas: inviteIncludeNas && Boolean(nasConfig?.enabled && nasConfig.host),
+        claimTtlMinutes: inviteClaimTtlMinutes,
+        accessTtlDays: inviteAccessTtlDays,
       });
       setLatestInvite(invite);
       if (!opts?.rotate) {
@@ -444,6 +449,20 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
       setMembersErr(err instanceof Error ? err.message : String(err));
     } finally {
       setIssuingInvite(false);
+    }
+  };
+
+  const handleExtendMember = async (userId: string, days: number | null) => {
+    if (!selectedNode || extendingUserId) return;
+    setExtendingUserId(userId);
+    setMembersErr(null);
+    try {
+      await daemonApi.extendComputeNodeUser(selectedNode.id, userId, days);
+      await refreshMembers(selectedNode.id);
+    } catch (err) {
+      setMembersErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setExtendingUserId(null);
     }
   };
 
@@ -1364,7 +1383,7 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                 </div>
 
                 <div className="rounded-xl border border-[#5CC6FC]/30 bg-[#5CC6FC]/8 p-3.5 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
-                  粘贴管理员发来的 <code className="font-mono text-[#7AD3FF]">theteam-compute://v1/...</code> 邀请码即可直接接入实验室算力机：
+                  粘贴管理员发来的 <code className="font-mono text-[#7AD3FF]">theteam-compute://v2/...</code> 一次性邀请码即可绑定本机并接入实验室算力机（兼容旧版 v1）：
                   <br />• 你的代码与后台作业运行在专属隔离目录中，与其他成员互不干扰；
                   <br />• 可实时查看整机 CPU / 内存 / GPU 显存占用，避免撞车。
                 </div>
@@ -1381,7 +1400,7 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                     rows={4}
                     value={inviteCodeInput}
                     onChange={(e) => setInviteCodeInput(e.target.value)}
-                    placeholder="在此粘贴 theteam-compute://v1/..."
+                    placeholder="在此粘贴 theteam-compute://v2/... 一次性邀请码"
                     className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] p-3 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
                   />
                 </div>
@@ -2771,8 +2790,8 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                       </div>
                       <ul className="mt-1.5 space-y-1">
                         <li>• 每位成员拥有独立令牌与专属沙箱目录 <code className="font-mono text-[#7AD3FF]">workspaces/u_&lt;成员ID&gt;/</code>，同名项目互不覆盖；</li>
-                        <li>• 成员可看到整机 CPU / 内存 / GPU 实时占用以便避峰，但<strong className="text-[var(--text-primary)]">只能查看、终止与管理自己提交的任务</strong>；</li>
-                        <li>• 邀请码<strong className="text-[var(--text-primary)]">仅包含算力机接入信息与该成员独立令牌</strong>，绝不含你本机或管理员 SSH 凭据，对方无法访问你的电脑；你可随时一键吊销。</li>
+                        <li>• <strong className="text-[var(--text-primary)]">防转发一次性兑换</strong>：新签发的邀请码不含永久密钥和明文 NAS 凭据，默认 <strong className="text-[var(--text-primary)]">30 分钟内单机兑换即毁</strong>；即使被转发给他人也无法重复使用；</li>
+                        <li>• <strong className="text-[var(--text-primary)]">兑换码与权限解耦</strong>：即便赋予对方「长期使用权限」，兑换码本身仍会在设定分钟数后自动失效；老成员连接不受影响，随时可一键续期或吊销。</li>
                       </ul>
                     </div>
 
@@ -2810,6 +2829,59 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                             placeholder="例如 Alice（同门）"
                             className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
                           />
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                        <div>
+                          <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
+                            一次性兑换码有效期（用完即毁）
+                          </label>
+                          <div className="grid grid-cols-3 gap-1">
+                            {[
+                              { min: 15, label: '15 分钟' },
+                              { min: 30, label: '30 分钟' },
+                              { min: 120, label: '2 小时' },
+                            ].map((opt) => (
+                              <button
+                                key={opt.min}
+                                type="button"
+                                onClick={() => setInviteClaimTtlMinutes(opt.min)}
+                                className={`rounded-lg border py-1.5 text-[11px] font-medium transition ${
+                                  inviteClaimTtlMinutes === opt.min
+                                    ? 'border-[#5CC6FC] bg-[#5CC6FC]/18 text-[#7AD3FF]'
+                                    : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 text-[var(--text-secondary)] hover:border-[var(--border-strong)]'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
+                            绑定设备后的使用权限（与兑换码独立）
+                          </label>
+                          <div className="grid grid-cols-4 gap-1">
+                            {[
+                              { days: null as number | null, label: '长期' },
+                              { days: 7, label: '7 天' },
+                              { days: 30, label: '30 天' },
+                              { days: 90, label: '90 天' },
+                            ].map((opt) => (
+                              <button
+                                key={String(opt.days)}
+                                type="button"
+                                onClick={() => setInviteAccessTtlDays(opt.days)}
+                                className={`rounded-lg border py-1.5 text-[11px] font-medium transition ${
+                                  inviteAccessTtlDays === opt.days
+                                    ? 'border-emerald-400/70 bg-emerald-500/18 text-emerald-300'
+                                    : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 text-[var(--text-secondary)] hover:border-[var(--border-strong)]'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
                         </div>
                       </div>
                       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2892,8 +2964,9 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                               <span>{copiedInvite ? '已复制' : '复制邀请码'}</span>
                             </button>
                           </div>
-                          <div className="text-[10.5px] text-emerald-200/75">
-                            提示：邀请码仅在本次显示；直接发给对方在「奇迹小组 → 算力设备」或独立软件「The Team Compute」里粘贴即可连接。
+                          <div className="text-[10.5px] text-emerald-200/80">
+                            一次性防转发邀请码：仅限单台电脑在{' '}
+                            {latestInvite.claimTtlMinutes ?? 30} 分钟内兑换 1 次，兑换后原邀请码立即失效；不含永久密钥与明文 NAS 凭据。
                           </div>
                         </div>
                       )}
@@ -2920,15 +2993,40 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                         </div>
                       ) : (
                         <div className="space-y-2">
-                          {members.map((m) => (
+                          {members.map((m) => {
+                            const status = m.status || 'active';
+                            const remainMin =
+                              status === 'pending-claim' && m.claimExpiresAt
+                                ? Math.max(0, Math.ceil((Date.parse(m.claimExpiresAt) - Date.now()) / 60000))
+                                : null;
+                            const accessLabel = m.accessExpiresAt
+                              ? `权限至 ${new Date(m.accessExpiresAt).toLocaleDateString('zh-CN')}`
+                              : '长期权限';
+                            return (
                             <div
                               key={m.userId}
                               className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 px-3 py-2"
                             >
                               <div className="min-w-0">
-                                <div className="flex items-center gap-2 text-xs">
+                                <div className="flex flex-wrap items-center gap-1.5 text-xs">
                                   <span className="font-mono font-semibold text-[#7AD3FF]">@{m.userId}</span>
                                   <span className="text-[var(--text-primary)]">{m.label}</span>
+                                  {status === 'pending-claim' ? (
+                                    <span className="rounded-full bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+                                      待兑换{remainMin !== null ? ` · 剩 ${remainMin} 分` : ''}
+                                    </span>
+                                  ) : status === 'expired' ? (
+                                    <span className="rounded-full bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-medium text-rose-300">
+                                      已过期
+                                    </span>
+                                  ) : (
+                                    <span className="rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                                      {m.deviceName ? `已绑定 · ${m.deviceName}` : '已连接'}
+                                    </span>
+                                  )}
+                                  <span className="rounded-full border border-[var(--border-subtle)] px-1.5 py-0.5 text-[9.5px] text-[var(--text-muted)]">
+                                    {accessLabel}
+                                  </span>
                                   {m.activeJobsCount > 0 && (
                                     <span className="rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
                                       {m.activeJobsCount} 运行中
@@ -2937,9 +3035,22 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                                 </div>
                                 <div className="mt-0.5 font-mono text-[10.5px] text-[var(--text-muted)]">
                                   目录 workspaces/u_{m.userId}/ · 令牌 {m.tokenPreview} · 历史任务 {m.totalJobsCount}
+                                  {m.lastSeenAt ? ` · 最近活跃 ${formatTimeShort(m.lastSeenAt)}` : ''}
+                                  {m.lastSeenIp ? ` (${m.lastSeenIp})` : ''}
                                 </div>
                               </div>
-                              <div className="flex items-center gap-1.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {(status === 'expired' || Boolean(m.accessExpiresAt)) && m.tokenPreview !== '待兑换' && (
+                                  <button
+                                    type="button"
+                                    disabled={extendingUserId === m.userId}
+                                    onClick={() => void handleExtendMember(m.userId, 30)}
+                                    title="立即续期 30 天（不换新码，原绑定设备直接恢复）"
+                                    className="rounded-lg border border-emerald-500/35 bg-emerald-500/12 px-2 py-1 text-[11px] text-emerald-300 hover:bg-emerald-500/22 disabled:opacity-45"
+                                  >
+                                    {extendingUserId === m.userId ? '续期中...' : '续期 30 天'}
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   disabled={issuingInvite}
@@ -2952,7 +3063,7 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                                   }
                                   className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--text-primary)] disabled:opacity-45"
                                 >
-                                  重置邀请码
+                                  重签邀请码
                                 </button>
                                 <button
                                   type="button"
@@ -2964,7 +3075,8 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                                 </button>
                               </div>
                             </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       )}
                     </div>

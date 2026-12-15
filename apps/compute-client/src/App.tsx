@@ -2266,7 +2266,7 @@ export default function App() {
                     className="space-y-3 rounded-lg border border-[var(--tm-accent)]/50 bg-[var(--tm-card)] p-4"
                   >
                     <div className="flex items-center justify-between">
-                      <span className="text-xs font-semibold">粘贴算力邀请码（theteam-compute://v1/...）</span>
+                      <span className="text-xs font-semibold">粘贴一次性算力邀请码（theteam-compute://v2/...）</span>
                       <button
                         type="button"
                         onClick={() => setNodeSubView('list')}
@@ -2279,7 +2279,7 @@ export default function App() {
                       rows={3}
                       value={inviteCode}
                       onChange={(e) => setInviteCode(e.target.value)}
-                      placeholder="粘贴管理员发给你的 theteam-compute://v1/... 邀请码"
+                      placeholder="粘贴管理员发给你的 theteam-compute://v2/... 一次性邀请码（同时兼容旧版 v1）"
                       className="w-full rounded-md border border-[var(--tm-border-strong)] bg-[var(--tm-surface)] p-2.5 font-mono text-xs outline-none focus:border-[var(--tm-accent)]"
                     />
                     <div className="flex flex-wrap items-center gap-2">
@@ -2686,7 +2686,7 @@ export default function App() {
                     <div>
                       <div className="text-sm font-semibold">版本与软件更新</div>
                       <div className="mt-0.5 font-mono text-xs text-[var(--tm-text-secondary)]">
-                        奇迹算力桥 · The Team Compute v{health?.version || '0.1.35'}
+                        奇迹算力桥 · The Team Compute v{health?.version || '0.1.36'}
                         {health?.bundledAgentVersion ? ` · 内置 Agent v${health.bundledAgentVersion}` : ''}
                       </div>
                     </div>

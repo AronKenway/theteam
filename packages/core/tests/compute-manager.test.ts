@@ -10,6 +10,7 @@ import {
   buildVpsRelayProvisionScript,
   decodeComputeInviteCode,
   decodeMixedBuffer,
+  encodeComputeInviteCode,
   getBundledComputeAgentVersion,
 } from '../src/bridge/compute-manager.js';
 import { killProcessTree } from '../src/process-utils.js';
@@ -526,18 +527,28 @@ describe('ComputeManager & Python Compute Agent', () => {
         });
       });
 
-      // 1. Admin issues a scoped invite code for Alice (never contains admin token!)
+      // 1. Admin issues a v2 ONE-TIME claim invite code for Alice (never contains permanent token or admin token!)
       const invite = await adminMgr.createMemberInvite(adminNode.id, {
         userId: 'alice',
         label: 'Alice 同门',
       });
       expect(invite.ok).toBe(true);
-      expect(invite.inviteCode.startsWith('theteam-compute://v1/')).toBe(true);
+      expect(invite.inviteVersion).toBe(2);
+      expect(invite.claimTtlMinutes).toBe(30);
+      expect(invite.inviteCode.startsWith('theteam-compute://v2/')).toBe(true);
       const decoded = decodeComputeInviteCode(invite.inviteCode);
+      expect(decoded.v).toBe(2);
       expect(decoded.userId).toBe('alice');
-      expect(decoded.token).not.toBe(adminToken);
+      expect(decoded.token).toBeUndefined();
+      expect(decoded.claimToken).toBeTruthy();
+      expect(decoded.claimToken).not.toBe(adminToken);
 
-      // 2. Alice imports invite code into her own standalone store & connects
+      // Before claiming, Alice appears in admin's member list as pending-claim
+      const pendingUsers = await adminMgr.listNodeUsers(adminNode.id);
+      const pendingAlice = pendingUsers.find((u) => u.userId === 'alice');
+      expect(pendingAlice?.status).toBe('pending-claim');
+
+      // 2. Alice imports invite code into her own standalone store -> atomically claims & binds device
       const imported = await aliceMgr.importInviteCode(invite.inviteCode);
       expect(imported.node.role).toBe('member');
       expect(imported.node.memberUserId).toBe('alice');
@@ -547,6 +558,26 @@ describe('ComputeManager & Python Compute Agent', () => {
       expect(Array.isArray(imported.metrics.cpuPerCorePercent)).toBe(true);
       expect((imported.metrics.cpuPerCorePercent?.length ?? 0) > 0).toBe(true);
       expect(typeof imported.metrics.uptimeSeconds).toBe('number');
+
+      // 2b. Anti-forwarding check: a second device trying to reuse Alice's forwarded invite MUST BE REJECTED!
+      const bobDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'theteam-bob-'));
+      tempDirs.push(bobDataDir);
+      const bobStore = new HarnessStore(bobDataDir);
+      const bobMgr = new ComputeManager(bobStore);
+      try {
+        await expect(bobMgr.importInviteCode(invite.inviteCode)).rejects.toThrow(/已被使用|已失效/);
+        expect(bobStore.listComputeNodes()).toHaveLength(0);
+      } finally {
+        bobMgr.closeAll();
+        bobStore.close();
+      }
+
+      // After claiming, admin sees Alice bound to her device hostname and active!
+      const boundUsers = await adminMgr.listNodeUsers(adminNode.id);
+      const boundAlice = boundUsers.find((u) => u.userId === 'alice');
+      expect(boundAlice?.status).toBe('active');
+      expect(boundAlice?.deviceName).toBeTruthy();
+      expect(boundAlice?.claimedAt).toBeTruthy();
 
       // 3. Both Admin and Alice sync files to the SAME subdir name — must be strictly jailed!
       const adminWs = path.join(adminDataDir, 'ws-admin');
@@ -630,6 +661,142 @@ describe('ComputeManager & Python Compute Agent', () => {
       aliceMgr.closeAll();
       adminStore.close();
       aliceStore.close();
+    }
+  }, 30_000);
+
+  it('enforces v2 claim TTL expiry, decoupled access expiry + renewal, and zero plaintext NAS secrets inside invite code', async () => {
+    const adminDir = fs.mkdtempSync(path.join(os.tmpdir(), 'theteam-v2-admin-'));
+    const guestDir = fs.mkdtempSync(path.join(os.tmpdir(), 'theteam-v2-guest-'));
+    const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'theteam-v2-agent-'));
+    tempDirs.push(adminDir, guestDir, workRoot);
+
+    const adminStore = new HarnessStore(adminDir);
+    const guestStore = new HarnessStore(guestDir);
+    const adminMgr = new ComputeManager(adminStore);
+    const guestMgr = new ComputeManager(guestStore);
+
+    // Configure NAS secret on admin so we verify it is NEVER put into the invite code string
+    const secretNasPass = 'SUPER_SECRET_NAS_PASS_998877';
+    adminStore.saveNasStorageConfig({
+      enabled: true,
+      name: 'Lab NAS',
+      host: '10.101.8.6',
+      port: 2222,
+      username: 'datatransfer',
+      authMethod: 'password',
+      password: secretNasPass,
+    });
+
+    const port = await getFreePort();
+    const adminToken = 'admin-v2-secret-token';
+    const adminNode = adminStore.saveComputeNode({
+      name: 'Lab V2 Node',
+      connectionMode: 'direct',
+      directHost: '127.0.0.1',
+      agentPort: port,
+      workRoot,
+      osHint: process.platform === 'win32' ? 'windows' : 'linux',
+      authToken: adminToken,
+    });
+
+    const agentPath = path.resolve(__dirname, '../src/bridge/compute-agent.py');
+    const pythonBin = process.platform === 'win32' ? 'python' : 'python3';
+    const child = spawn(
+      pythonBin,
+      ['-u', agentPath, '--host', '127.0.0.1', '--port', String(port), '--work-root', workRoot, '--token', adminToken],
+      { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
+    );
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('agent startup timeout')), 10_000);
+        let buf = '';
+        child.stdout?.on('data', (d: Buffer) => {
+          buf += d.toString('utf8');
+          if (buf.includes('"ready": true')) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+        child.once('exit', (code) => {
+          clearTimeout(timer);
+          reject(new Error(`agent exited early: ${code}`));
+        });
+      });
+
+      // 1. Expired claim code (1s TTL) MUST be rejected after expiry
+      const shortInvite = await adminMgr.createMemberInvite(adminNode.id, {
+        userId: 'expiredguy',
+        label: 'Short Claim',
+        claimTtlSeconds: 1,
+      });
+      await new Promise((r) => setTimeout(r, 1250));
+      await expect(guestMgr.importInviteCode(shortInvite.inviteCode)).rejects.toThrow(/超过有效期|已失效/);
+
+      // 2. Invite with NAS enabled + 1s access TTL:
+      //    - Invite string MUST NOT contain plaintext NAS password!
+      //    - Claiming delivers NAS secret securely once & wipes pendingNasConfig from users.json!
+      const nasInvite = await adminMgr.createMemberInvite(adminNode.id, {
+        userId: 'charlie',
+        label: 'Charlie 短期访客',
+        includeNas: true,
+        claimTtlMinutes: 30,
+        accessTtlSeconds: 1.2,
+      });
+      const decodedNasInvite = decodeComputeInviteCode(nasInvite.inviteCode);
+      expect(decodedNasInvite.v).toBe(2);
+      expect(decodedNasInvite.nas).toBeUndefined();
+      expect(JSON.stringify(decodedNasInvite)).not.toContain(secretNasPass);
+
+      const claimed = await guestMgr.importInviteCode(nasInvite.inviteCode);
+      expect(claimed.metrics.online).toBe(true);
+      expect(guestStore.getNasStorageConfig().host).toBe('10.101.8.6');
+      expect(guestStore.getNasStorageSecrets().password).toBe(secretNasPass);
+
+      // Verify pendingNasConfig was wiped from agent disk immediately after claim
+      const usersJson = fs.readFileSync(path.join(workRoot, 'users.json'), 'utf8');
+      expect(usersJson).not.toContain(secretNasPass);
+
+      // 3. Wait for short access permission to expire -> member blocked with clear expiry error
+      await new Promise((r) => setTimeout(r, 1400));
+      const expiredMetrics = await guestMgr.getNodeMetrics(claimed.node.id);
+      expect(expiredMetrics.online).toBe(false);
+      expect(expiredMetrics.error).toContain('到期');
+
+      // 4. Admin extends Charlie's permission to 30 days -> works again immediately without new invite!
+      const extended = await adminMgr.extendNodeUser(adminNode.id, 'charlie', 30);
+      expect(extended.ok).toBe(true);
+      const restoredMetrics = await guestMgr.getNodeMetrics(claimed.node.id);
+      expect(restoredMetrics.online).toBe(true);
+
+      // 5. Legacy v1 member (direct /users endpoint) remains 100% backward compatible
+      const legacyRes = await adminMgr.requestNode<{ ok: boolean; token: string }>(
+        adminNode.id,
+        'POST',
+        '/users',
+        { userId: 'legacyuser', label: '老成员' },
+      );
+      expect(legacyRes.data.ok).toBe(true);
+      const legacyCode = encodeComputeInviteCode({
+        v: 1,
+        nodeName: 'Legacy Node',
+        osHint: process.platform === 'win32' ? 'windows' : 'linux',
+        connectionMode: 'direct',
+        directHost: '127.0.0.1',
+        agentPort: port,
+        userId: 'legacyuser',
+        label: '老成员',
+        token: legacyRes.data.token,
+      });
+      const legacyImported = await guestMgr.importInviteCode(legacyCode);
+      expect(legacyImported.metrics.online).toBe(true);
+      expect(legacyImported.metrics.userId).toBe('legacyuser');
+    } finally {
+      killProcessTree(child);
+      adminMgr.closeAll();
+      guestMgr.closeAll();
+      adminStore.close();
+      guestStore.close();
     }
   }, 30_000);
 });

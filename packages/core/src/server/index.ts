@@ -1593,6 +1593,8 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
           rotate?: boolean;
           preferDirectOnly?: boolean;
           includeNas?: boolean;
+          claimTtlMinutes?: number;
+          accessTtlDays?: number | null;
         }>(req);
         const invite = await computeManager.createMemberInvite(id, {
           userId: String(body.userId ?? ''),
@@ -1600,8 +1602,22 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
           rotate: Boolean(body.rotate),
           preferDirectOnly: Boolean(body.preferDirectOnly),
           includeNas: Boolean(body.includeNas),
+          claimTtlMinutes: body.claimTtlMinutes,
+          accessTtlDays: body.accessTtlDays,
         });
         return sendJson(res, 201, { invite });
+      }
+      const computeNodeExtendUserMatch = pathname.match(/^\/api\/compute\/nodes\/([^/]+)\/users\/([^/]+)\/extend$/);
+      if (method === 'POST' && computeNodeExtendUserMatch) {
+        const id = decodeURIComponent(computeNodeExtendUserMatch[1]);
+        const userId = decodeURIComponent(computeNodeExtendUserMatch[2]);
+        const body = await readJsonBody<{ accessTtlDays?: number | null }>(req);
+        const result = await computeManager.extendNodeUser(
+          id,
+          userId,
+          body.accessTtlDays === null || body.accessTtlDays === undefined ? null : Number(body.accessTtlDays),
+        );
+        return sendJson(res, 200, result);
       }
       const computeNodeRevokeUserMatch = pathname.match(/^\/api\/compute\/nodes\/([^/]+)\/users\/([^/]+)\/revoke$/);
       if (method === 'POST' && computeNodeRevokeUserMatch) {

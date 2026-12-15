@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-AGENT_VERSION = "1.4.0"
+AGENT_VERSION = "1.5.0"
 USER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
 ADMIN_IDENTITY: Dict[str, str] = {"userId": "admin", "role": "admin", "label": "管理员"}
 IS_WINDOWS = os.name == "nt"
@@ -49,6 +49,35 @@ CREATE_NEW_PROCESS_GROUP = 0x00000200 if IS_WINDOWS else 0
 
 def utc_now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def iso_after_seconds(seconds: float) -> str:
+    dt = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=float(seconds))
+    return dt.isoformat().replace("+00:00", "Z")
+
+
+def parse_iso_utc(raw: Optional[str]) -> Optional[datetime.datetime]:
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        dt = datetime.datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.astimezone(datetime.timezone.utc)
+    except Exception:
+        return None
+
+
+def is_iso_expired(raw: Optional[str]) -> bool:
+    dt = parse_iso_utc(raw)
+    if dt is None:
+        return False
+    return datetime.datetime.now(datetime.timezone.utc) > dt
 
 
 def decode_mixed_bytes(raw: bytes) -> str:
@@ -457,21 +486,42 @@ class ComputeAgentState:
                     continue
                 uid = str(item.get("userId") or "").strip().lower()
                 tok = str(item.get("token") or "").strip()
-                if not uid or not tok or uid == "admin" or not USER_ID_RE.match(uid):
+                claim_hash = str(item.get("claimTokenHash") or "").strip()
+                if not uid or uid == "admin" or not USER_ID_RE.match(uid):
                     continue
-                loaded[uid] = {
+                if not tok and not claim_hash:
+                    continue
+                rec: Dict[str, Any] = {
                     "userId": uid,
                     "label": str(item.get("label") or uid).strip()[:64] or uid,
                     "token": tok,
                     "createdAt": str(item.get("createdAt") or utc_now_iso()),
                 }
+                for opt_key in (
+                    "rotatedAt",
+                    "claimTokenHash",
+                    "claimExpiresAt",
+                    "accessTtlDays",
+                    "accessTtlSeconds",
+                    "accessExpiresAt",
+                    "deviceId",
+                    "deviceName",
+                    "claimedAt",
+                    "lastSeenAt",
+                    "lastSeenIp",
+                    "includesNas",
+                    "pendingNasConfig",
+                ):
+                    if opt_key in item and item[opt_key] is not None:
+                        rec[opt_key] = item[opt_key]
+                loaded[uid] = rec
             with self._users_lock:
                 self._users = loaded
         except Exception:
             pass
 
     def _persist_users_locked(self) -> None:
-        payload = {"version": 1, "users": list(self._users.values())}
+        payload = {"version": 2, "users": list(self._users.values())}
         tmp = self.users_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         if not IS_WINDOWS:
@@ -481,22 +531,100 @@ class ComputeAgentState:
                 pass
         os.replace(tmp, self.users_path)
 
-    def authenticate_token(self, provided: str) -> Optional[Dict[str, str]]:
+    def authenticate_token(
+        self,
+        provided: str,
+        client_ip: Optional[str] = None,
+    ) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
         tok = (provided or "").strip()
         if not tok:
-            return None
+            return None, "Unauthorized"
         if hmac.compare_digest(tok, self.auth_token):
-            return dict(ADMIN_IDENTITY)
+            return dict(ADMIN_IDENTITY), None
+        matched_uid: Optional[str] = None
+        matched_label: str = ""
+        expired = False
+        now_ts = time.time()
         with self._users_lock:
-            candidates = list(self._users.values())
-        for user in candidates:
-            if hmac.compare_digest(tok, str(user.get("token") or "")):
-                return {
-                    "userId": str(user["userId"]),
-                    "role": "member",
-                    "label": str(user.get("label") or user["userId"]),
-                }
-        return None
+            for user in self._users.values():
+                stored_tok = str(user.get("token") or "")
+                if not stored_tok:
+                    continue
+                if hmac.compare_digest(tok, stored_tok):
+                    if is_iso_expired(user.get("accessExpiresAt")):
+                        expired = True
+                        break
+                    matched_uid = str(user["userId"])
+                    matched_label = str(user.get("label") or matched_uid)
+                    # Throttled lastSeenAt/lastSeenIp update (write to disk at most once per 60s per member)
+                    prev_ts = float(user.get("_lastSeenPersistTs") or 0.0)
+                    user["lastSeenAt"] = utc_now_iso()
+                    if client_ip:
+                        user["lastSeenIp"] = str(client_ip)[:64]
+                    if now_ts - prev_ts >= 60.0:
+                        user["_lastSeenPersistTs"] = now_ts
+                        try:
+                            self._persist_users_locked()
+                        except Exception:
+                            pass
+                    break
+        if expired:
+            return None, "访问权限已到期，请联系管理员续期"
+        if matched_uid:
+            return {
+                "userId": matched_uid,
+                "role": "member",
+                "label": matched_label,
+            }, None
+        return None, "Invalid token"
+
+    def _compute_user_status(self, u: Dict[str, Any]) -> str:
+        tok = str(u.get("token") or "")
+        if tok:
+            return "expired" if is_iso_expired(u.get("accessExpiresAt")) else "active"
+        if u.get("claimTokenHash"):
+            return "expired" if is_iso_expired(u.get("claimExpiresAt")) else "pending-claim"
+        return "expired"
+
+    def _format_user_public(
+        self,
+        u: Dict[str, Any],
+        running_by_owner: Optional[Dict[str, int]] = None,
+        total_by_owner: Optional[Dict[str, int]] = None,
+    ) -> Dict[str, Any]:
+        uid = str(u["userId"])
+        tok = str(u.get("token") or "")
+        status = self._compute_user_status(u)
+        preview = (
+            f"{tok[:6]}...{tok[-4:]}"
+            if len(tok) >= 12
+            else ("待兑换" if status == "pending-claim" else "已失效")
+        )
+        out: Dict[str, Any] = {
+            "userId": uid,
+            "label": str(u.get("label") or uid),
+            "createdAt": str(u.get("createdAt") or ""),
+            "tokenPreview": preview,
+            "status": status,
+            "activeJobsCount": (running_by_owner or {}).get(uid, 0),
+            "totalJobsCount": (total_by_owner or {}).get(uid, 0),
+            "accessExpiresAt": u.get("accessExpiresAt"),
+            "accessTtlDays": u.get("accessTtlDays"),
+            "includesNas": bool(u.get("includesNas") or u.get("pendingNasConfig")),
+        }
+        if u.get("deviceName"):
+            out["deviceName"] = str(u["deviceName"])
+        if u.get("deviceId"):
+            out["deviceId"] = str(u["deviceId"])
+        if u.get("claimedAt"):
+            out["claimedAt"] = str(u["claimedAt"])
+        if u.get("lastSeenAt"):
+            out["lastSeenAt"] = str(u["lastSeenAt"])
+        if u.get("lastSeenIp"):
+            out["lastSeenIp"] = str(u["lastSeenIp"])
+        if u.get("claimExpiresAt"):
+            out["claimExpiresAt"] = str(u["claimExpiresAt"])
+        return out
 
     def list_users(self) -> List[Dict[str, Any]]:
         self._reconcile_adopted_jobs()
@@ -510,20 +638,7 @@ class ComputeAgentState:
                     running_by_owner[owner] = running_by_owner.get(owner, 0) + 1
         with self._users_lock:
             items = list(self._users.values())
-        out: List[Dict[str, Any]] = []
-        for u in items:
-            uid = str(u["userId"])
-            tok = str(u.get("token") or "")
-            out.append(
-                {
-                    "userId": uid,
-                    "label": str(u.get("label") or uid),
-                    "createdAt": str(u.get("createdAt") or ""),
-                    "tokenPreview": f"{tok[:6]}...{tok[-4:]}" if len(tok) >= 12 else "******",
-                    "activeJobsCount": running_by_owner.get(uid, 0),
-                    "totalJobsCount": total_by_owner.get(uid, 0),
-                }
-            )
+        out = [self._format_user_public(u, running_by_owner, total_by_owner) for u in items]
         out.sort(key=lambda x: x.get("createdAt", ""), reverse=True)
         return out
 
@@ -549,15 +664,170 @@ class ComputeAgentState:
             self._persist_users_locked()
         return {
             "ok": True,
-            "user": {
-                "userId": uid,
-                "label": clean_label,
-                "createdAt": record["createdAt"],
-                "tokenPreview": f"{new_token[:6]}...{new_token[-4:]}",
-            },
+            "user": self._format_user_public(record),
             "token": new_token,
             "rotated": bool(existing),
         }
+
+    def create_one_time_invite(
+        self,
+        user_id: str,
+        label: Optional[str] = None,
+        rotate: bool = False,
+        claim_ttl_minutes: float = 30.0,
+        claim_ttl_seconds: Optional[float] = None,
+        access_ttl_days: Optional[int] = None,
+        access_ttl_seconds: Optional[float] = None,
+        nas_config: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        uid = str(user_id or "").strip().lower()
+        if not uid or uid == "admin" or not USER_ID_RE.match(uid):
+            raise ValueError("成员 ID 需为 2~32 位小写字母、数字、下划线或连字符，且不能为 admin")
+        clean_label = str(label or uid).strip()[:64] or uid
+
+        if claim_ttl_seconds is not None and claim_ttl_seconds > 0:
+            eff_claim_sec = max(1.0, min(86400.0, float(claim_ttl_seconds)))
+            eff_claim_min = max(1, round(eff_claim_sec / 60.0))
+        else:
+            eff_claim_min = max(1, min(1440, int(round(float(claim_ttl_minutes or 30)))))
+            eff_claim_sec = float(eff_claim_min * 60)
+
+        norm_access_days: Optional[int] = None
+        norm_access_sec: Optional[float] = None
+        if access_ttl_seconds is not None and float(access_ttl_seconds) > 0:
+            norm_access_sec = float(access_ttl_seconds)
+        elif access_ttl_days is not None and int(access_ttl_days) > 0:
+            norm_access_days = max(1, min(3650, int(access_ttl_days)))
+
+        claim_token = secrets.token_hex(24)
+        claim_hash = hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
+        now = utc_now_iso()
+        claim_expires_at = iso_after_seconds(eff_claim_sec)
+
+        with self._users_lock:
+            existing = self._users.get(uid)
+            if existing and not rotate:
+                raise ValueError(f"成员 {uid} 已存在；如需为其重签一次性邀请码，请点击该成员右侧的「重签邀请码」。")
+            record: Dict[str, Any] = {
+                "userId": uid,
+                "label": clean_label,
+                "token": "",
+                "claimTokenHash": claim_hash,
+                "claimExpiresAt": claim_expires_at,
+                "accessTtlDays": norm_access_days,
+                "accessExpiresAt": None,
+                "includesNas": bool(nas_config),
+                "createdAt": existing["createdAt"] if existing else now,
+                "rotatedAt": now if existing else None,
+            }
+            if norm_access_sec is not None:
+                record["accessTtlSeconds"] = norm_access_sec
+            if nas_config and isinstance(nas_config, dict):
+                record["pendingNasConfig"] = nas_config
+            self._users[uid] = record
+            self._persist_users_locked()
+
+        return {
+            "ok": True,
+            "user": self._format_user_public(record),
+            "claimToken": claim_token,
+            "claimExpiresAt": claim_expires_at,
+            "claimTtlMinutes": eff_claim_min,
+            "accessTtlDays": norm_access_days,
+            "includesNas": bool(nas_config),
+            "rotated": bool(existing),
+        }
+
+    def claim_one_time_invite(
+        self,
+        claim_token: str,
+        expected_user_id: Optional[str] = None,
+        device_id: Optional[str] = None,
+        device_name: Optional[str] = None,
+        client_ip: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        raw_tok = str(claim_token or "").strip()
+        if not raw_tok:
+            raise LookupError("邀请码无效或缺少一次性兑换凭证")
+        provided_hash = hashlib.sha256(raw_tok.encode("utf-8")).hexdigest()
+        exp_uid = str(expected_user_id or "").strip().lower()
+        clean_dev_id = str(device_id or "").strip()[:80] or uuid.uuid4().hex[:16]
+        clean_dev_name = str(device_name or "").strip()[:80] or "未命名设备"
+
+        with self._users_lock:
+            target: Optional[Dict[str, Any]] = None
+            for rec in self._users.values():
+                stored_hash = str(rec.get("claimTokenHash") or "")
+                if stored_hash and hmac.compare_digest(stored_hash, provided_hash):
+                    target = rec
+                    break
+            if target is None:
+                raise LookupError("该邀请码已被使用或已失效，请联系管理员重新签发")
+            if exp_uid and str(target.get("userId") or "") != exp_uid:
+                raise LookupError("邀请码成员标识不匹配，请联系管理员重新签发")
+            if is_iso_expired(target.get("claimExpiresAt")):
+                target.pop("claimTokenHash", None)
+                target.pop("pendingNasConfig", None)
+                self._persist_users_locked()
+                raise TimeoutError("该邀请码已超过有效期，请联系管理员重新签发")
+
+            device_token = secrets.token_hex(24)
+            now = utc_now_iso()
+            target["token"] = device_token
+            target.pop("claimTokenHash", None)
+            target.pop("claimExpiresAt", None)
+            target["deviceId"] = clean_dev_id
+            target["deviceName"] = clean_dev_name
+            target["claimedAt"] = now
+            target["lastSeenAt"] = now
+            if client_ip:
+                target["lastSeenIp"] = str(client_ip)[:64]
+
+            access_sec = target.pop("accessTtlSeconds", None)
+            access_days = target.get("accessTtlDays")
+            if access_sec is not None and float(access_sec) > 0:
+                target["accessExpiresAt"] = iso_after_seconds(float(access_sec))
+            elif access_days is not None and int(access_days) > 0:
+                target["accessExpiresAt"] = iso_after_seconds(float(int(access_days) * 86400))
+            else:
+                target["accessExpiresAt"] = None
+
+            nas_cfg = target.pop("pendingNasConfig", None)
+            self._persist_users_locked()
+
+            return {
+                "ok": True,
+                "userId": str(target["userId"]),
+                "label": str(target.get("label") or target["userId"]),
+                "token": device_token,
+                "deviceId": clean_dev_id,
+                "deviceName": clean_dev_name,
+                "claimedAt": now,
+                "accessExpiresAt": target.get("accessExpiresAt"),
+                "nas": nas_cfg,
+            }
+
+    def extend_user_access(
+        self,
+        user_id: str,
+        access_ttl_days: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        uid = str(user_id or "").strip().lower()
+        if not uid or uid == "admin":
+            raise ValueError("无效的成员 ID")
+        with self._users_lock:
+            rec = self._users.get(uid)
+            if rec is None:
+                raise KeyError(f"User not found: {uid}")
+            if access_ttl_days is None or int(access_ttl_days) <= 0:
+                rec["accessTtlDays"] = None
+                rec["accessExpiresAt"] = None
+            else:
+                days = max(1, min(3650, int(access_ttl_days)))
+                rec["accessTtlDays"] = days
+                rec["accessExpiresAt"] = iso_after_seconds(float(days * 86400))
+            self._persist_users_locked()
+            return {"ok": True, "user": self._format_user_public(rec)}
 
     def revoke_user(self, user_id: str) -> Dict[str, Any]:
         uid = str(user_id or "").strip().lower()
@@ -1671,15 +1941,21 @@ def make_handler(state: ComputeAgentState):
             self.end_headers()
             self.wfile.write(body)
 
+        def _client_ip(self) -> str:
+            try:
+                return str(self.client_address[0]) if self.client_address else ""
+            except Exception:
+                return ""
+
         def _check_auth(self) -> Optional[Dict[str, str]]:
             header = self.headers.get("Authorization", "")
             if not header.startswith("Bearer "):
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
                 return None
             provided = header[7:].strip()
-            identity = state.authenticate_token(provided)
+            identity, err_msg = state.authenticate_token(provided, client_ip=self._client_ip())
             if not identity:
-                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid token"})
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": err_msg or "Invalid token"})
                 return None
             return identity
 
@@ -1748,11 +2024,29 @@ def make_handler(state: ComputeAgentState):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
 
         def do_POST(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            # Unauthenticated public endpoint guarded strictly by one-time claimToken
+            if path == "/users/claim":
+                try:
+                    body = self._read_json()
+                    res = state.claim_one_time_invite(
+                        claim_token=str(body.get("claimToken") or ""),
+                        expected_user_id=body.get("userId"),
+                        device_id=body.get("deviceId"),
+                        device_name=body.get("deviceName"),
+                        client_ip=self._client_ip(),
+                    )
+                    self._send_json(HTTPStatus.OK, res)
+                except (LookupError, TimeoutError) as exc:
+                    self._send_json(HTTPStatus.GONE, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
             identity = self._check_auth()
             if not identity:
                 return
-            parsed = urllib.parse.urlparse(self.path)
-            path = parsed.path.rstrip("/") or "/"
             try:
                 body = self._read_json()
                 if path == "/jobs/run":
@@ -1819,6 +2113,39 @@ def make_handler(state: ComputeAgentState):
                     )
                     self._send_json(HTTPStatus.CREATED, res)
                     return
+                if path == "/users/invites":
+                    if not self._require_admin(identity):
+                        return
+                    raw_access_days = body.get("accessTtlDays")
+                    access_days = (
+                        int(raw_access_days)
+                        if raw_access_days is not None and raw_access_days != ""
+                        else None
+                    )
+                    raw_claim_sec = body.get("claimTtlSeconds")
+                    raw_access_sec = body.get("accessTtlSeconds")
+                    res = state.create_one_time_invite(
+                        user_id=str(body.get("userId") or ""),
+                        label=body.get("label"),
+                        rotate=bool(body.get("rotate")),
+                        claim_ttl_minutes=float(body.get("claimTtlMinutes") or 30),
+                        claim_ttl_seconds=float(raw_claim_sec) if raw_claim_sec is not None else None,
+                        access_ttl_days=access_days,
+                        access_ttl_seconds=float(raw_access_sec) if raw_access_sec is not None else None,
+                        nas_config=body.get("nas") if isinstance(body.get("nas"), dict) else None,
+                    )
+                    self._send_json(HTTPStatus.CREATED, res)
+                    return
+                if path.startswith("/users/") and path.endswith("/extend"):
+                    if not self._require_admin(identity):
+                        return
+                    parts = path.split("/")
+                    if len(parts) == 4:
+                        raw_days = body.get("accessTtlDays")
+                        days_val = int(raw_days) if raw_days is not None and raw_days != "" else None
+                        res = state.extend_user_access(urllib.parse.unquote(parts[2]), access_ttl_days=days_val)
+                        self._send_json(HTTPStatus.OK, res)
+                        return
                 if path.startswith("/users/") and path.endswith("/revoke"):
                     if not self._require_admin(identity):
                         return

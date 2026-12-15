@@ -710,10 +710,20 @@ export interface ComputeMemberRecord {
   tokenPreview: string;
   activeJobsCount: number;
   totalJobsCount: number;
+  status?: 'pending-claim' | 'active' | 'expired';
+  deviceName?: string;
+  deviceId?: string;
+  claimedAt?: string;
+  lastSeenAt?: string;
+  lastSeenIp?: string;
+  claimExpiresAt?: string | null;
+  accessExpiresAt?: string | null;
+  accessTtlDays?: number | null;
+  includesNas?: boolean;
 }
 
 export interface ComputeInvitePayload {
-  v: 1;
+  v: 1 | 2;
   nodeName: string;
   osHint: ComputeOsHint;
   connectionMode: ComputeConnectionMode;
@@ -721,7 +731,12 @@ export interface ComputeInvitePayload {
   agentPort: number;
   userId: string;
   label: string;
-  token: string;
+  /** Legacy v1 static bearer token (absent in v2 one-time invites). */
+  token?: string;
+  /** v2 one-time claim token: single-use, short TTL, destroyed on redeem. */
+  claimToken?: string;
+  claimExpiresAt?: string;
+  accessTtlDays?: number | null;
   relay?: {
     host: string;
     sshPort: number;
@@ -729,6 +744,7 @@ export interface ComputeInvitePayload {
     relayPort: number;
     clientPrivateKey: string;
   };
+  /** Legacy v1 inline NAS credentials (absent in v2 — delivered only upon valid one-time claim). */
   nas?: {
     name: string;
     host: string;
@@ -753,6 +769,11 @@ export interface ComputeInviteResult {
   connectionSummary: string;
   includesRelay: boolean;
   relayWarning?: string;
+  inviteVersion?: 1 | 2;
+  claimExpiresAt?: string;
+  claimTtlMinutes?: number;
+  accessTtlDays?: number | null;
+  includesNas?: boolean;
 }
 
 export interface ComputeGpuMetric {

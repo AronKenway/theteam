@@ -402,11 +402,13 @@ export function buildVpsRelayClientKeyProvisionScript(params: {
   ].join('\n');
 }
 
-const INVITE_PREFIX = 'theteam-compute://v1/';
+const INVITE_PREFIX_V1 = 'theteam-compute://v1/';
+const INVITE_PREFIX_V2 = 'theteam-compute://v2/';
 
 export function encodeComputeInviteCode(payload: ComputeInvitePayload): string {
+  const prefix = payload.v === 2 ? INVITE_PREFIX_V2 : INVITE_PREFIX_V1;
   const gz = zlib.gzipSync(Buffer.from(JSON.stringify(payload), 'utf8'));
-  return `${INVITE_PREFIX}${gz.toString('base64url')}`;
+  return `${prefix}${gz.toString('base64url')}`;
 }
 
 export function decodeComputeInviteCode(raw: string): ComputeInvitePayload {
@@ -414,9 +416,11 @@ export function decodeComputeInviteCode(raw: string): ComputeInvitePayload {
   if (!cleaned) {
     throw new Error('请输入算力邀请码');
   }
-  const encoded = cleaned.startsWith(INVITE_PREFIX)
-    ? cleaned.slice(INVITE_PREFIX.length)
-    : cleaned;
+  const encoded = cleaned.startsWith(INVITE_PREFIX_V2)
+    ? cleaned.slice(INVITE_PREFIX_V2.length)
+    : cleaned.startsWith(INVITE_PREFIX_V1)
+      ? cleaned.slice(INVITE_PREFIX_V1.length)
+      : cleaned;
   let jsonText: string;
   try {
     const buf = Buffer.from(encoded, 'base64url');
@@ -427,7 +431,7 @@ export function decodeComputeInviteCode(raw: string): ComputeInvitePayload {
       jsonText = buf.toString('utf8');
     }
   } catch {
-    throw new Error('邀请码格式无效或已截断，请完整复制整段邀请码（以 theteam-compute://v1/ 开头）');
+    throw new Error('邀请码格式无效或已截断，请完整复制整段邀请码（以 theteam-compute://v2/ 或 v1/ 开头）');
   }
 
   let parsed: unknown;
@@ -440,7 +444,15 @@ export function decodeComputeInviteCode(raw: string): ComputeInvitePayload {
     throw new Error('邀请码结构无效');
   }
   const obj = parsed as Record<string, unknown>;
+  const version: 1 | 2 = obj.v === 2 || typeof obj.claimToken === 'string' ? 2 : 1;
   const token = typeof obj.token === 'string' ? obj.token.trim() : '';
+  const claimToken = typeof obj.claimToken === 'string' ? obj.claimToken.trim() : '';
+  const claimExpiresAt =
+    typeof obj.claimExpiresAt === 'string' && obj.claimExpiresAt.trim() ? obj.claimExpiresAt.trim() : undefined;
+  const accessTtlDays =
+    typeof obj.accessTtlDays === 'number' && Number.isFinite(obj.accessTtlDays) && obj.accessTtlDays > 0
+      ? Math.round(obj.accessTtlDays)
+      : null;
   const userId = typeof obj.userId === 'string' ? obj.userId.trim() : '';
   const nodeName = typeof obj.nodeName === 'string' ? obj.nodeName.trim() : '实验室算力机';
   const connectionMode = obj.connectionMode === 'direct' ? 'direct' : 'vps-relay';
@@ -451,7 +463,11 @@ export function decodeComputeInviteCode(raw: string): ComputeInvitePayload {
     : 47921;
   const label = typeof obj.label === 'string' && obj.label.trim() ? obj.label.trim() : userId || 'member';
 
-  if (!token || !userId) {
+  if (version === 2) {
+    if (!claimToken || !userId) {
+      throw new Error('一次性邀请码缺少成员身份或兑换凭证');
+    }
+  } else if (!token || !userId) {
     throw new Error('邀请码缺少成员身份或鉴权密钥');
   }
 
@@ -471,6 +487,25 @@ export function decodeComputeInviteCode(raw: string): ComputeInvitePayload {
     }
   }
 
+  let nas: ComputeInvitePayload['nas'];
+  if (version === 1 && obj.nas && typeof obj.nas === 'object') {
+    const n = obj.nas as Record<string, unknown>;
+    const host = typeof n.host === 'string' ? n.host.trim() : '';
+    if (host) {
+      nas = {
+        name: typeof n.name === 'string' && n.name.trim() ? n.name.trim() : '实验室 NAS 中转',
+        host,
+        port: typeof n.port === 'number' && n.port >= 1 && n.port <= 65535 ? Math.round(n.port) : 2222,
+        username: typeof n.username === 'string' && n.username.trim() ? n.username.trim() : 'datatransfer',
+        authMethod: n.authMethod === 'password' ? 'password' : 'key',
+        ...(typeof n.privateKeyPem === 'string' && n.privateKeyPem ? { privateKeyPem: n.privateKeyPem } : {}),
+        ...(typeof n.password === 'string' && n.password ? { password: n.password } : {}),
+        ...(typeof n.smbBrowsePath === 'string' && n.smbBrowsePath ? { smbBrowsePath: n.smbBrowsePath } : {}),
+        ...(typeof n.largeFileThresholdMb === 'number' ? { largeFileThresholdMb: n.largeFileThresholdMb } : {}),
+      };
+    }
+  }
+
   if (connectionMode === 'direct' && !directHost) {
     throw new Error('直连邀请码缺少算力机 IP 或域名');
   }
@@ -478,18 +513,34 @@ export function decodeComputeInviteCode(raw: string): ComputeInvitePayload {
     throw new Error('邀请码既无直连地址也无中继配置，无法建立连接');
   }
 
-  return {
-    v: 1,
-    nodeName,
-    osHint,
-    connectionMode: relay ? 'vps-relay' : 'direct',
-    directHost,
-    agentPort,
-    userId,
-    label,
-    token,
-    relay,
-  };
+  return version === 2
+    ? {
+        v: 2,
+        nodeName,
+        osHint,
+        connectionMode: relay ? 'vps-relay' : 'direct',
+        directHost,
+        agentPort,
+        userId,
+        label,
+        claimToken,
+        claimExpiresAt,
+        accessTtlDays,
+        relay,
+      }
+    : {
+        v: 1,
+        nodeName,
+        osHint,
+        connectionMode: relay ? 'vps-relay' : 'direct',
+        directHost,
+        agentPort,
+        userId,
+        label,
+        token,
+        relay,
+        nas,
+      };
 }
 
 interface ActiveForwardTunnel {
@@ -1727,7 +1778,11 @@ export class ComputeManager {
           return { route: 'direct', latencyMs: Date.now() - t0, data: res.data };
         }
         if (res.status === 401) {
-          throw new Error('算力机认证 Token 不匹配（HTTP 401）');
+          const detail =
+            res.data?.error && res.data.error !== 'Invalid token' && res.data.error !== 'Unauthorized'
+              ? `${res.data.error}（HTTP 401）`
+              : '算力机认证 Token 不匹配（HTTP 401）';
+          throw new Error(detail);
         }
         if (node.connectionMode === 'direct') {
           throw new Error(res.data?.error || `算力机返回 HTTP ${res.status}`);
@@ -2539,6 +2594,41 @@ export class ComputeManager {
     return { ok: Boolean(res.data.ok), revokedUserId: res.data.revokedUserId || userId };
   }
 
+  async extendNodeUser(
+    nodeId: string,
+    userId: string,
+    accessTtlDays: number | null,
+  ): Promise<{ ok: boolean; user?: ComputeMemberRecord }> {
+    const res = await this.callNode<{ ok: boolean; user?: ComputeMemberRecord }>(
+      nodeId,
+      'POST',
+      `/users/${encodeURIComponent(userId)}/extend`,
+      { accessTtlDays },
+      8_000,
+    );
+    return { ok: Boolean(res.data.ok), user: res.data.user };
+  }
+
+  private getOrCreateLocalDeviceId(): string {
+    const idPath = path.join(this.store.dataDir, 'compute-device-id.txt');
+    try {
+      if (fs.existsSync(idPath)) {
+        const existing = fs.readFileSync(idPath, 'utf8').trim();
+        if (existing.length >= 8) return existing;
+      }
+    } catch {
+      // fall through
+    }
+    const fresh = `dev-${randomBytes(8).toString('hex')}`;
+    try {
+      fs.mkdirSync(this.store.dataDir, { recursive: true });
+      fs.writeFileSync(idPath, fresh, 'utf8');
+    } catch {
+      // non-fatal
+    }
+    return fresh;
+  }
+
   private async ensureClientRelayKeyForInvite(node: ComputeNode): Promise<{
     relay?: ComputeInvitePayload['relay'];
     warning?: string;
@@ -2615,6 +2705,10 @@ export class ComputeManager {
       rotate?: boolean;
       preferDirectOnly?: boolean;
       includeNas?: boolean;
+      claimTtlMinutes?: number;
+      claimTtlSeconds?: number;
+      accessTtlDays?: number | null;
+      accessTtlSeconds?: number;
     },
   ): Promise<ComputeInviteResult> {
     const node = this.store.getComputeNode(nodeId);
@@ -2634,36 +2728,6 @@ export class ComputeManager {
       }
     } else if (input.preferDirectOnly && !node.directHost) {
       throw new Error('该节点尚未配置直连 IP/域名，请先在编辑中填写算力机局域网 IP，或取消勾选「仅局域网直连」。');
-    }
-
-    let agentRes: {
-      data: {
-        ok: boolean;
-        user: { userId: string; label: string; createdAt: string };
-        token: string;
-        rotated?: boolean;
-      };
-    };
-    try {
-      agentRes = await this.callNode(
-        nodeId,
-        'POST',
-        '/users',
-        {
-          userId: input.userId,
-          label: input.label || input.userId,
-          rotate: Boolean(input.rotate),
-        },
-        10_000,
-      );
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (/not found/i.test(msg)) {
-        throw new Error(
-          `远程算力机 Agent 版本较旧，请先点击上方「热升级 Agent」升级至 v${getBundledComputeAgentVersion()} 再签发邀请码。`,
-        );
-      }
-      throw err;
     }
 
     let nasBlock: ComputeInvitePayload['nas'];
@@ -2689,8 +2753,56 @@ export class ComputeManager {
       }
     }
 
+    const claimTtlMinutes =
+      typeof input.claimTtlMinutes === 'number' && Number.isFinite(input.claimTtlMinutes)
+        ? Math.max(1, Math.min(1440, Math.round(input.claimTtlMinutes)))
+        : 30;
+    const accessTtlDays =
+      typeof input.accessTtlDays === 'number' && Number.isFinite(input.accessTtlDays) && input.accessTtlDays > 0
+        ? Math.max(1, Math.min(3650, Math.round(input.accessTtlDays)))
+        : null;
+
+    let agentRes: {
+      data: {
+        ok: boolean;
+        user: { userId: string; label: string; createdAt: string };
+        claimToken: string;
+        claimExpiresAt: string;
+        claimTtlMinutes: number;
+        accessTtlDays: number | null;
+        includesNas?: boolean;
+        rotated?: boolean;
+      };
+    };
+    try {
+      agentRes = await this.callNode(
+        nodeId,
+        'POST',
+        '/users/invites',
+        {
+          userId: input.userId,
+          label: input.label || input.userId,
+          rotate: Boolean(input.rotate),
+          claimTtlMinutes,
+          ...(input.claimTtlSeconds !== undefined ? { claimTtlSeconds: input.claimTtlSeconds } : {}),
+          accessTtlDays,
+          ...(input.accessTtlSeconds !== undefined ? { accessTtlSeconds: input.accessTtlSeconds } : {}),
+          ...(nasBlock ? { nas: nasBlock } : {}),
+        },
+        10_000,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/not found/i.test(msg)) {
+        throw new Error(
+          `远程算力机 Agent 版本较旧，暂不支持一次性防转发邀请码；请先点击上方「热升级 Agent」升级至 v${getBundledComputeAgentVersion()} 再签发。`,
+        );
+      }
+      throw err;
+    }
+
     const payload: ComputeInvitePayload = {
-      v: 1,
+      v: 2,
       nodeName: node.name,
       osHint: node.osHint,
       connectionMode: relay ? 'vps-relay' : 'direct',
@@ -2698,16 +2810,19 @@ export class ComputeManager {
       agentPort: node.agentPort,
       userId: agentRes.data.user.userId,
       label: agentRes.data.user.label,
-      token: agentRes.data.token,
+      claimToken: agentRes.data.claimToken,
+      claimExpiresAt: agentRes.data.claimExpiresAt,
+      accessTtlDays: agentRes.data.accessTtlDays ?? accessTtlDays,
       ...(relay ? { relay } : {}),
-      ...(nasBlock ? { nas: nasBlock } : {}),
     };
 
     const inviteCode = encodeComputeInviteCode(payload);
     const parts: string[] = [];
     if (payload.directHost) parts.push(`直连 ${payload.directHost}:${payload.agentPort}`);
     if (payload.relay) parts.push(`受限加密中继 ${payload.relay.host}:${payload.relay.relayPort}`);
-    if (payload.nas) parts.push(`附带 NAS 中转 ${payload.nas.host}:${payload.nas.port}`);
+    parts.push(`一次性兑换（${agentRes.data.claimTtlMinutes || claimTtlMinutes} 分钟有效）`);
+    parts.push(accessTtlDays ? `绑定后 ${accessTtlDays} 天权限` : '绑定后长期权限');
+    if (nasBlock) parts.push('兑换时自动安全下发 NAS');
 
     return {
       ok: true,
@@ -2717,10 +2832,151 @@ export class ComputeManager {
       label: payload.label,
       rotated: Boolean(agentRes.data.rotated),
       inviteCode,
-      connectionSummary: parts.join(' + ') || '受限连接',
+      connectionSummary: parts.join(' · '),
       includesRelay: Boolean(payload.relay),
       relayWarning,
+      inviteVersion: 2,
+      claimExpiresAt: agentRes.data.claimExpiresAt,
+      claimTtlMinutes: agentRes.data.claimTtlMinutes || claimTtlMinutes,
+      accessTtlDays: agentRes.data.accessTtlDays ?? accessTtlDays,
+      includesNas: Boolean(nasBlock),
     };
+  }
+
+  private async claimV2InviteOnAgent(
+    payload: ComputeInvitePayload,
+  ): Promise<{
+    token: string;
+    userId: string;
+    label: string;
+    accessExpiresAt?: string | null;
+    nas?: ComputeInvitePayload['nas'];
+  }> {
+    if (payload.claimExpiresAt) {
+      const expMs = Date.parse(payload.claimExpiresAt);
+      if (Number.isFinite(expMs) && Date.now() > expMs + 30_000) {
+        throw new Error('该邀请码已超过有效期，请联系管理员重新签发');
+      }
+    }
+    const claimBody = {
+      userId: payload.userId,
+      claimToken: payload.claimToken,
+      deviceId: this.getOrCreateLocalDeviceId(),
+      deviceName: os.hostname() || 'TheTeam-Client',
+    };
+
+    const tryHttpClaim = async (host: string, port: number, timeoutMs: number) => {
+      const res = await httpJsonRequest<{
+        ok?: boolean;
+        token?: string;
+        userId?: string;
+        label?: string;
+        accessExpiresAt?: string | null;
+        nas?: ComputeInvitePayload['nas'];
+        error?: string;
+      }>({
+        host,
+        port,
+        method: 'POST',
+        urlPath: '/users/claim',
+        token: '',
+        body: claimBody,
+        timeoutMs,
+      });
+      if (res.status >= 200 && res.status < 300 && res.data?.ok && res.data.token) {
+        return {
+          token: res.data.token,
+          userId: res.data.userId || payload.userId,
+          label: res.data.label || payload.label,
+          accessExpiresAt: res.data.accessExpiresAt ?? null,
+          nas: res.data.nas,
+        };
+      }
+      if (res.status === 410 || res.status === 401 || res.status === 403 || res.status === 400) {
+        throw new Error(res.data?.error || '该邀请码已被使用或已失效，请联系管理员重新签发');
+      }
+      throw new Error(res.data?.error || `兑换邀请码失败 (HTTP ${res.status})`);
+    };
+
+    if (payload.directHost) {
+      try {
+        return await tryHttpClaim(
+          payload.directHost,
+          payload.agentPort,
+          payload.connectionMode === 'direct' ? 10_000 : 1800,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/已使用|已被使用|已失效|已超过有效期|不匹配/.test(msg) || payload.connectionMode === 'direct') {
+          throw err;
+        }
+      }
+    }
+
+    if (!payload.relay) {
+      throw new Error('无法连接算力机完成邀请码兑换，请检查网络与算力机在线状态');
+    }
+
+    const localPort = await pickFreeLocalPort();
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'theteam-claim-'));
+    const keyPath = path.join(tmpDir, 'relay_key');
+    let child: ChildProcess | null = null;
+    try {
+      const normalized = payload.relay.clientPrivateKey.endsWith('\n')
+        ? payload.relay.clientPrivateKey
+        : `${payload.relay.clientPrivateKey}\n`;
+      fs.writeFileSync(keyPath, normalized, { encoding: 'utf8', mode: 0o600 });
+      if (process.platform === 'win32') {
+        try {
+          const user = os.userInfo().username;
+          await execFileAsync('icacls', [keyPath, '/inheritance:r', '/grant:r', `${user}:(R,W)`], {
+            timeout: 4000,
+            windowsHide: true,
+          });
+        } catch {
+          // best effort
+        }
+      }
+
+      const tunnelArgs = [
+        '-N',
+        '-T',
+        '-o',
+        'BatchMode=yes',
+        '-o',
+        'ExitOnForwardFailure=yes',
+        '-o',
+        'ConnectTimeout=10',
+        '-o',
+        'StrictHostKeyChecking=accept-new',
+        '-i',
+        keyPath,
+        '-p',
+        String(payload.relay.sshPort || 22),
+        '-L',
+        `127.0.0.1:${localPort}:127.0.0.1:${payload.relay.relayPort}`,
+        '--',
+        `${payload.relay.tunnelUser || 'theteam-tunnel'}@${payload.relay.host}`,
+      ];
+      child = spawn('ssh', tunnelArgs, { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+      const errs: string[] = [];
+      child.stderr?.on('data', (d: Buffer) => {
+        const s = d.toString('utf8').trim();
+        if (s) errs.push(s);
+      });
+      const ready = await waitForLocalTcpPort(localPort, 10_000);
+      if (!ready) {
+        throw new Error(`建立中继隧道失败${errs.length ? `：${errs.slice(-2).join(' ')}` : ''}`);
+      }
+      return await tryHttpClaim('127.0.0.1', localPort, 10_000);
+    } finally {
+      if (child) killProcessTree(child);
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup errors
+      }
+    }
   }
 
   /**
@@ -2732,10 +2988,24 @@ export class ComputeManager {
     customName?: string,
   ): Promise<{ node: ComputeNode; metrics: ComputeNodeMetrics }> {
     const payload = decodeComputeInviteCode(code);
+
+    let permanentToken = payload.token || '';
+    let deliveredNas = payload.nas;
+    let resolvedUserId = payload.userId;
+
+    if (payload.v === 2) {
+      const claimed = await this.claimV2InviteOnAgent(payload);
+      permanentToken = claimed.token;
+      resolvedUserId = claimed.userId || payload.userId;
+      if (claimed.nas) {
+        deliveredNas = claimed.nas;
+      }
+    }
+
     const existing = this.store.listComputeNodes().find(
       (n) =>
         n.role === 'member' &&
-        n.memberUserId === payload.userId &&
+        n.memberUserId === resolvedUserId &&
         ((payload.directHost && n.directHost === payload.directHost && n.agentPort === payload.agentPort) ||
           (payload.relay && n.relayHost === payload.relay.host && n.relayPort === payload.relay.relayPort)),
     );
@@ -2751,28 +3021,28 @@ export class ComputeManager {
       relayPort: payload.relay?.relayPort || 17921,
       directHost: payload.directHost,
       agentPort: payload.agentPort,
-      workRoot: payload.osHint === 'windows' ? `workspaces/u_${payload.userId}` : `workspaces/u_${payload.userId}`,
+      workRoot: `workspaces/u_${resolvedUserId}`,
       osHint: payload.osHint,
       role: 'member',
-      memberUserId: payload.userId,
-      authToken: payload.token,
+      memberUserId: resolvedUserId,
+      authToken: permanentToken,
       inlineRelayPrivateKey: payload.relay?.clientPrivateKey ?? '',
     });
 
-    if (payload.nas && payload.nas.host) {
+    if (deliveredNas && deliveredNas.host) {
       const existingNas = this.store.getNasStorageConfig();
       this.store.saveNasStorageConfig({
         enabled: true,
-        name: payload.nas.name || existingNas.name,
-        host: payload.nas.host,
-        port: payload.nas.port || 2222,
-        username: payload.nas.username || 'datatransfer',
-        authMethod: payload.nas.authMethod === 'password' ? 'password' : 'key',
-        privateKeyPem: payload.nas.privateKeyPem,
-        password: payload.nas.password,
-        smbBrowsePath: payload.nas.smbBrowsePath,
-        defaultMemberSlug: existingNas.defaultMemberSlug || payload.userId,
-        largeFileThresholdMb: payload.nas.largeFileThresholdMb ?? existingNas.largeFileThresholdMb,
+        name: deliveredNas.name || existingNas.name,
+        host: deliveredNas.host,
+        port: deliveredNas.port || 2222,
+        username: deliveredNas.username || 'datatransfer',
+        authMethod: deliveredNas.authMethod === 'password' ? 'password' : 'key',
+        privateKeyPem: deliveredNas.privateKeyPem,
+        password: deliveredNas.password,
+        smbBrowsePath: deliveredNas.smbBrowsePath,
+        defaultMemberSlug: existingNas.defaultMemberSlug || resolvedUserId,
+        largeFileThresholdMb: deliveredNas.largeFileThresholdMb ?? existingNas.largeFileThresholdMb,
       });
     }
 

@@ -888,11 +888,24 @@ export const daemonApi = {
     ),
   createComputeMemberInvite: (
     id: string,
-    input: { userId: string; label?: string; rotate?: boolean; preferDirectOnly?: boolean; includeNas?: boolean },
+    input: {
+      userId: string;
+      label?: string;
+      rotate?: boolean;
+      preferDirectOnly?: boolean;
+      includeNas?: boolean;
+      claimTtlMinutes?: number;
+      accessTtlDays?: number | null;
+    },
   ) =>
     apiFetch<{ invite: ComputeInviteResult }>(
       `/api/compute/nodes/${encodeURIComponent(id)}/users/invite`,
       { method: 'POST', body: JSON.stringify(input) },
+    ),
+  extendComputeNodeUser: (id: string, userId: string, accessTtlDays: number | null) =>
+    apiFetch<{ ok: boolean; user?: ComputeMemberRecord }>(
+      `/api/compute/nodes/${encodeURIComponent(id)}/users/${encodeURIComponent(userId)}/extend`,
+      { method: 'POST', body: JSON.stringify({ accessTtlDays }) },
     ),
   revokeComputeNodeUser: (id: string, userId: string) =>
     apiFetch<{ ok: boolean; revokedUserId: string }>(
