@@ -1641,8 +1641,11 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         return sendJson(res, 200, { prefs });
       }
       if (method === 'POST' && pathname === '/api/compute/colab/install-cli') {
-        const result = await computeManager.colab.installCli();
-        return sendJson(res, result.ok ? 200 : 500, { result });
+        const progress = computeManager.colab.startInstallCli();
+        return sendJson(res, 202, { progress });
+      }
+      if (method === 'GET' && pathname === '/api/compute/colab/install-cli/status') {
+        return sendJson(res, 200, { progress: computeManager.colab.getInstallCliProgress() });
       }
       if (method === 'POST' && pathname === '/api/compute/colab/login/start') {
         const result = await computeManager.colab.startLogin();

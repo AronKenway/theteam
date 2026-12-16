@@ -6,7 +6,7 @@ import type {
   ArtifactItem,
   AttachmentItem,
   BlindProposalInput,
-  ColabCliInstallResult,
+  ColabCliInstallProgress,
   ColabComputePreferences,
   ColabLoginStartResult,
   ColabLoginSubmitResult,
@@ -1021,10 +1021,12 @@ export const daemonApi = {
       body: JSON.stringify(patch),
     }),
   installColabCli: () =>
-    apiFetch<{ result: ColabCliInstallResult }>('/api/compute/colab/install-cli', {
+    apiFetch<{ progress: ColabCliInstallProgress }>('/api/compute/colab/install-cli', {
       method: 'POST',
       body: JSON.stringify({}),
     }),
+  getColabCliInstallStatus: () =>
+    apiFetch<{ progress: ColabCliInstallProgress }>('/api/compute/colab/install-cli/status'),
   startColabLogin: () =>
     apiFetch<{ result: ColabLoginStartResult }>('/api/compute/colab/login/start', {
       method: 'POST',

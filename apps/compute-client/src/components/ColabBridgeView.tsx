@@ -22,6 +22,7 @@ import {
 import {
   COLAB_COMPUTE_NODE_ID,
   type ColabAccelerator,
+  type ColabCliInstallProgress,
   type ColabComputePreferences,
   type ColabStatusSnapshot,
   type ComputeJobRecord,
@@ -63,8 +64,10 @@ export const ColabBridgeView: React.FC<ColabBridgeViewProps> = ({
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
-  const [installingCli, setInstallingCli] = useState(false);
-  const [installLogs, setInstallLogs] = useState('');
+  const [installProgress, setInstallProgress] = useState<ColabCliInstallProgress | null>(null);
+  const [startingInstall, setStartingInstall] = useState(false);
+  const installLogBoxRef = useRef<HTMLPreElement>(null);
+  const installingCli = startingInstall || installProgress?.state === 'running';
   const [startingLogin, setStartingLogin] = useState(false);
   const [loginSession, setLoginSession] = useState<{ loginId: string; authUrl: string } | null>(null);
   const [authCodeInput, setAuthCodeInput] = useState('');
@@ -131,7 +134,65 @@ export const ColabBridgeView: React.FC<ColabBridgeViewProps> = ({
   useEffect(() => {
     void loadStatus(false);
     void refreshJobs();
+    void computeApi
+      .getColabCliInstallStatus()
+      .then(({ progress }) => {
+        if (progress.state === 'running') {
+          setInstallProgress(progress);
+        }
+      })
+      .catch(() => {});
   }, [loadStatus, refreshJobs]);
+
+  useEffect(() => {
+    if (installProgress?.state !== 'running') return;
+    let cancelled = false;
+    let consecutiveErrors = 0;
+
+    const poll = async () => {
+      try {
+        const { progress } = await computeApi.getColabCliInstallStatus();
+        if (cancelled) return;
+        consecutiveErrors = 0;
+        setInstallProgress(progress);
+        window.setTimeout(() => {
+          if (installLogBoxRef.current) {
+            installLogBoxRef.current.scrollTop = installLogBoxRef.current.scrollHeight;
+          }
+        }, 20);
+        if (progress.state === 'done') {
+          setNotice({
+            ok: true,
+            text: progress.result?.message || 'Google Colab CLI 安装成功。',
+          });
+          void loadStatus(true);
+        } else if (progress.state === 'error') {
+          setNotice({
+            ok: false,
+            text: progress.result?.message || '安装 Google Colab CLI 失败，请查看下方日志排查网络或代理。',
+          });
+        }
+      } catch (err) {
+        if (cancelled) return;
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= 5) {
+          setInstallProgress((prev) =>
+            prev ? { ...prev, state: 'error', stage: '与本地算力桥服务连接中断' } : null,
+          );
+          setNotice({
+            ok: false,
+            text: `查询安装进度失败：${err instanceof Error ? err.message : String(err)}`,
+          });
+        }
+      }
+    };
+
+    const timer = window.setInterval(() => void poll(), 900);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [installProgress?.state, loadStatus]);
 
   useEffect(() => {
     if (!cleanupMenuOpen) return;
@@ -202,18 +263,21 @@ export const ColabBridgeView: React.FC<ColabBridgeViewProps> = ({
 
   const handleInstallCli = async () => {
     if (installingCli) return;
-    setInstallingCli(true);
+    setStartingInstall(true);
     setNotice(null);
-    setInstallLogs('');
     try {
-      const { result } = await computeApi.installColabCli();
-      setInstallLogs(result.logs || '');
-      setNotice({ ok: result.ok, text: result.message });
-      if (result.ok) await loadStatus(true);
+      const { progress } = await computeApi.installColabCli();
+      setInstallProgress(progress);
+      if (progress.state === 'done') {
+        setNotice({ ok: true, text: progress.result?.message || 'Google Colab CLI 安装成功。' });
+        await loadStatus(true);
+      } else if (progress.state === 'error') {
+        setNotice({ ok: false, text: progress.result?.message || '安装 Google Colab CLI 失败。' });
+      }
     } catch (err) {
       setNotice({ ok: false, text: err instanceof Error ? err.message : String(err) });
     } finally {
-      setInstallingCli(false);
+      setStartingInstall(false);
     }
   };
 
@@ -517,12 +581,21 @@ export const ColabBridgeView: React.FC<ColabBridgeViewProps> = ({
                   className="inline-flex items-center gap-1.5 rounded-md border border-[var(--tm-border-strong)] bg-[var(--tm-surface)] px-3 py-1.5 text-xs font-medium text-[var(--tm-text)] hover:bg-[var(--tm-hover)] disabled:opacity-50"
                 >
                   {installingCli ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
-                  <span>{status?.cliInstalled ? '升级 CLI' : '一键安装 Colab CLI'}</span>
+                  <span>{installingCli ? '正在安装...' : status?.cliInstalled ? '升级 CLI' : '一键安装 Colab CLI'}</span>
                 </button>
               </div>
-              {installLogs && (
-                <pre className="mt-2.5 max-h-28 overflow-auto rounded-md border border-[var(--tm-border)] bg-[var(--tm-surface)] p-2 font-mono text-[10.5px] text-[var(--tm-text-secondary)]">
-                  {installLogs}
+              {installProgress?.state === 'running' && (
+                <div className="mt-2.5 flex items-center gap-2 rounded-md border border-[var(--tm-accent)]/35 bg-[var(--tm-accent)]/10 px-2.5 py-1.5 text-[11px] text-[var(--tm-accent)]">
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                  <span>{installProgress.stage || '正在后台安装 Google Colab CLI...'}</span>
+                </div>
+              )}
+              {installProgress?.logs && (
+                <pre
+                  ref={installLogBoxRef}
+                  className="mt-2.5 max-h-36 overflow-auto whitespace-pre-wrap rounded-md border border-[var(--tm-border)] bg-[var(--tm-surface)] p-2 font-mono text-[10.5px] text-[var(--tm-text-secondary)]"
+                >
+                  {installProgress.logs}
                 </pre>
               )}
             </div>

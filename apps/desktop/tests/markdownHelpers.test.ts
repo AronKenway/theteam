@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildInteractiveWidgetSrcDoc,
+  detectWidgetSurfaceTheme,
   isInteractiveHtmlBlock,
   normalizeMathDelimiters,
   resolveMarkdownImageSrc,
@@ -72,6 +73,42 @@ describe('markdownHelpers', () => {
     );
     expect(fullDoc).toContain('theteam-widget-height');
     expect(fullDoc).toContain("connect-src 'none'");
+    expect(fullDoc).toContain('id="theteam-widget-theme"');
+    expect(fullDoc).toContain('background-color: #ffffff');
     expect(fullDoc).toContain('<canvas></canvas>');
+  });
+
+  it('auto-selects legible light canvas for dark-ink widgets even in dark mode, while keeping adaptive & dark widgets dark', () => {
+    // 1. Dark-ink Canvas/HTML chart without explicit body background (exact customer screenshot bug!)
+    const darkInkChart = `<!DOCTYPE html><html><head><style>body { font-family: sans-serif; color: #222; }</style></head><body><canvas id="c"></canvas><script>ctx.fillStyle = '#333';</script></body></html>`;
+    expect(detectWidgetSurfaceTheme('html-widget', darkInkChart, true)).toBe('light');
+    const rendered = buildInteractiveWidgetSrcDoc('html-widget', darkInkChart, 'w-chart', true);
+    expect(rendered).toContain('data-theme="light"');
+    expect(rendered).toContain('background-color: #ffffff');
+
+    // 2. Fragment with hardcoded dark ink in dark mode -> auto switches to light paper
+    const darkInkFrag = `<div style="color:#1e293b"><canvas id="c"></canvas><script>ctx.strokeStyle='#111';</script></div>`;
+    expect(detectWidgetSurfaceTheme('html-widget', darkInkFrag, true)).toBe('light');
+
+    // 3. Explicit dark dashboard stays dark even in light app mode
+    const darkDash = `<!DOCTYPE html><html><head><style>body { background: #0f172a; color: #e2e8f0; }</style></head><body>Hi</body></html>`;
+    expect(detectWidgetSurfaceTheme('html-widget', darkDash, false)).toBe('dark');
+
+    // 4. Theme-adaptive widget using var(--tt-*) follows host theme (dark or light)
+    const adaptive = `<div style="background:var(--tt-surface);color:var(--tt-text)"><button>Go</button></div>`;
+    expect(detectWidgetSurfaceTheme('html-widget', adaptive, true)).toBe('dark');
+    expect(detectWidgetSurfaceTheme('html-widget', adaptive, false)).toBe('light');
+
+    // 5. Standalone SVG defaults to light (SVG black ink) unless using currentColor
+    expect(detectWidgetSurfaceTheme('svg', '<svg><text x="10" y="20">Hi</text></svg>', true)).toBe('light');
+    expect(detectWidgetSurfaceTheme('svg', '<svg><path stroke="currentColor" d="M0 0L10 10"/></svg>', true)).toBe('dark');
+
+    // 6. Manual user override always wins
+    const forcedDark = buildInteractiveWidgetSrcDoc('html-widget', darkInkChart, 'w-ov', true, {
+      prismTheme: 'warm-dark',
+      surfaceOverride: 'dark',
+    });
+    expect(forcedDark).toContain('data-theme="dark"');
+    expect(forcedDark).toContain('background-color: #171614');
   });
 });

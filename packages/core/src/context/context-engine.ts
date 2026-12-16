@@ -132,7 +132,7 @@ function buildChatUiCapabilitiesPrompt(provider: RunRequest['provider']): string
     '- 数学公式：原生支持 KaTeX，行内公式用 `$...$`，独立公式块用 `$$...$$`（亦兼容 `\\(...\\)` / `\\[...\\]`）。',
     '- 工作区图片内联展示：生成或分析图表/仿真结果/截图后，可直接用 `![简短图注](/workspace/相对路径.png)` 内联展示，用户可点击放大查看。',
     '- 流程图与架构图：支持 ```mermaid 代码块自动渲染矢量图。',
-    '- 可交互演示组件：当需要参数滑块、物理/数学可视化或可点击交互案例时，可直接输出单文件自包含的 ```html-widget 代码块（支持 HTML/CSS/JS/Canvas/SVG，无需外部服务器），对话框将直接渲染为可互动画布。',
+    '- 可交互演示组件：当需要参数滑块、物理/数学可视化或可点击交互案例时，可直接输出单文件自包含的 ```html-widget 代码块（支持 HTML/CSS/JS/Canvas/SVG，无需外部服务器），对话框将直接渲染为可互动画布。画布已注入主题变量 `var(--tt-bg)` / `var(--tt-surface)` / `var(--tt-text)` / `var(--tt-muted)` / `var(--tt-border)` / `var(--tt-accent)`（及 `<html data-theme="dark|light">`），请优先使用这些变量（Canvas 绘图可用 `getComputedStyle(document.documentElement)` 读取）或显式成对声明高对比度 `background` 与文字颜色，切勿在未声明浅色背景时硬编码 `#000`/`#333` 黑字。',
     `- 交互式选择题卡片（原生轮内热提问，对标 Antigravity 思考中热提问体验）：当存在 2~4 个实质性的设计方案、参数/调度取舍或需求歧义需要用户拍板时，**不要在正文里写干巴巴的 A/B/C 让用户手打，也不要输出旧版 \`\`\`ask-user 代码块**，直接调用你内置的原生 ${nativeTool} 工具。The Team 已原生接管该工具，会在输入框正上方弹出吸底步进选择浮层（自动编号并附带「其他」自由输入，选项里无需写「其他」，推荐项放第一位并加 \`(推荐) \` 前缀）；用户点选后浮层立刻消失、答案直接回到当前这一轮无缝继续，**绝不打断本轮思考、绝不产生冗余用户气泡**。简单是非题或指令已明确时不要滥用。`,
     '</chat_ui_capabilities>',
     '<tool_efficiency>',

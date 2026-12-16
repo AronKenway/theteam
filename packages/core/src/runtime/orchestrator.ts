@@ -3266,7 +3266,11 @@ export class HarnessOrchestrator extends EventEmitter {
     if (event.type === 'quota.updated') {
       this.store.saveProviderQuota(event.quota);
     }
-    this.store.appendRunEvent(event);
+    // High-frequency streaming token deltas are broadcast live over WS and finalized into runs.final_text;
+    // skipping per-token SQLite inserts prevents 300k+ row DB bloat and keeps daemon I/O snappy.
+    if (event.type !== 'text.delta' && event.type !== 'thinking.delta') {
+      this.store.appendRunEvent(event);
+    }
     this.emit('event', event);
   }
 
@@ -4437,6 +4441,7 @@ export class HarnessOrchestrator extends EventEmitter {
     let rememberedRoute: 'remote' | 'local' | null = dispatchChain?.computeDecision?.route ?? null;
     let rememberedNotifyMode: ComputeWatchNotifyMode =
       dispatchChain?.computeDecision?.notifyMode ?? localPrefs.defaultNotifyMode;
+    let rememberedLocalLongNotifyMode: ComputeWatchNotifyMode | null = null;
     let routingGate: Promise<void> = Promise.resolve();
     const remoteSubdir = computeWorkspaceSubdir(workspace.id, workspace.name);
     const HIGH_RISK_LOCAL_COMPUTE_RE =
@@ -4532,6 +4537,7 @@ export class HarnessOrchestrator extends EventEmitter {
         const explicitLocal = req.nodeId === 'local';
         const explicitColab =
           req.nodeId === COLAB_COMPUTE_NODE_ID || req.nodeId?.trim().toLowerCase() === 'colab';
+        const explicitRemoteNode = Boolean(req.nodeId && !explicitLocal && !explicitColab);
         const targetNode = explicitLocal
           ? null
           : this.resolveTargetComputeNode(req.nodeId, request.preferredComputeNodeId);
@@ -4562,6 +4568,28 @@ export class HarnessOrchestrator extends EventEmitter {
             ? { route: rememberedRoute, notifyMode: rememberedNotifyMode }
             : dispatchChain?.computeDecision ?? null;
 
+        // Match remembered route safely: an earlier 'remote' choice MUST NEVER override an explicit
+        // nodeId="local" call (where targetNode is null), nor apply when no remote node is available.
+        const getApplicableDecision = (): { route: 'remote' | 'local'; notifyMode: ComputeWatchNotifyMode } | null => {
+          if (isColabTarget) return null;
+          if (explicitLocal) {
+            if (rememberedLocalLongNotifyMode) {
+              return { route: 'local', notifyMode: rememberedLocalLongNotifyMode };
+            }
+            const rem = getRemembered();
+            return rem && rem.route === 'local' ? rem : null;
+          }
+          const rem = getRemembered();
+          if (!rem) return null;
+          if (rem.route === 'remote' && (!hasRemoteOption || !targetNode)) {
+            return null;
+          }
+          if (explicitRemoteNode && rem.route === 'local') {
+            return null;
+          }
+          return rem;
+        };
+
         // Hard safety guardrail: destructive disk-wipe commands ALWAYS require manual approval (never auto-confirm).
         if (HIGH_RISK_LOCAL_COMPUTE_RE.test(cmd)) {
           const safetyDecision = await this.approvals.request(
@@ -4581,7 +4609,7 @@ export class HarnessOrchestrator extends EventEmitter {
           }
         }
 
-        const existingDecision = isColabTarget ? null : getRemembered();
+        const existingDecision = getApplicableDecision();
         const isQuietShortLocal =
           !explicitColab &&
           !isLongTask &&
@@ -4615,7 +4643,7 @@ export class HarnessOrchestrator extends EventEmitter {
           });
           await waitPrev;
           try {
-            const afterWait = isColabTarget ? null : getRemembered();
+            const afterWait = getApplicableDecision();
             if (afterWait) {
               route = afterWait.route;
               notifyMode = afterWait.notifyMode;
@@ -4752,10 +4780,15 @@ export class HarnessOrchestrator extends EventEmitter {
                     ? 'wake-ai'
                     : 'notify';
                 if (decision === 'compute-local-run' || decision === 'compute-local-wake-run') {
-                  rememberedRoute = 'local';
-                  rememberedNotifyMode = notifyMode;
-                  if (dispatchChain) {
-                    dispatchChain.computeDecision = { route: 'local', notifyMode };
+                  if (explicitLocal) {
+                    // Remember approval for subsequent >=30m explicit-local calls without clobbering a remote choice
+                    rememberedLocalLongNotifyMode = notifyMode;
+                  } else {
+                    rememberedRoute = 'local';
+                    rememberedNotifyMode = notifyMode;
+                    if (dispatchChain) {
+                      dispatchChain.computeDecision = { route: 'local', notifyMode };
+                    }
                   }
                 }
                 route = 'local';
@@ -4776,7 +4809,7 @@ export class HarnessOrchestrator extends EventEmitter {
                     dispatchChain.computeDecision = { route: 'remote', notifyMode };
                   }
                 }
-                route = 'remote';
+                route = targetNode ? 'remote' : 'local';
                 silentWatch = false;
               }
             }
@@ -4786,6 +4819,9 @@ export class HarnessOrchestrator extends EventEmitter {
         }
 
         // Unified detached background execution for BOTH local and remote/Colab compute nodes!
+        if (route === 'remote' && !targetNode) {
+          route = 'local';
+        }
         const execNodeId = route === 'local' ? 'local' : targetNode!.id;
         const execNodeName = route === 'local' ? '本机设备' : targetNode!.name;
         const execIsColab = execNodeId === COLAB_COMPUTE_NODE_ID;

@@ -72,6 +72,7 @@ import { ImageLightbox } from './ImageLightbox';
 import { ArtifactContextMenu, type ArtifactMenuState } from './ArtifactContextMenu';
 import { ComputeRoutingApprovalCard } from './ComputeRoutingApprovalCard';
 import { ContextVialPopover } from './ContextVialPopover';
+import { ConversationTurnRail } from './ConversationTurnRail';
 import { LiveWorkProcess } from './LiveWorkProcess';
 import { AgentAvatar, GROUP_MEMBERS, type MemberConfig } from './MemberAvatars';
 import { ModelPickerPopover } from './ModelPickerPopover';
@@ -650,7 +651,7 @@ const RunBubbleRow = memo(function RunBubbleRow({
   };
 
   return (
-    <div className="prism-turn-row space-y-4">
+    <div data-turn-run-id={run.record.id} className="prism-turn-row space-y-4">
       {systemBanner ? (
         <div className="flex flex-col items-center gap-1.5 py-1">
           <div className="inline-flex flex-wrap items-center justify-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-card)]/90 px-3 py-1 text-[11px] text-[var(--text-secondary)]">
@@ -2171,11 +2172,24 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       <AmbientAuraCanvas theme={theme} isBusy={isStreaming} enabled={showAura} />
 
       {/* WeChat-Style Multi-Model Group Chat Stream (Dynamically Paginated for Low Memory) */}
-      <div
-        ref={scrollContainerRef}
-        className="relative z-10 flex-1 overflow-y-auto overflow-x-hidden px-2.5 py-4 sm:px-5 sm:py-6 lg:px-8 xl:px-10"
-      >
-        <div className="mx-auto w-full max-w-[78rem] space-y-5">
+      <div className="relative z-10 min-h-0 flex-1 overflow-hidden">
+        {!isCompactViewport && visibleRuns.length > 0 && (
+          <ConversationTurnRail
+            taskKey={draftKey}
+            visibleRuns={visibleRuns}
+            runBubbleMeta={runBubbleMeta}
+            scrollContainerRef={scrollContainerRef}
+            hasMoreRuns={hasMoreRuns}
+            loadingMoreRuns={loadingMoreRuns}
+            remainingEarlierCount={remainingEarlierCount}
+            onLoadEarlierRuns={triggerLoadEarlier}
+          />
+        )}
+        <div
+          ref={scrollContainerRef}
+          className="h-full overflow-y-auto overflow-x-hidden px-2.5 py-4 sm:py-6 sm:pl-9 sm:pr-5 lg:pl-11 lg:pr-8 xl:px-12"
+        >
+          <div className="mx-auto w-full max-w-[78rem] space-y-5">
           {runs.length === 0 ? (
             researchNodePreview ? (
               <div className="prism-card mx-auto mt-6 max-w-4xl rounded-2xl p-5">
@@ -2314,6 +2328,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             </>
           )}
           <div ref={bottomRef} />
+          </div>
         </div>
       </div>
 

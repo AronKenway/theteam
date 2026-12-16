@@ -2296,9 +2296,11 @@ export class ComputeManager {
     const colabPrefs = this.colab.getPreferences();
     let colabEnabledOnline = false;
     if (params.policy !== 'local-only' && colabPrefs.enabled) {
-      const colabMetrics =
-        this.metricsCache.get(COLAB_COMPUTE_NODE_ID)?.metrics ??
-        (await this.getNodeMetrics(COLAB_COMPUTE_NODE_ID).catch(() => null));
+      // NEVER block chat turns waiting 8s for a cold Colab CLI probe — use cached telemetry and warm in background!
+      const colabMetrics = this.metricsCache.get(COLAB_COMPUTE_NODE_ID)?.metrics ?? null;
+      if (!colabMetrics) {
+        void this.getNodeMetrics(COLAB_COMPUTE_NODE_ID).catch(() => {});
+      }
       const isPref = params.preferredNodeId === COLAB_COMPUTE_NODE_ID;
       const tag = isPref ? ' [preferred]' : '';
       if (colabMetrics?.online) {
@@ -2314,9 +2316,14 @@ export class ComputeManager {
         remoteLines.push(
           `- nodeId="colab" name="Google Colab 云端 GPU"${tag} (linux cloud, ONLINE): default=${colabPrefs.defaultAccelerator}${colabPrefs.highMem ? ' high-mem' : ''}, balance=${balStr}${rateStr}, activeSessions=${colabMetrics.colab?.sessions.length ?? 0}, runtimes: Python/CUDA/Shell (NO commercial MATLAB; VM auto-stops on completion; ALWAYS requires manual user confirmation card)`,
         );
+      } else if (!colabMetrics) {
+        colabEnabledOnline = true;
+        remoteLines.push(
+          `- nodeId="colab" name="Google Colab 云端 GPU"${tag} (linux cloud, enabled — default=${colabPrefs.defaultAccelerator}${colabPrefs.highMem ? ' high-mem' : ''}, runtimes: Python/CUDA/Shell, NO commercial MATLAB; call compute_status to inspect live CCU balance; ALWAYS requires manual user confirmation card)`,
+        );
       } else {
         remoteLines.push(
-          `- nodeId="colab" name="Google Colab 云端 GPU"${tag} (linux cloud, status=${colabMetrics?.error || 'not signed in'})`,
+          `- nodeId="colab" name="Google Colab 云端 GPU"${tag} (linux cloud, status=${colabMetrics.error || 'not signed in'})`,
         );
       }
     }

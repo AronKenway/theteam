@@ -8,6 +8,7 @@ import zlib from 'node:zlib';
 import {
   COLAB_COMPUTE_NODE_ID,
   type ColabAccelerator,
+  type ColabCliInstallProgress,
   type ColabCliInstallResult,
   type ColabComputePreferences,
   type ColabLoginStartResult,
@@ -197,6 +198,22 @@ export function resolveColabBinaryPath(customPath?: string): string | null {
       path.join(localAppData, 'uv', 'tools', 'google-colab-cli', 'Scripts', 'colab.exe'),
       path.join(home, '.cargo', 'bin', 'colab.exe'),
     );
+    // Also discover pip `--user` / standard Python 3.12+ Scripts directories on Windows
+    for (const pyRoot of [
+      path.join(appData, 'Python'),
+      path.join(localAppData, 'Programs', 'Python'),
+    ]) {
+      try {
+        if (!fs.existsSync(pyRoot)) continue;
+        for (const ent of fs.readdirSync(pyRoot, { withFileTypes: true })) {
+          if (ent.isDirectory() && /^Python3\d+/i.test(ent.name)) {
+            candidates.push(path.join(pyRoot, ent.name, 'Scripts', 'colab.exe'));
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
   } else {
     candidates.push(
       path.join(home, '.local', 'bin', 'colab'),
@@ -246,57 +263,138 @@ function resolveUvBinary(): string | null {
   return null;
 }
 
-function resolvePythonBinary(): string | null {
+function listPythonBinaryCandidates(): string[] {
   const isWin = process.platform === 'win32';
+  const home = os.homedir();
+  const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
   const pathEnv = process.env.PATH || process.env.Path || '';
   const sep = isWin ? ';' : ':';
   const dirs = pathEnv.split(sep).map((d) => d.trim().replace(/^"|"$/g, '')).filter(Boolean);
-  const pyCandidates = [
+  const pyCandidates: string[] = [
     ...dirs.map((d) => path.join(d, isWin ? 'python.exe' : 'python3')),
-    ...(isWin ? [] : ['/usr/bin/python3', '/usr/local/bin/python3']),
   ];
+  if (isWin) {
+    for (const ver of ['Python314', 'Python313', 'Python312']) {
+      pyCandidates.push(
+        path.join(localAppData, 'Programs', 'Python', ver, 'python.exe'),
+        path.join('C:\\', ver, 'python.exe'),
+        path.join('C:\\Program Files', ver, 'python.exe'),
+      );
+    }
+    pyCandidates.push(
+      path.join(home, 'anaconda3', 'python.exe'),
+      path.join(home, 'miniconda3', 'python.exe'),
+    );
+  } else {
+    pyCandidates.push('/usr/bin/python3', '/usr/local/bin/python3');
+  }
+  const seen = new Set<string>();
+  const existing: string[] = [];
   for (const c of pyCandidates) {
+    const key = isWin ? c.toLowerCase() : c;
+    if (seen.has(key)) continue;
+    seen.add(key);
     try {
-      if (fs.existsSync(c) && fs.statSync(c).isFile()) return c;
+      if (fs.existsSync(c) && fs.statSync(c).isFile()) existing.push(c);
     } catch {
       // ignore
+    }
+  }
+  return existing;
+}
+
+async function resolvePython312Binary(): Promise<string | null> {
+  for (const py of listPythonBinaryCandidates()) {
+    try {
+      const { stdout } = await execFileAsync(
+        py,
+        ['-c', 'import sys; print("OK" if sys.version_info >= (3, 12) else "OLD")'],
+        { timeout: 5_000, windowsHide: true },
+      );
+      if (stdout.trim() === 'OK') return py;
+    } catch {
+      // try next candidate
     }
   }
   return null;
 }
 
-async function bootstrapUvBinary(): Promise<{ uvBin: string | null; logs: string }> {
-  const logs: string[] = [];
-  if (process.platform === 'win32') {
-    // 1. Official Astral PowerShell installer (zero admin rights, respects Windows proxy, no WSL needed)
-    try {
-      const { stdout, stderr } = await execFileAsync(
-        'powershell.exe',
-        [
-          '-NoProfile',
-          '-ExecutionPolicy',
-          'Bypass',
-          '-Command',
-          'irm https://astral.sh/uv/install.ps1 | iex',
-        ],
-        {
-          env: buildColabEnv(),
-          timeout: 120_000,
-          maxBuffer: 4 * 1024 * 1024,
-          windowsHide: true,
-        },
-      );
-      logs.push('[uv-bootstrap:ps1]', stdout || '', stderr || '');
-    } catch (err) {
-      const e = err as { stdout?: string; stderr?: string; message?: string };
-      logs.push('[uv-bootstrap:ps1:err]', e.stdout || '', e.stderr || '', e.message || '');
-    }
-    const afterPs1 = resolveUvBinary();
-    if (afterPs1) return { uvBin: afterPs1, logs: logs.join('\n').trim() };
+function runStreamingProcess(
+  command: string,
+  args: string[],
+  opts: {
+    env: NodeJS.ProcessEnv;
+    timeoutMs: number;
+    onChunk: (text: string) => void;
+    tag: string;
+  },
+): Promise<{ exitCode: number; timedOut: boolean }> {
+  return new Promise((resolve) => {
+    const child = spawn(command, args, {
+      env: opts.env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let done = false;
+    let timedOut = false;
+    const finish = (exitCode: number) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve({ exitCode, timedOut });
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      opts.onChunk(`\n[${opts.tag}] 超时 (${Math.round(opts.timeoutMs / 1000)}s)，正在中止该步骤...\n`);
+      killProcessTree(child, `colab:${opts.tag}:timeout`);
+      finish(124);
+    }, opts.timeoutMs);
+    const onData = (text: string) => {
+      const s = stripAnsi(text);
+      if (s) opts.onChunk(s);
+    };
+    child.stdout?.setEncoding('utf8');
+    child.stderr?.setEncoding('utf8');
+    child.stdout?.on('data', onData);
+    child.stderr?.on('data', onData);
+    child.on('error', (err) => {
+      opts.onChunk(`\n[${opts.tag}] 启动失败: ${err.message}\n`);
+      finish(1);
+    });
+    child.on('close', (code) => finish(code ?? 1));
+  });
+}
 
-    // 2. Winget fallback on Windows 10/11
-    try {
-      const { stdout, stderr } = await execFileAsync(
+async function bootstrapUvBinary(onChunk?: (text: string) => void): Promise<{ uvBin: string | null; logs: string }> {
+  const logs: string[] = [];
+  const push = (s: string) => {
+    logs.push(s);
+    onChunk?.(s);
+  };
+  if (process.platform === 'win32') {
+    push('[1/2] 正在通过 Astral 官方脚本安装 uv（免管理员权限，支持系统代理）...\n');
+    const ps1 = await runStreamingProcess(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-Command',
+        '[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; irm -TimeoutSec 45 https://astral.sh/uv/install.ps1 | iex',
+      ],
+      {
+        env: buildColabEnv(),
+        timeoutMs: 75_000,
+        onChunk: push,
+        tag: 'uv-ps1',
+      },
+    );
+    const afterPs1 = resolveUvBinary();
+    if (afterPs1) return { uvBin: afterPs1, logs: logs.join('').trim() };
+
+    if (ps1.exitCode !== 0) {
+      push('\n[1/2] 官方脚本未成功，正在尝试通过 winget 安装 astral-sh.uv...\n');
+      await runStreamingProcess(
         'winget.exe',
         [
           'install',
@@ -308,36 +406,23 @@ async function bootstrapUvBinary(): Promise<{ uvBin: string | null; logs: string
         ],
         {
           env: buildColabEnv(),
-          timeout: 120_000,
-          maxBuffer: 4 * 1024 * 1024,
-          windowsHide: true,
+          timeoutMs: 75_000,
+          onChunk: push,
+          tag: 'uv-winget',
         },
       );
-      logs.push('[uv-bootstrap:winget]', stdout || '', stderr || '');
-    } catch (err) {
-      const e = err as { stdout?: string; stderr?: string; message?: string };
-      logs.push('[uv-bootstrap:winget:err]', e.stdout || '', e.stderr || '', e.message || '');
     }
-    return { uvBin: resolveUvBinary(), logs: logs.join('\n').trim() };
+    return { uvBin: resolveUvBinary(), logs: logs.join('').trim() };
   }
 
-  // macOS / Linux official Astral shell installer
-  try {
-    const { stdout, stderr } = await execFileAsync(
-      '/bin/sh',
-      ['-c', 'curl -LsSf https://astral.sh/uv/install.sh | sh'],
-      {
-        env: buildColabEnv(),
-        timeout: 120_000,
-        maxBuffer: 4 * 1024 * 1024,
-      },
-    );
-    logs.push('[uv-bootstrap:sh]', stdout || '', stderr || '');
-  } catch (err) {
-    const e = err as { stdout?: string; stderr?: string; message?: string };
-    logs.push('[uv-bootstrap:sh:err]', e.stdout || '', e.stderr || '', e.message || '');
-  }
-  return { uvBin: resolveUvBinary(), logs: logs.join('\n').trim() };
+  push('[1/2] 正在通过 Astral 官方脚本安装 uv...\n');
+  await runStreamingProcess('/bin/sh', ['-c', 'curl -LsSf https://astral.sh/uv/install.sh | sh'], {
+    env: buildColabEnv(),
+    timeoutMs: 75_000,
+    onChunk: push,
+    tag: 'uv-sh',
+  });
+  return { uvBin: resolveUvBinary(), logs: logs.join('').trim() };
 }
 
 function buildColabEnv(binPath?: string | null): NodeJS.ProcessEnv {
@@ -538,10 +623,14 @@ export interface ColabDriverOptions {
 
 export class ColabComputeDriver {
   private readonly jobsRoot: string;
-  private readonly activeProcs = new Map<string, { child: ChildProcess; sessionName: string }>();
+  private readonly activeProcs = new Map<string, { child: ChildProcess; sessionName: string; keepSession: boolean }>();
   private readonly jobExitListeners = new Set<(jobId: string) => void>();
   private pendingLogin: PendingLoginSession | null = null;
   private cachedStatus: { ts: number; snapshot: ColabStatusSnapshot } | null = null;
+  private inFlightStatus: Promise<ColabStatusSnapshot> | null = null;
+  private cachedCliVersion: { bin: string; version: string | null } | null = null;
+  private installProgress: ColabCliInstallProgress = { state: 'idle', stage: '', logs: '' };
+  private installPromise: Promise<ColabCliInstallResult> | null = null;
 
   constructor(
     private readonly store: HarnessStore,
@@ -574,6 +663,7 @@ export class ColabComputeDriver {
   }
 
   private reconcileStaleJobsOnStartup(): void {
+    const orphanSessions: Array<{ sessionName: string; logFile: string }> = [];
     try {
       const dirs = fs.readdirSync(this.jobsRoot, { withFileTypes: true });
       for (const d of dirs) {
@@ -587,10 +677,13 @@ export class ColabComputeDriver {
             meta.exitCode = -1;
             meta.finishedAt = meta.finishedAt || new Date().toISOString();
             fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2), 'utf8');
+            if (meta.colabSessionName && !meta.keepSession) {
+              orphanSessions.push({ sessionName: meta.colabSessionName, logFile: meta.logFile });
+            }
             try {
               fs.appendFileSync(
                 meta.logFile,
-                `\n[Colab] 应用重启，已将前序未完成作业标记为终止（会话 ${meta.colabSessionName || ''} 如仍在云端运行，可在 Colab 面板点击「停止全部会话」）。\n`,
+                `\n[Colab] 应用重启，已将前序未完成作业标记为终止${meta.colabSessionName && !meta.keepSession ? `，正在后台自动补停云端会话 ${meta.colabSessionName} 防止空耗额度...` : ''}\n`,
                 'utf8',
               );
             } catch {
@@ -603,6 +696,25 @@ export class ColabComputeDriver {
       }
     } catch {
       // ignore
+    }
+
+    if (orphanSessions.length > 0) {
+      const bin = this.getColabBin();
+      if (bin) {
+        for (const item of orphanSessions) {
+          void this.runColabSync(bin, ['stop', '-s', item.sessionName], 20_000)
+            .then((res) => {
+              this.appendLog(
+                item.logFile,
+                res.exitCode === 0
+                  ? `[Colab] 重启自检已成功补停孤儿会话 ${item.sessionName}，已停止计费。\n`
+                  : `[Colab] 重启自检补停会话 ${item.sessionName} 完成（如已自动释放则无需处理）。\n`,
+              );
+              this.cachedStatus = null;
+            })
+            .catch(() => {});
+        }
+      }
     }
   }
 
@@ -654,7 +766,53 @@ export class ColabComputeDriver {
     });
   }
 
+  getInstallCliProgress(): ColabCliInstallProgress {
+    return { ...this.installProgress };
+  }
+
+  startInstallCli(): ColabCliInstallProgress {
+    if (this.installProgress.state === 'running' && this.installPromise) {
+      return this.getInstallCliProgress();
+    }
+    this.installProgress = {
+      state: 'running',
+      stage: '正在检测本机 uv / Python 环境...',
+      logs: '',
+      startedAt: new Date().toISOString(),
+    };
+    this.installPromise = this.runInstallCliTask().finally(() => {
+      this.installPromise = null;
+    });
+    return this.getInstallCliProgress();
+  }
+
   async installCli(): Promise<ColabCliInstallResult> {
+    if (this.installPromise) {
+      return this.installPromise;
+    }
+    this.startInstallCli();
+    return this.installPromise!;
+  }
+
+  private appendInstallLog(chunk: string): void {
+    if (!chunk) return;
+    const next = this.installProgress.logs + chunk;
+    this.installProgress.logs = next.length > 10_000 ? next.slice(-10_000) : next;
+  }
+
+  private async runInstallCliTask(): Promise<ColabCliInstallResult> {
+    const finish = (result: ColabCliInstallResult): ColabCliInstallResult => {
+      this.installProgress = {
+        state: result.ok ? 'done' : 'error',
+        stage: result.ok ? '安装完成' : '安装未完成',
+        logs: this.installProgress.logs || result.logs,
+        result,
+        startedAt: this.installProgress.startedAt,
+        finishedAt: new Date().toISOString(),
+      };
+      return result;
+    };
+
     const existingBin = this.getColabBin();
     let beforeVersion: string | null = null;
     if (existingBin) {
@@ -664,87 +822,94 @@ export class ColabComputeDriver {
       }
     }
 
-    const bootLogs: string[] = [];
-    let uvBin = resolveUvBinary();
-    if (!uvBin) {
-      const boot = await bootstrapUvBinary();
-      if (boot.logs) bootLogs.push(boot.logs);
-      uvBin = boot.uvBin;
+    let installer: { tool: 'uv' | 'pip'; bin: string } | null = null;
+    const existingUv = resolveUvBinary();
+    if (existingUv) {
+      installer = { tool: 'uv', bin: existingUv };
+      this.appendInstallLog(`检测到本机 uv：${existingUv}\n`);
+    } else {
+      // Fast path: if local Python >= 3.12 already exists, pip works directly (even on campus mirrors without GitHub)
+      const py312 = await resolvePython312Binary();
+      if (py312) {
+        installer = { tool: 'pip', bin: py312 };
+        this.appendInstallLog(`检测到本机 Python >= 3.12：${py312}\n`);
+      } else {
+        this.installProgress.stage = '正在自动安装 uv（官方包管理器，无需 WSL / 管理员权限）...';
+        const boot = await bootstrapUvBinary((s) => this.appendInstallLog(s));
+        if (boot.uvBin) {
+          installer = { tool: 'uv', bin: boot.uvBin };
+          this.appendInstallLog(`\nuv 安装成功：${boot.uvBin}\n`);
+        }
+      }
     }
 
-    let installer: { tool: 'uv' | 'pip'; bin: string } | null = uvBin
-      ? { tool: 'uv', bin: uvBin }
-      : null;
-
     if (!installer) {
-      const pyBin = resolvePythonBinary();
-      if (pyBin) installer = { tool: 'pip', bin: pyBin };
-    }
-
-    if (!installer) {
-      return {
+      return finish({
         ok: false,
         beforeVersion,
-        message: '自动安装 uv 失败且本机未找到 Python 3.12+，请检查网络连接（能否访问 astral.sh / GitHub）后重试。',
-        logs: bootLogs.join('\n').slice(-2500),
-      };
+        message:
+          '自动安装 uv 失败且本机未检测到 Python 3.12+。请确认本机已开启代理或可访问 astral.sh / GitHub 后重试（使用 Google Colab 本身也需要能访问 Google）。',
+        logs: this.installProgress.logs.slice(-3000),
+      });
     }
 
-    // With uv, `--python ">=3.12"` automatically downloads an isolated managed Python 3.12+
-    // even on a clean Windows PC with zero Python / zero WSL!
+    this.installProgress.stage =
+      installer.tool === 'uv'
+        ? '正在通过 uv 拉取独立 Python 3.12+ 并安装 google-colab-cli（首次约需 20~90 秒）...'
+        : '正在通过 pip 安装 google-colab-cli...';
+
     const args =
       installer.tool === 'uv'
         ? ['tool', 'install', '--upgrade', '--python', '>=3.12', 'google-colab-cli']
         : ['-m', 'pip', 'install', '--user', '--upgrade', 'google-colab-cli'];
 
-    try {
-      const { stdout, stderr } = await execFileAsync(installer.bin, args, {
-        env: buildColabEnv(installer.bin),
-        timeout: 240_000,
-        maxBuffer: 8 * 1024 * 1024,
-        windowsHide: true,
-      });
-      const logs = [...bootLogs, stdout || '', stderr || ''].filter(Boolean).join('\n').trim();
-      this.cachedStatus = null;
-      const newBin = this.getColabBin();
-      let afterVersion: string | null = null;
-      if (newBin) {
-        const ver = await this.runColabSync(newBin, ['version'], 8_000);
-        if (ver.exitCode === 0) {
-          afterVersion = stripAnsi(ver.stdout).replace(/^Version:\s*/i, '').trim() || null;
-        }
-      }
-      if (!newBin) {
-        return {
-          ok: false,
-          beforeVersion,
-          afterVersion,
-          message: '安装命令执行完成，但未在 PATH / ~/.local/bin 中找到 colab 可执行文件。',
-          logs: logs.slice(-2000),
-        };
-      }
-      return {
-        ok: true,
-        beforeVersion,
-        afterVersion,
-        binaryPath: newBin,
-        message: `Google Colab CLI 安装成功（${afterVersion ? `v${afterVersion}` : newBin}）`,
-        logs: logs.slice(-2000),
-      };
-    } catch (err) {
-      const e = err as { stdout?: string; stderr?: string; message?: string };
-      const logs = `${e.stdout || ''}\n${e.stderr || ''}\n${e.message || ''}`.trim();
-      return {
+    this.appendInstallLog(`\n[2/2] 执行：${path.basename(installer.bin)} ${args.join(' ')}\n`);
+    const run = await runStreamingProcess(installer.bin, args, {
+      env: buildColabEnv(installer.bin),
+      timeoutMs: 240_000,
+      onChunk: (s) => this.appendInstallLog(s),
+      tag: 'colab-install',
+    });
+
+    this.cachedStatus = null;
+    this.cachedCliVersion = null;
+    const newBin = this.getColabBin();
+    if (run.exitCode !== 0 || !newBin) {
+      return finish({
         ok: false,
         beforeVersion,
-        message: `安装 google-colab-cli 失败：${(e.message || '请检查网络/代理及 Python >= 3.12').slice(0, 200)}`,
-        logs: logs.slice(-2500),
-      };
+        message: run.timedOut
+          ? '下载安装超时，请检查本机代理是否畅通（需可访问 GitHub / PyPI）后重试。'
+          : !newBin
+            ? '安装命令已退出，但未在 PATH / ~/.local/bin / Python Scripts 中找到 colab 可执行文件。'
+            : `安装 google-colab-cli 失败 (exit ${run.exitCode})，请查看下方日志排查网络或代理。`,
+        logs: this.installProgress.logs.slice(-3000),
+      });
     }
+
+    let afterVersion: string | null = null;
+    const ver = await this.runColabSync(newBin, ['version'], 8_000);
+    if (ver.exitCode === 0) {
+      afterVersion = stripAnsi(ver.stdout).replace(/^Version:\s*/i, '').trim() || null;
+      this.cachedCliVersion = { bin: newBin, version: afterVersion };
+    }
+
+    return finish({
+      ok: true,
+      beforeVersion,
+      afterVersion,
+      binaryPath: newBin,
+      message: `Google Colab CLI 安装成功（${afterVersion ? `v${afterVersion}` : newBin}）`,
+      logs: this.installProgress.logs.slice(-3000),
+    });
+  }
+
+  getCachedStatusSnapshot(): ColabStatusSnapshot | null {
+    return this.cachedStatus?.snapshot ?? null;
   }
 
   async getStatus(opts?: { force?: boolean }): Promise<ColabStatusSnapshot> {
-    if (!opts?.force && this.cachedStatus && Date.now() - this.cachedStatus.ts < 20_000) {
+    if (!opts?.force && this.cachedStatus && Date.now() - this.cachedStatus.ts < 180_000) {
       return {
         ...this.cachedStatus.snapshot,
         prefs: this.getPreferences(),
@@ -758,6 +923,22 @@ export class ColabComputeDriver {
       };
     }
 
+    if (!opts?.force && this.inFlightStatus) {
+      return this.inFlightStatus;
+    }
+
+    const work = this.probeStatusFresh();
+    this.inFlightStatus = work;
+    try {
+      return await work;
+    } finally {
+      if (this.inFlightStatus === work) {
+        this.inFlightStatus = null;
+      }
+    }
+  }
+
+  private async probeStatusFresh(): Promise<ColabStatusSnapshot> {
     const prefs = this.getPreferences();
     const bin = this.getColabBin();
     const checkedAt = new Date().toISOString();
@@ -785,14 +966,20 @@ export class ColabComputeDriver {
       return snap;
     }
 
+    // Cache `colab version` once per binary path to avoid spawning an extra Python interpreter on every refresh
+    const needVersion = !this.cachedCliVersion || this.cachedCliVersion.bin !== bin;
     const [verRes, usageRes] = await Promise.all([
-      this.runColabSync(bin, ['version'], 8_000),
+      needVersion ? this.runColabSync(bin, ['version'], 8_000) : Promise.resolve(null),
       this.runColabSync(bin, ['usage'], 15_000),
     ]);
-    const cliVersion =
-      verRes.exitCode === 0
-        ? stripAnsi(verRes.stdout).replace(/^Version:\s*/i, '').trim() || null
-        : null;
+    let cliVersion = this.cachedCliVersion?.bin === bin ? this.cachedCliVersion.version : null;
+    if (verRes) {
+      cliVersion =
+        verRes.exitCode === 0
+          ? stripAnsi(verRes.stdout).replace(/^Version:\s*/i, '').trim() || null
+          : null;
+      this.cachedCliVersion = { bin, version: cliVersion };
+    }
 
     const combinedUsage = `${usageRes.stdout}\n${usageRes.stderr}`;
     const parsedUsage = usageRes.exitCode === 0 ? parseColabUsageOutput(usageRes.stdout) : undefined;
@@ -805,12 +992,13 @@ export class ColabComputeDriver {
     let sessions: ColabSessionInfo[] = [];
     let error: string | undefined;
     const authenticated = Boolean(parsedUsage);
-    if (authenticated) {
+    // Skip extra `colab sessions` spawn when usage explicitly reports 0 active assignments (saves ~2.5s!)
+    if (authenticated && parsedUsage?.activeAssignments !== 0) {
       const sessRes = await this.runColabSync(bin, ['sessions'], 12_000);
       if (sessRes.exitCode === 0) {
         sessions = parseColabSessionsOutput(sessRes.stdout);
       }
-    } else if (!needsAuth && usageRes.exitCode !== 0) {
+    } else if (!authenticated && !needsAuth && usageRes.exitCode !== 0) {
       error = stripAnsi(usageRes.stderr || usageRes.stdout).trim().slice(0, 300) || `colab usage exit ${usageRes.exitCode}`;
     }
 
@@ -1289,6 +1477,10 @@ export class ColabComputeDriver {
       if (newRes.exitCode !== 0) {
         const errOut = stripAnsi(newRes.stderr || newRes.stdout).trim();
         this.appendLog(meta.logFile, `[Colab Error] 申请云端实例失败：${errOut || `exit ${newRes.exitCode}`}\n`);
+        // If `colab new` timed out, Google may still have allocated the session — stop it defensively!
+        if (newRes.exitCode === 124) {
+          sessionCreated = true;
+        }
         finalExitCode = newRes.exitCode || 1;
         return;
       }
@@ -1368,7 +1560,7 @@ export class ColabComputeDriver {
             windowsHide: true,
           },
         );
-        this.activeProcs.set(meta.id, { child, sessionName });
+        this.activeProcs.set(meta.id, { child, sessionName, keepSession: Boolean(meta.keepSession) });
 
         const onChunk = (buf: Buffer) => {
           const text = stripAnsi(buf.toString('utf8'));
@@ -1428,12 +1620,16 @@ export class ColabComputeDriver {
     } finally {
       this.activeProcs.delete(meta.id);
       if (sessionCreated && (!meta.keepSession || killedByUser)) {
-        const stopRes = await this.runColabSync(bin, ['stop', '-s', sessionName], 25_000);
+        let stopRes = await this.runColabSync(bin, ['stop', '-s', sessionName], 25_000);
+        if (stopRes.exitCode !== 0) {
+          await new Promise((r) => setTimeout(r, 3_000));
+          stopRes = await this.runColabSync(bin, ['stop', '-s', sessionName], 25_000);
+        }
         this.appendLog(
           meta.logFile,
           stopRes.exitCode === 0
             ? `[Colab] 已自动销毁会话 ${sessionName} 并释放云端 GPU，停止计费。\n`
-            : `[Colab Warning] 自动释放会话 ${sessionName} 返回异常（请检查 Colab 面板确认是否已停止）。\n`,
+            : `[Colab Warning] 自动释放会话 ${sessionName} 两次尝试均返回异常（请在 Colab 面板点击「停止全部会话」确认）。\n`,
         );
         this.cachedStatus = null;
       } else if (sessionCreated && meta.keepSession) {
@@ -1608,8 +1804,23 @@ export class ColabComputeDriver {
 
   dispose(): void {
     this.cancelLogin();
+    const bin = this.getColabBin();
     for (const [jobId, entry] of this.activeProcs.entries()) {
       killProcessTree(entry.child, `colab:dispose:${jobId}`);
+      if (bin && entry.sessionName && !entry.keepSession) {
+        try {
+          const target = this.resolveSpawnTarget(bin, ['stop', '-s', entry.sessionName]);
+          const stopChild = spawn(target.command, target.args, {
+            env: buildColabEnv(bin),
+            stdio: 'ignore',
+            detached: true,
+            windowsHide: true,
+          });
+          stopChild.unref();
+        } catch {
+          // ignore best-effort exit stop
+        }
+      }
     }
     this.activeProcs.clear();
   }

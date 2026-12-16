@@ -274,20 +274,24 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
 
   const refreshAll = useCallback(async () => {
     try {
-      const [localRes, nodesRes, prefsRes, nasRes, colabRes] = await Promise.all([
+      const [localRes, nodesRes, prefsRes, nasRes] = await Promise.all([
         daemonApi.getLocalComputeMetrics(),
         daemonApi.listComputeNodes(),
         daemonApi.getLocalComputePrefs().catch(() => null),
         daemonApi.getNasConfig().catch(() => null),
-        daemonApi.getColabStatus(false).catch(() => null),
       ]);
       setLocalMetrics(localRes.metrics);
       setNodes(nodesRes.nodes);
       if (prefsRes?.prefs) setLocalPrefs(prefsRes.prefs);
       if (nasRes?.config) setNasConfig(nasRes.config);
-      if (colabRes?.status) setColabStatus(colabRes.status);
-      // Probe remote nodes in parallel without blocking initial render
+      // Probe remote nodes and Colab cloud quota asynchronously so the modal renders in <200ms
       void Promise.all(nodesRes.nodes.map((n) => probeNode(n.id)));
+      void daemonApi
+        .getColabStatus(false)
+        .then((colabRes) => {
+          if (colabRes?.status) setColabStatus(colabRes.status);
+        })
+        .catch(() => {});
     } catch {
       // ignore transient daemon error
     }

@@ -405,6 +405,34 @@ html[data-prism-theme="alabaster"] .prism-composer::before {
   55%, 88% { opacity: 0.16; }
 }
 
+@keyframes prism-turn-jump-flash {
+  0% {
+    box-shadow: 0 0 0 0 rgba(92, 198, 252, 0);
+    background-color: transparent;
+  }
+  22% {
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 55%, transparent);
+    background-color: var(--accent-soft);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(92, 198, 252, 0);
+    background-color: transparent;
+  }
+}
+
+.prism-turn-flash {
+  border-radius: 16px;
+  animation: prism-turn-jump-flash 1.2s var(--prism-ease-out) both;
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
 .animate-prism-pop {
   animation: prism-pop-in 0.22s var(--prism-ease-out) both;
 }

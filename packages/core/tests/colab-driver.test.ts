@@ -380,8 +380,118 @@ describe('Compute Client Server Colab API & MCP schema', () => {
       expect(runTool).toBeDefined();
       expect(runTool?.inputSchema.properties?.colabAccelerator).toBeDefined();
       expect(runTool?.inputSchema.properties?.colabHighMem).toBeDefined();
+
+      // Health includes numeric pid for stale-daemon version replacement; install-cli/status returns idle progress
+      const healthRes = await fetch(`${srv.url}/api/health`);
+      expect(healthRes.status).toBe(200);
+      const healthJson = (await healthRes.json()) as { ok: boolean; pid: number; version: string };
+      expect(healthJson.ok).toBe(true);
+      expect(typeof healthJson.pid).toBe('number');
+      expect(healthJson.pid).toBeGreaterThan(0);
+
+      const installStatusRes = await fetch(`${srv.url}/api/compute/colab/install-cli/status`);
+      expect(installStatusRes.status).toBe(200);
+      const installStatusJson = (await installStatusRes.json()) as {
+        progress: { state: string; stage: string; logs: string };
+      };
+      expect(installStatusJson.progress.state).toBe('idle');
     } finally {
       await srv.close();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Colab orphan-session reconciliation & run_events delta pruning', () => {
+  it('auto-stops orphaned Colab sessions on startup after an unclean shutdown', async () => {
+    const dataDir = makeTempDir('theteam-colab-orphan-');
+    const fakeDir = makeTempDir('theteam-colab-orphan-bin-');
+    const store = new HarnessStore(dataDir);
+    try {
+      const { scriptPath, stateFile } = writeFakeColabScript(fakeDir);
+      fs.writeFileSync(
+        stateFile,
+        JSON.stringify({
+          authed: true,
+          balance: 100,
+          rate: 2.0,
+          sessions: [{ name: 'tt-crashed1', hw: 'L4', shape: 'STANDARD' }],
+          calls: [],
+          uploaded: {},
+        }),
+        'utf8',
+      );
+      store.setColabComputePreferences({ colabBinPath: scriptPath });
+      const jobDir = path.join(dataDir, 'colab-jobs', 'colab_crashed_1');
+      fs.mkdirSync(jobDir, { recursive: true });
+      const logFile = path.join(jobDir, 'output.log');
+      fs.writeFileSync(logFile, 'running before crash\n', 'utf8');
+      fs.writeFileSync(
+        path.join(jobDir, 'meta.json'),
+        JSON.stringify({
+          id: 'colab_crashed_1',
+          nodeId: COLAB_COMPUTE_NODE_ID,
+          label: 'Crashed Job',
+          kind: 'python',
+          command: 'train.py',
+          cwd: '/content/workspace',
+          status: 'running',
+          colabSessionName: 'tt-crashed1',
+          colabAccelerator: 'L4',
+          startedAt: new Date().toISOString(),
+          logFile,
+          keepSession: false,
+        }),
+        'utf8',
+      );
+
+      const driver = new ColabComputeDriver(store, {
+        resolveSpawn: (_bin, args) => ({ command: process.execPath, args: [scriptPath, ...args] }),
+      });
+
+      // Wait briefly for the background orphan-stop command to complete
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        const st = JSON.parse(fs.readFileSync(stateFile, 'utf8')) as { sessions: unknown[] };
+        if (st.sessions.length === 0) break;
+        await new Promise((r) => setTimeout(r, 80));
+      }
+
+      const finalState = JSON.parse(fs.readFileSync(stateFile, 'utf8')) as {
+        sessions: unknown[];
+        calls: string[][];
+      };
+      expect(finalState.sessions).toHaveLength(0);
+      expect(finalState.calls.some((c) => c[0] === 'stop' && c[1] === '-s' && c[2] === 'tt-crashed1')).toBe(true);
+      const jobs = driver.listJobs();
+      expect(jobs[0]?.status).toBe('failed');
+      driver.dispose();
+    } finally {
+      store.close();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+      fs.rmSync(fakeDir, { recursive: true, force: true });
+    }
+  });
+
+  it('prunes legacy per-token text.delta and thinking.delta rows on store open while preserving structural events', () => {
+    const dataDir = makeTempDir('theteam-delta-prune-');
+    const store1 = new HarnessStore(dataDir);
+    try {
+      store1.appendRunEvent({ type: 'run.started', runId: 'r1', ts: 1 } as never);
+      store1.appendRunEvent({ type: 'thinking.delta', runId: 'r1', delta: 'a', ts: 2 } as never);
+      store1.appendRunEvent({ type: 'text.delta', runId: 'r1', delta: 'hi', ts: 3 } as never);
+      store1.appendRunEvent({ type: 'run.completed', runId: 'r1', text: 'hi', ts: 4 } as never);
+      expect(store1.listRunEvents('r1')).toHaveLength(4);
+    } finally {
+      store1.close();
+    }
+
+    const store2 = new HarnessStore(dataDir);
+    try {
+      const remaining = store2.listRunEvents('r1').map((e) => e.type);
+      expect(remaining).toEqual(['run.started', 'run.completed']);
+    } finally {
+      store2.close();
       fs.rmSync(dataDir, { recursive: true, force: true });
     }
   });

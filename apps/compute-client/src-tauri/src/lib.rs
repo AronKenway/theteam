@@ -1,3 +1,4 @@
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -31,6 +32,107 @@ fn clean_path(path: PathBuf) -> PathBuf {
 fn is_port_open(port: u16) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
+}
+
+fn http_get_local_body(port: u16, path: &str) -> Option<String> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(250)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut buf = String::new();
+    let _ = stream.read_to_string(&mut buf);
+    buf.split_once("\r\n\r\n").map(|(_, body)| body.to_string())
+}
+
+fn extract_json_string(body: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":\"");
+    let start = body.find(&needle)? + needle.len();
+    let end = body[start..].find('"')?;
+    Some(body[start..start + end].to_string())
+}
+
+fn extract_json_u32(body: &str, key: &str) -> Option<u32> {
+    let needle = format!("\"{key}\":");
+    let start = body.find(&needle)? + needle.len();
+    let digits: String = body[start..]
+        .chars()
+        .skip_while(|c| c.is_whitespace())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
+fn request_graceful_daemon_shutdown(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(900)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+    let req = format!(
+        "POST /api/internal/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = String::new();
+    let _ = stream.read_to_string(&mut buf);
+    for _ in 0..30 {
+        if !is_port_open(port) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    !is_port_open(port)
+}
+
+fn terminate_stale_daemon_if_mismatched(port: u16) {
+    let expected_ver = env!("CARGO_PKG_VERSION");
+    let Some(health_body) = http_get_local_body(port, "/api/health") else {
+        return;
+    };
+    if !health_body.contains("\"theteam-compute\"") {
+        return;
+    }
+    if extract_json_string(&health_body, "version").as_deref() == Some(expected_ver) {
+        return;
+    }
+    if request_graceful_daemon_shutdown(port) {
+        return;
+    }
+    let Some(pid) = extract_json_u32(&health_body, "pid") else {
+        return;
+    };
+    if pid == 0 {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    for _ in 0..40 {
+        if !is_port_open(port) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn resolve_server_entry() -> Option<PathBuf> {
@@ -94,7 +196,10 @@ fn resolve_node_binary() -> PathBuf {
 
 fn spawn_compute_daemon(port: u16) -> Option<Child> {
     if is_port_open(port) {
-        return None;
+        terminate_stale_daemon_if_mismatched(port);
+        if is_port_open(port) {
+            return None;
+        }
     }
     let entry = resolve_server_entry()?;
     let node_bin = resolve_node_binary();

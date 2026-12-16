@@ -552,4 +552,197 @@ describe('ComputeWatchdog (Single-Timer Auto-Stopping Background Monitor)', () =
       store.close();
     }
   }, 15_000);
+
+  it('does not throw null targetNode.id when an explicit local >=30m compute_run follows a remembered remote decision in the same turn', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'theteam-mixed-route-'));
+    const wsDir = path.join(dataDir, 'ws');
+    fs.mkdirSync(wsDir, { recursive: true });
+    tempDirs.push(dataDir);
+
+    const store = new HarnessStore(dataDir);
+    const remoteNode = store.saveComputeNode({
+      name: 'Lab Workstation',
+      connectionMode: 'direct',
+      directHost: '127.0.0.1',
+      agentPort: 47921,
+      workRoot: 'F:\\Compute',
+      osHint: 'windows',
+    });
+
+    const events: NormalizedEvent[] = [];
+    const approvalDecisions: Array<'compute-remote-run' | 'compute-local-run'> = [
+      'compute-remote-run',
+      'compute-local-run',
+    ];
+
+    const mockClaude: WorkerAdapter = {
+      id: 'claude-vps',
+      async checkHealth(): Promise<ProviderHealth> {
+        return { provider: 'claude-vps', available: true };
+      },
+      async run(_request: RunRequest, ctx: RunExecutionContext): Promise<WorkerRunResult> {
+        // 1) First job in the turn targets remote lab node -> user resolves with compute-remote-run ("本轮沿用")
+        const r1 = JSON.parse(
+          await ctx.computeBridge!.runJob({
+            nodeId: remoteNode.id,
+            kind: 'shell',
+            command: 'echo LAB_STEP_1',
+            label: 'Lab step 1',
+            syncWorkspace: false,
+            waitSeconds: 0,
+          }),
+        ) as { executedOn: string; nodeId: string };
+        expect(r1.executedOn).toBe('remote');
+        expect(r1.nodeId).toBe(remoteNode.id);
+
+        // 2) Second job in the SAME turn explicitly targets nodeId="local" with estimatedMinutes=40 (>=30m).
+        // Previously this inherited rememberedRoute='remote' while targetNode=null and crashed reading .id!
+        const r2 = JSON.parse(
+          await ctx.computeBridge!.runJob({
+            nodeId: 'local',
+            kind: 'shell',
+            command: 'node -e "console.log(\'EXPLICIT_LOCAL_40M_OK\')"',
+            label: 'Local 40m archive',
+            estimatedMinutes: 40,
+            recommendedTarget: 'local',
+            waitSeconds: 10,
+          }),
+        ) as { executedOn: string; nodeId: string; status: string; outputTail: string };
+        expect(r2.executedOn).toBe('local');
+        expect(r2.nodeId).toBe('local');
+        expect(r2.status).toBe('completed');
+        expect(r2.outputTail).toContain('EXPLICIT_LOCAL_40M_OK');
+
+        // 3) Third explicit local >=30m job in the same turn reuses rememberedLocalLong without popping a 3rd card,
+        // AND a fourth remote job STILL reuses rememberedRoute='remote'!
+        const r3 = JSON.parse(
+          await ctx.computeBridge!.runJob({
+            nodeId: 'local',
+            kind: 'shell',
+            command: 'node -e "console.log(\'EXPLICIT_LOCAL_270M_OK\')"',
+            label: 'Local 270m GPU switch',
+            estimatedMinutes: 270,
+            recommendedTarget: 'local',
+            waitSeconds: 10,
+          }),
+        ) as { executedOn: string; status: string; outputTail: string };
+        expect(r3.executedOn).toBe('local');
+        expect(r3.outputTail).toContain('EXPLICIT_LOCAL_270M_OK');
+
+        const r4 = JSON.parse(
+          await ctx.computeBridge!.runJob({
+            nodeId: remoteNode.id,
+            kind: 'shell',
+            command: 'echo LAB_STEP_2',
+            label: 'Lab step 2',
+            syncWorkspace: false,
+            waitSeconds: 0,
+          }),
+        ) as { executedOn: string; nodeId: string };
+        expect(r4.executedOn).toBe('remote');
+        expect(r4.nodeId).toBe(remoteNode.id);
+
+        return { sessionId: 'sid-mixed-route', finalText: 'mixed-ok', exitCode: 0 };
+      },
+    };
+
+    const orchestrator = new HarnessOrchestrator(store, [mockClaude]);
+    // Stub remote metrics & remote runNodeJob so we don't need a live remote socket
+    vi.spyOn(orchestrator.compute, 'getCachedOrFreshMetrics').mockResolvedValue({
+      nodeId: remoteNode.id,
+      name: remoteNode.name,
+      online: true,
+      route: 'direct',
+      gpus: [],
+      runtimes: {},
+      activeJobsCount: 0,
+      checkedAt: new Date().toISOString(),
+    });
+    const realRunNodeJob = orchestrator.compute.runNodeJob.bind(orchestrator.compute);
+    vi.spyOn(orchestrator.compute, 'runNodeJob').mockImplementation(async (nodeId, input) => {
+      if (nodeId === remoteNode.id) {
+        return {
+          id: `rem-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          nodeId: remoteNode.id,
+          label: input.label || 'remote',
+          kind: input.kind,
+          command: input.command,
+          cwd: 'F:\\Compute',
+          status: 'completed',
+          exitCode: 0,
+          startedAt: new Date().toISOString(),
+          finishedAt: new Date().toISOString(),
+        };
+      }
+      return realRunNodeJob(nodeId, input);
+    });
+    const realGetLogs = orchestrator.compute.getNodeJobLogs.bind(orchestrator.compute);
+    vi.spyOn(orchestrator.compute, 'getNodeJobLogs').mockImplementation(async (nodeId, jobId, offset) => {
+      if (nodeId === remoteNode.id) {
+        return {
+          job: {
+            id: jobId,
+            nodeId,
+            label: 'remote',
+            kind: 'shell',
+            command: 'echo ok',
+            cwd: 'F:\\Compute',
+            status: 'completed',
+            exitCode: 0,
+            startedAt: new Date().toISOString(),
+            finishedAt: new Date().toISOString(),
+          },
+          offset: offset ?? 0,
+          nextOffset: 3,
+          content: 'OK\n',
+        };
+      }
+      return realGetLogs(nodeId, jobId, offset);
+    });
+
+    orchestrator.on('event', (ev: NormalizedEvent) => {
+      events.push(ev);
+      if (ev.type === 'approval.required') {
+        const nextDecision = approvalDecisions.shift() ?? 'compute-local';
+        setTimeout(() => orchestrator.resolveApproval(ev.request.approvalId, nextDecision), 15);
+      }
+    });
+
+    try {
+      const ws = store.createWorkspace({ name: 'MixedRouteWs', rootPath: wsDir });
+      const task = store.createTask(ws.id, 'Remote Then Explicit Local >=30m');
+      const run1 = await orchestrator.startRun({
+        workspaceId: ws.id,
+        taskId: task.id,
+        provider: 'claude-vps',
+        permission: 'full-auto',
+        sessionStrategy: 'fresh',
+        computePolicy: 'ask',
+        preferredComputeNodeId: remoteNode.id,
+        userMessage: '先在实验室机跑再在本机跑40分钟归档',
+      });
+
+      const deadline = Date.now() + 12_000;
+      while (
+        !events.some((e) => (e.type === 'run.completed' || e.type === 'run.error') && e.runId === run1.id) &&
+        Date.now() < deadline
+      ) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+
+      expect(events.some((e) => e.type === 'run.error')).toBe(false);
+      expect(events.some((e) => e.type === 'run.completed' && e.runId === run1.id)).toBe(true);
+      // Exactly 2 cards: 1st for remote lab node, 2nd for explicit local >=30m (both remembered cleanly!)
+      const approvalReqs = events.filter((e) => e.type === 'approval.required');
+      expect(approvalReqs).toHaveLength(2);
+      const secondReq = approvalReqs[1].type === 'approval.required' ? approvalReqs[1].request : null;
+      expect(secondReq?.payload.recommendedTarget).toBe('local');
+      expect(secondReq?.payload.hasRemote).toBe(false);
+      expect(secondReq?.payload.estimatedMinutes).toBe(40);
+    } finally {
+      orchestrator.computeWatchdog.close();
+      orchestrator.compute.closeAll();
+      store.close();
+    }
+  }, 20_000);
 });

@@ -468,6 +468,26 @@ export class HarnessStore {
     if (!computeNodeCols.some((c) => c.name === 'client_relay_public_key')) {
       this.db.exec('ALTER TABLE compute_nodes ADD COLUMN client_relay_public_key TEXT');
     }
+    this.pruneLegacyStreamingDeltaEvents();
+  }
+
+  /**
+   * One-time / periodic maintenance that prunes high-volume legacy `message.delta` / `thinking.delta`
+   * rows from `run_events` (completed text already lives in `runs.final_text`), reclaiming tens of MB
+   * without touching any conversation messages, tool records, or artifacts.
+   */
+  private pruneLegacyStreamingDeltaEvents(): void {
+    try {
+      const res = this.db
+        .prepare("DELETE FROM run_events WHERE event_type IN ('text.delta', 'thinking.delta', 'message.delta')")
+        .run() as { changes?: number | bigint };
+      const deleted = Number(res.changes ?? 0);
+      if (deleted >= 20_000) {
+        this.db.exec('VACUUM');
+      }
+    } catch {
+      // non-fatal maintenance
+    }
   }
 
   // ---- VPS Profiles ----

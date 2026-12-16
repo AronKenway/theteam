@@ -905,12 +905,25 @@ export async function startComputeClientServer(
         return sendJson(res, 200, getAppUpdateProgress());
       }
 
+      if (method === 'POST' && pathname === '/api/internal/shutdown') {
+        sendJson(res, 200, { ok: true });
+        setTimeout(() => {
+          compute.closeAll();
+          server.close(() => {
+            store.close();
+            process.exit(0);
+          });
+        }, 80);
+        return;
+      }
+
       // ---- Health & Settings ----
       if (method === 'GET' && pathname === '/api/health') {
         return sendJson(res, 200, {
           ok: true,
           app: 'theteam-compute',
           version: options.version || '0.1.36',
+          pid: process.pid,
           port: actualPort,
           bundledAgentVersion: getBundledComputeAgentVersion(),
           cliScriptPath: options.cliScriptPath ?? null,
@@ -944,8 +957,11 @@ export async function startComputeClientServer(
         return sendJson(res, 200, { prefs });
       }
       if (method === 'POST' && pathname === '/api/compute/colab/install-cli') {
-        const result = await compute.colab.installCli();
-        return sendJson(res, result.ok ? 200 : 500, { result });
+        const progress = compute.colab.startInstallCli();
+        return sendJson(res, 202, { progress });
+      }
+      if (method === 'GET' && pathname === '/api/compute/colab/install-cli/status') {
+        return sendJson(res, 200, { progress: compute.colab.getInstallCliProgress() });
       }
       if (method === 'POST' && pathname === '/api/compute/colab/login/start') {
         const result = await compute.colab.startLogin();

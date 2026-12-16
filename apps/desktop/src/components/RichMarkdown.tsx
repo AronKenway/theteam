@@ -11,8 +11,10 @@ import {
   Eye,
   ImageOff,
   Maximize2,
+  Moon,
   RotateCw,
   Sparkles,
+  Sun,
   X,
   ZoomIn,
 } from 'lucide-react';
@@ -20,9 +22,13 @@ import type { InteractiveQuestionResolution } from '@theteam/shared';
 import { getCachedDaemonUrl, getDaemonUrl, openExternalPath } from '../lib/api';
 import {
   buildInteractiveWidgetSrcDoc,
+  detectWidgetSurfaceTheme,
   isInteractiveHtmlBlock,
   normalizeMathDelimiters,
   resolveMarkdownImageSrc,
+  resolveWidgetPalette,
+  type PrismThemeKey,
+  type WidgetSurfaceTheme,
 } from '../lib/markdownHelpers';
 import { stripHandoffForDisplay } from '../lib/timelineMessage';
 import { AskUserCard, parseAskUserJson, stripAskUserBlocks } from './AskUserCard';
@@ -33,10 +39,16 @@ const AskUserSubmitContext = createContext<
   ((resolution: InteractiveQuestionResolution) => Promise<void> | void) | undefined
 >(undefined);
 
-function isPrismDarkTheme(): boolean {
-  if (typeof document === 'undefined') return true;
+function readPrismThemeKey(): PrismThemeKey {
+  if (typeof document === 'undefined') return 'obsidian';
   const t = document.documentElement.getAttribute('data-prism-theme');
-  return !t || t === 'obsidian' || t === 'warm-dark';
+  if (t === 'warm-dark' || t === 'daylight' || t === 'alabaster' || t === 'obsidian') return t;
+  return 'obsidian';
+}
+
+function isPrismDarkTheme(): boolean {
+  const t = readPrismThemeKey();
+  return t === 'obsidian' || t === 'warm-dark';
 }
 
 function MermaidBlock({ chart }: { chart: string }) {
@@ -96,6 +108,19 @@ function InteractiveWidgetBlock({ language, code }: { language: string; code: st
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
   const [debouncedCode, setDebouncedCode] = useState(code);
+  const [prismTheme, setPrismTheme] = useState<PrismThemeKey>(() => readPrismThemeKey());
+  const [surfaceOverride, setSurfaceOverride] = useState<WidgetSurfaceTheme | null>(null);
+
+  // Reactively follow host app theme switches (Obsidian / Warm Dark / Daylight / Alabaster).
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
+    const el = document.documentElement;
+    const observer = new MutationObserver(() => {
+      setPrismTheme(readPrismThemeKey());
+    });
+    observer.observe(el, { attributes: true, attributeFilter: ['data-prism-theme'] });
+    return () => observer.disconnect();
+  }, []);
 
   // Debounce srcDoc updates slightly while streaming so the iframe doesn't thrash on every token.
   useEffect(() => {
@@ -125,7 +150,18 @@ function InteractiveWidgetBlock({ language, code }: { language: string; code: st
   }, [expanded]);
 
   const isSvg = language.trim().toLowerCase() === 'svg';
-  const srcDoc = buildInteractiveWidgetSrcDoc(language, debouncedCode, widgetId, isPrismDarkTheme());
+  const appIsDark = prismTheme === 'obsidian' || prismTheme === 'warm-dark';
+  const effectiveSurface: WidgetSurfaceTheme =
+    surfaceOverride ?? detectWidgetSurfaceTheme(language, debouncedCode, appIsDark);
+  const palette = resolveWidgetPalette(prismTheme, effectiveSurface);
+  const srcDoc = buildInteractiveWidgetSrcDoc(language, debouncedCode, widgetId, appIsDark, {
+    prismTheme,
+    surfaceOverride,
+  });
+
+  const handleToggleSurface = () => {
+    setSurfaceOverride(effectiveSurface === 'light' ? 'dark' : 'light');
+  };
 
   const handleCopy = async () => {
     await navigator.clipboard?.writeText(code);
@@ -155,6 +191,19 @@ function InteractiveWidgetBlock({ language, code }: { language: string; code: st
             </button>
             {viewMode === 'preview' && (
               <>
+                <button
+                  type="button"
+                  onClick={handleToggleSurface}
+                  title={effectiveSurface === 'light' ? '切换为深色画布背景' : '切换为浅色画布背景'}
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2 py-0.5 text-[10px] text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]"
+                >
+                  {effectiveSurface === 'light' ? (
+                    <Sun className="h-3 w-3 text-amber-400" />
+                  ) : (
+                    <Moon className="h-3 w-3 text-[#5CC6FC]" />
+                  )}
+                  <span>{effectiveSurface === 'light' ? '浅底' : '深底'}</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => setFrameKey((k) => k + 1)}
@@ -188,12 +237,12 @@ function InteractiveWidgetBlock({ language, code }: { language: string; code: st
 
         {viewMode === 'preview' ? (
           <iframe
-            key={frameKey}
+            key={`${frameKey}-${effectiveSurface}`}
             title="The Team Interactive Widget"
             srcDoc={srcDoc}
             sandbox="allow-scripts allow-forms allow-modals"
-            style={{ height }}
-            className="block w-full border-0 bg-transparent transition-[height] duration-150"
+            style={{ height, backgroundColor: palette.bg }}
+            className="block w-full border-0 transition-[height] duration-150"
           />
         ) : (
           <pre className="max-h-[420px] max-w-full overflow-auto bg-[var(--bg-code)] p-3.5 text-[12.5px] leading-relaxed text-[#E6EAF2]">
@@ -220,6 +269,19 @@ function InteractiveWidgetBlock({ language, code }: { language: string; code: st
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
+                    onClick={handleToggleSurface}
+                    title={effectiveSurface === 'light' ? '切换为深色画布背景' : '切换为浅色画布背景'}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    {effectiveSurface === 'light' ? (
+                      <Sun className="h-3 w-3 text-amber-400" />
+                    ) : (
+                      <Moon className="h-3 w-3 text-[#5CC6FC]" />
+                    )}
+                    <span>{effectiveSurface === 'light' ? '浅色画布' : '深色画布'}</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setFrameKey((k) => k + 1)}
                     className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   >
@@ -236,11 +298,12 @@ function InteractiveWidgetBlock({ language, code }: { language: string; code: st
                 </div>
               </div>
               <iframe
-                key={`fs-${frameKey}`}
+                key={`fs-${frameKey}-${effectiveSurface}`}
                 title="The Team Interactive Widget Fullscreen"
                 srcDoc={srcDoc}
                 sandbox="allow-scripts allow-forms allow-modals"
-                className="h-full w-full flex-1 border-0 bg-transparent"
+                style={{ backgroundColor: palette.bg }}
+                className="h-full w-full flex-1 border-0"
               />
             </div>
           </div>,

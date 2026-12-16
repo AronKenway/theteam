@@ -342,13 +342,12 @@ export default function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [h, localRes, nodesRes, setRes, nasRes, colabRes] = await Promise.all([
+      const [h, localRes, nodesRes, setRes, nasRes] = await Promise.all([
         computeApi.health(),
         computeApi.getLocalMetrics(),
         computeApi.listNodes(),
         computeApi.getSettings(),
         computeApi.getNasConfig().catch(() => null),
-        computeApi.getColabStatus(false).catch(() => null),
       ]);
       setHealth(h);
       setDaemonError(null);
@@ -358,12 +357,19 @@ export default function App() {
       setSettings(setRes.settings);
       setWorkspaceInput(setRes.settings.defaultWorkspaceDir || '');
       if (nasRes?.config) setNasConfig(nasRes.config);
-      if (colabRes?.status) setColabStatus(colabRes.status);
 
       setSelectedNodeId((prev) => {
         if (prev !== 'local' && nodesRes.nodes.some((n) => n.id === prev)) return prev;
         return nodesRes.nodes[0]?.id ?? 'local';
       });
+
+      // Warm Colab cloud quota asynchronously so Compute Bridge cold-starts in <200ms
+      void computeApi
+        .getColabStatus(false)
+        .then((colabRes) => {
+          if (colabRes?.status) setColabStatus(colabRes.status);
+        })
+        .catch(() => {});
 
       await Promise.all(nodesRes.nodes.map((n) => probeNode(n.id)));
       await refreshAiKit(setRes.settings.defaultWorkspaceDir, setRes.settings.defaultNodeId ?? nodesRes.nodes[0]?.id);

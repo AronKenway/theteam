@@ -23,6 +23,7 @@ import {
 import {
   COLAB_COMPUTE_NODE_ID,
   type ColabAccelerator,
+  type ColabCliInstallProgress,
   type ColabComputePreferences,
   type ColabStatusSnapshot,
   type ComputeJobRecord,
@@ -64,9 +65,11 @@ export const ColabComputePanel: React.FC<ColabComputePanelProps> = ({
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
-  // CLI install state
-  const [installingCli, setInstallingCli] = useState(false);
-  const [installLogs, setInstallLogs] = useState('');
+  // CLI install state (async background job with live progress polling)
+  const [installProgress, setInstallProgress] = useState<ColabCliInstallProgress | null>(null);
+  const [startingInstall, setStartingInstall] = useState(false);
+  const installLogBoxRef = useRef<HTMLPreElement>(null);
+  const installingCli = startingInstall || installProgress?.state === 'running';
 
   // OAuth2 login state
   const [startingLogin, setStartingLogin] = useState(false);
@@ -135,7 +138,67 @@ export const ColabComputePanel: React.FC<ColabComputePanelProps> = ({
   useEffect(() => {
     void loadStatus(false);
     void refreshJobs();
+    // If an install was already started before the modal closed, resume live streaming automatically
+    void daemonApi
+      .getColabCliInstallStatus()
+      .then(({ progress }) => {
+        if (progress.state === 'running') {
+          setInstallProgress(progress);
+        }
+      })
+      .catch(() => {});
   }, [loadStatus, refreshJobs]);
+
+  // Poll live Colab CLI installation progress without holding open a long HTTP socket
+  useEffect(() => {
+    if (installProgress?.state !== 'running') return;
+    let cancelled = false;
+    let consecutiveErrors = 0;
+
+    const poll = async () => {
+      try {
+        const { progress } = await daemonApi.getColabCliInstallStatus();
+        if (cancelled) return;
+        consecutiveErrors = 0;
+        setInstallProgress(progress);
+        window.setTimeout(() => {
+          if (installLogBoxRef.current) {
+            installLogBoxRef.current.scrollTop = installLogBoxRef.current.scrollHeight;
+          }
+        }, 20);
+        if (progress.state === 'done') {
+          setNotice({
+            ok: true,
+            text: progress.result?.message || 'Google Colab CLI 安装成功。',
+          });
+          void loadStatus(true);
+        } else if (progress.state === 'error') {
+          setNotice({
+            ok: false,
+            text: progress.result?.message || '安装 Google Colab CLI 失败，请查看下方日志排查网络或代理。',
+          });
+        }
+      } catch (err) {
+        if (cancelled) return;
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= 5) {
+          setInstallProgress((prev) =>
+            prev ? { ...prev, state: 'error', stage: '与本地服务连接中断' } : null,
+          );
+          setNotice({
+            ok: false,
+            text: `查询安装进度失败：${err instanceof Error ? err.message : String(err)}`,
+          });
+        }
+      }
+    };
+
+    const timer = window.setInterval(() => void poll(), 900);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [installProgress?.state, loadStatus]);
 
   useEffect(() => {
     if (!cleanupMenuOpen) return;
@@ -207,20 +270,21 @@ export const ColabComputePanel: React.FC<ColabComputePanelProps> = ({
 
   const handleInstallCli = async () => {
     if (installingCli) return;
-    setInstallingCli(true);
+    setStartingInstall(true);
     setNotice(null);
-    setInstallLogs('');
     try {
-      const { result } = await daemonApi.installColabCli();
-      setInstallLogs(result.logs || '');
-      setNotice({ ok: result.ok, text: result.message });
-      if (result.ok) {
+      const { progress } = await daemonApi.installColabCli();
+      setInstallProgress(progress);
+      if (progress.state === 'done') {
+        setNotice({ ok: true, text: progress.result?.message || 'Google Colab CLI 安装成功。' });
         await loadStatus(true);
+      } else if (progress.state === 'error') {
+        setNotice({ ok: false, text: progress.result?.message || '安装 Google Colab CLI 失败。' });
       }
     } catch (err) {
       setNotice({ ok: false, text: err instanceof Error ? err.message : String(err) });
     } finally {
-      setInstallingCli(false);
+      setStartingInstall(false);
     }
   };
 
@@ -531,12 +595,21 @@ export const ColabComputePanel: React.FC<ColabComputePanelProps> = ({
                 className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
               >
                 {installingCli ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
-                <span>{status?.cliInstalled ? '升级 CLI' : '一键安装 Colab CLI'}</span>
+                <span>{installingCli ? '正在安装...' : status?.cliInstalled ? '升级 CLI' : '一键安装 Colab CLI'}</span>
               </button>
             </div>
-            {installLogs && (
-              <pre className="mt-2.5 max-h-28 overflow-auto rounded-lg bg-black/40 p-2 font-mono text-[10px] text-[var(--text-secondary)]">
-                {installLogs}
+            {installProgress?.state === 'running' && (
+              <div className="mt-2.5 flex items-center gap-2 rounded-lg border border-[#5CC6FC]/30 bg-[#5CC6FC]/8 px-2.5 py-1.5 text-[11px] text-[#7AD3FF]">
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                <span>{installProgress.stage || '正在后台安装 Google Colab CLI...'}</span>
+              </div>
+            )}
+            {installProgress?.logs && (
+              <pre
+                ref={installLogBoxRef}
+                className="mt-2.5 max-h-36 overflow-auto whitespace-pre-wrap rounded-lg bg-black/40 p-2 font-mono text-[10px] text-[var(--text-secondary)]"
+              >
+                {installProgress.logs}
               </pre>
             )}
           </div>

@@ -643,6 +643,15 @@ export interface ColabCliInstallResult {
   logs: string;
 }
 
+export interface ColabCliInstallProgress {
+  state: 'idle' | 'running' | 'done' | 'error';
+  stage: string;
+  logs: string;
+  result?: ColabCliInstallResult;
+  startedAt?: string;
+  finishedAt?: string;
+}
+
 export interface ColabLoginStartResult {
   ok: boolean;
   alreadyAuthenticated: boolean;
