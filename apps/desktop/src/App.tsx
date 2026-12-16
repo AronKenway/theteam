@@ -1056,13 +1056,14 @@ export function App() {
   }, [refreshTodayActivity]);
 
   const refreshSkills = useCallback(async () => {
+    if (remoteAuth.status !== 'ready') return;
     try {
       const res = await daemonApi.listSkills(activeWorkspaceId ?? undefined);
       setSkills(res.skills);
     } catch {
       // ignore if daemon booting
     }
-  }, [activeWorkspaceId]);
+  }, [activeWorkspaceId, remoteAuth.status]);
 
   useEffect(() => {
     void refreshSkills();

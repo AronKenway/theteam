@@ -47,10 +47,12 @@ import type {
 } from '@theteam/shared';
 import {
   BLIND_PROPOSAL_PREFIX,
+  COLAB_COMPUTE_NODE_ID,
   DISPATCH_NEEDS_CONFIRMATION_MARKER,
   dispatchNeedsConfirmation,
   formatDispatchMessage,
   parseDispatchMessage,
+  type ColabAccelerator,
 } from '@theteam/shared';
 import type {
   ComputeToolBridge,
@@ -4390,18 +4392,37 @@ export class HarnessOrchestrator extends EventEmitter {
     }
   }
 
-  private resolveTargetComputeNode(requestedNodeId?: string, preferredNodeId?: string) {
+  private resolveTargetComputeNode(
+    requestedNodeId?: string,
+    preferredNodeId?: string,
+  ): { id: string; name: string } | null {
+    const reqClean = requestedNodeId?.trim();
+    if (
+      reqClean === COLAB_COMPUTE_NODE_ID ||
+      reqClean?.toLowerCase() === 'colab' ||
+      reqClean === 'Google Colab 云端 GPU'
+    ) {
+      return { id: COLAB_COMPUTE_NODE_ID, name: 'Google Colab 云端 GPU' };
+    }
     const nodes = this.store.listComputeNodes();
-    if (nodes.length === 0) return null;
-    if (requestedNodeId) {
-      const exact = nodes.find((n) => n.id === requestedNodeId || n.name === requestedNodeId);
-      if (exact) return exact;
+    if (reqClean) {
+      const exact = nodes.find((n) => n.id === reqClean || n.name === reqClean);
+      if (exact) return { id: exact.id, name: exact.name };
+    }
+    if (preferredNodeId === COLAB_COMPUTE_NODE_ID && this.store.getColabComputePreferences().enabled) {
+      return { id: COLAB_COMPUTE_NODE_ID, name: 'Google Colab 云端 GPU' };
     }
     if (preferredNodeId) {
       const pref = nodes.find((n) => n.id === preferredNodeId);
-      if (pref) return pref;
+      if (pref) return { id: pref.id, name: pref.name };
     }
-    return nodes[0];
+    if (nodes.length > 0) {
+      return { id: nodes[0].id, name: nodes[0].name };
+    }
+    if (this.store.getColabComputePreferences().enabled) {
+      return { id: COLAB_COMPUTE_NODE_ID, name: 'Google Colab 云端 GPU' };
+    }
+    return null;
   }
 
   private createComputeBridgeForRun(
@@ -4425,9 +4446,13 @@ export class HarnessOrchestrator extends EventEmitter {
       if (nodeId === 'local' || (!nodeId && jobId?.startsWith('loc-'))) {
         return { id: 'local', name: '本机设备' };
       }
+      if (nodeId === COLAB_COMPUTE_NODE_ID || (!nodeId && jobId?.startsWith('colab-'))) {
+        return { id: COLAB_COMPUTE_NODE_ID, name: 'Google Colab 云端 GPU' };
+      }
       const target = this.resolveTargetComputeNode(nodeId, request.preferredComputeNodeId);
       if (!target) {
         if (jobId?.startsWith('loc-')) return { id: 'local', name: '本机设备' };
+        if (jobId?.startsWith('colab-')) return { id: COLAB_COMPUTE_NODE_ID, name: 'Google Colab 云端 GPU' };
         throw new Error('尚未配置任何远程算力节点。');
       }
       return { id: target.id, name: target.name };
@@ -4453,7 +4478,16 @@ export class HarnessOrchestrator extends EventEmitter {
       hasMatlab: Boolean(m.runtimes.matlab),
       hasPython: Boolean(m.runtimes.python),
       activeJobsCount: m.activeJobsCount,
-      error: m.online ? undefined : 'offline',
+      ...(m.colab
+        ? {
+            colabBalanceUnits: m.colab.balanceUnits,
+            colabUsageRateHourly: m.colab.usageRateHourly,
+            colabDefaultAccelerator: m.colab.defaultAccelerator,
+            colabHighMem: m.colab.highMem,
+            colabActiveSessions: m.colab.sessions.length,
+          }
+        : {}),
+      error: m.online ? undefined : m.error || 'offline',
     });
 
     return {
@@ -4465,13 +4499,18 @@ export class HarnessOrchestrator extends EventEmitter {
         if (nodeId === 'local') {
           return JSON.stringify({ policy, local: sanitizeMetricsForModel(local), remoteNodes: [] }, null, 2);
         }
-        const nodes = nodeId
+        const nodes: Array<{ id: string; name: string }> = nodeId
           ? (() => {
               const target = this.resolveTargetComputeNode(nodeId, request.preferredComputeNodeId);
               if (!target) throw new Error('尚未配置任何远程算力节点。');
               return [target];
             })()
-          : this.store.listComputeNodes();
+          : [
+              ...this.store.listComputeNodes().map((n) => ({ id: n.id, name: n.name })),
+              ...(this.store.getColabComputePreferences().enabled
+                ? [{ id: COLAB_COMPUTE_NODE_ID, name: 'Google Colab 云端 GPU' }]
+                : []),
+            ];
         const remoteList = await Promise.all(
           nodes.map((n) => this.compute.getNodeMetrics(n.id)),
         );
@@ -4491,9 +4530,19 @@ export class HarnessOrchestrator extends EventEmitter {
         if (!cmd) throw new Error('command 不能为空');
         const currentLocalPrefs = this.store.getLocalComputePreferences();
         const explicitLocal = req.nodeId === 'local';
+        const explicitColab =
+          req.nodeId === COLAB_COMPUTE_NODE_ID || req.nodeId?.trim().toLowerCase() === 'colab';
         const targetNode = explicitLocal
           ? null
           : this.resolveTargetComputeNode(req.nodeId, request.preferredComputeNodeId);
+        const isColabTarget = targetNode?.id === COLAB_COMPUTE_NODE_ID;
+        if (isColabTarget && req.kind === 'matlab') {
+          return JSON.stringify({
+            ok: false,
+            error:
+              'Google Colab 云端为 Linux 环境，不支持商业版 MATLAB；建议把耗时数值计算核改写为 GPU Python (PyTorch / CuPy / Numba CUDA) 并用 scipy.io.savemat 导出 .mat，在本机与原 MATLAB 对拍数值精度后，再以 kind="python" 提交到 Colab GPU 节点运行。',
+          });
+        }
         const hasRemoteOption = Boolean(targetNode) && policy !== 'local-only';
         const estMin =
           typeof req.estimatedMinutes === 'number' && Number.isFinite(req.estimatedMinutes)
@@ -4532,8 +4581,9 @@ export class HarnessOrchestrator extends EventEmitter {
           }
         }
 
-        const existingDecision = getRemembered();
+        const existingDecision = isColabTarget ? null : getRemembered();
         const isQuietShortLocal =
+          !explicitColab &&
           !isLongTask &&
           (explicitLocal || !hasRemoteOption || req.recommendedTarget === 'local');
 
@@ -4546,13 +4596,18 @@ export class HarnessOrchestrator extends EventEmitter {
           route = existingDecision.route;
           notifyMode = existingDecision.notifyMode;
           silentWatch = route === 'local' && !isLongTask;
-        } else if (policy === 'prefer-remote' && hasRemoteOption && !explicitLocal && req.recommendedTarget !== 'local') {
+        } else if (
+          !isColabTarget &&
+          policy === 'prefer-remote' &&
+          hasRemoteOption &&
+          !explicitLocal &&
+          req.recommendedTarget !== 'local'
+        ) {
           route = 'remote';
           notifyMode = currentLocalPrefs.defaultNotifyMode;
           silentWatch = false;
         } else {
-          // >= 30 min long task (local or remote) OR remote lab node under 'ask' policy:
-          // Show inline Compute Routing Card with AI-recommended default + 40s backend auto-confirm!
+          // >= 30 min long task (local or remote), remote lab node under 'ask' policy, OR Google Colab (ALWAYS manual confirm):
           let releaseGate!: () => void;
           const waitPrev = routingGate;
           routingGate = new Promise<void>((resolve) => {
@@ -4560,7 +4615,7 @@ export class HarnessOrchestrator extends EventEmitter {
           });
           await waitPrev;
           try {
-            const afterWait = getRemembered();
+            const afterWait = isColabTarget ? null : getRemembered();
             if (afterWait) {
               route = afterWait.route;
               notifyMode = afterWait.notifyMode;
@@ -4574,18 +4629,29 @@ export class HarnessOrchestrator extends EventEmitter {
               ]);
               const localGpu = local.gpus[0];
               const remoteGpu = remote?.gpus[0];
+              const colabPrefs = isColabTarget ? this.store.getColabComputePreferences() : null;
+              const effectiveColabAcc = isColabTarget
+                ? req.colabAccelerator || colabPrefs?.defaultAccelerator || 'L4'
+                : undefined;
+              const effectiveColabHighMem = isColabTarget
+                ? (req.colabHighMem ?? colabPrefs?.highMem ?? false)
+                : undefined;
 
               const recommendedTarget: 'local' | 'remote' = !hasRemoteOption
                 ? 'local'
-                : req.recommendedTarget === 'local' || explicitLocal
-                  ? 'local'
-                  : req.recommendedTarget === 'remote'
-                    ? remote?.online === false
-                      ? 'local'
-                      : 'remote'
-                    : remote?.online
-                      ? 'remote'
-                      : 'local';
+                : explicitColab
+                  ? remote?.online
+                    ? 'remote'
+                    : 'local'
+                  : req.recommendedTarget === 'local' || explicitLocal
+                    ? 'local'
+                    : req.recommendedTarget === 'remote'
+                      ? remote?.online === false
+                        ? 'local'
+                        : 'remote'
+                      : remote?.online
+                        ? 'remote'
+                        : 'local';
 
               const autoResolveDecision: ApprovalDecision =
                 recommendedTarget === 'local'
@@ -4596,6 +4662,9 @@ export class HarnessOrchestrator extends EventEmitter {
                     ? 'compute-remote-wake'
                     : 'compute-remote';
 
+              // CCU Protection: Paid Google Colab GPU jobs NEVER auto-confirm; require explicit manual click.
+              const useAutoResolve = !isColabTarget;
+
               const decision = await this.approvals.request(
                 {
                   runId: request.runId,
@@ -4603,8 +4672,8 @@ export class HarnessOrchestrator extends EventEmitter {
                   toolName: 'compute_run',
                   riskLevel: 'medium',
                   summary: `[${req.kind.toUpperCase()}] ${req.label || cmd.slice(0, 80)}`,
-                  autoResolveAfterMs: autoResolveMs,
-                  autoResolveDecision,
+                  autoResolveAfterMs: useAutoResolve ? autoResolveMs : undefined,
+                  autoResolveDecision: useAutoResolve ? autoResolveDecision : undefined,
                   payload: {
                     kind: 'compute-routing',
                     jobKind: req.kind,
@@ -4613,6 +4682,7 @@ export class HarnessOrchestrator extends EventEmitter {
                     syncWorkspace: req.syncWorkspace !== false,
                     defaultNotifyMode: currentLocalPrefs.defaultNotifyMode,
                     hasRemote: hasRemoteOption,
+                    isColab: isColabTarget,
                     recommendedTarget,
                     estimatedMinutes: estMin,
                     recommendationReason: req.recommendationReason,
@@ -4636,6 +4706,12 @@ export class HarnessOrchestrator extends EventEmitter {
                             nodeId: targetNode.id,
                             nodeName: targetNode.name,
                             online: remote.online,
+                            isColab: isColabTarget,
+                            colabAccelerator: effectiveColabAcc,
+                            colabHighMem: effectiveColabHighMem,
+                            colabBalanceUnits: remote.colab?.balanceUnits,
+                            colabUsageRateHourly: remote.colab?.usageRateHourly,
+                            colabAutoStop: colabPrefs?.autoStopAfterJob ?? true,
                             cpuCores: remote.cpuCores,
                             cpuPercent: remote.cpuPercent,
                             memoryUsedMB: remote.memoryUsedMB,
@@ -4709,12 +4785,13 @@ export class HarnessOrchestrator extends EventEmitter {
           }
         }
 
-        // Unified detached background execution for BOTH local and remote compute nodes!
+        // Unified detached background execution for BOTH local and remote/Colab compute nodes!
         const execNodeId = route === 'local' ? 'local' : targetNode!.id;
         const execNodeName = route === 'local' ? '本机设备' : targetNode!.name;
+        const execIsColab = execNodeId === COLAB_COMPUTE_NODE_ID;
         let syncInfo: { uploadedCount: number; skippedUnchanged: number; skippedLarge: number } | undefined;
 
-        if (route === 'remote' && req.syncWorkspace !== false) {
+        if (route === 'remote' && !execIsColab && req.syncWorkspace !== false) {
           const synced = await this.compute.pushWorkspaceToNode(
             execNodeId,
             workspace.rootPath,
@@ -4732,6 +4809,15 @@ export class HarnessOrchestrator extends EventEmitter {
           command: cmd,
           label: req.label || cmd.slice(0, 60),
           subdir: route === 'local' ? workspace.rootPath : remoteSubdir,
+          ...(execIsColab
+            ? {
+                workspaceRoot: workspace.rootPath,
+                syncWorkspace: req.syncWorkspace !== false,
+                pullPaths: req.pullPaths,
+                colabAccelerator: req.colabAccelerator,
+                colabHighMem: req.colabHighMem,
+              }
+            : {}),
         });
 
         // Wait inline up to waitSeconds (default 60s, max 90s) so short calculations finish seamlessly
@@ -4756,7 +4842,15 @@ export class HarnessOrchestrator extends EventEmitter {
                   fn();
                 }
               })
-            : null;
+            : execIsColab
+              ? this.compute.colab.onJobExit((exitedId) => {
+                  if (exitedId === job.id && localWakeResolve) {
+                    const fn = localWakeResolve;
+                    localWakeResolve = null;
+                    fn();
+                  }
+                })
+              : null;
 
         try {
           if (latestStatus !== 'running') {
@@ -5075,6 +5169,8 @@ export class HarnessOrchestrator extends EventEmitter {
     estimatedMinutes?: number;
     recommendedTarget?: 'local' | 'remote';
     recommendationReason?: string;
+    colabAccelerator?: ColabAccelerator;
+    colabHighMem?: boolean;
   }): Promise<string> {
     const activeBridge = params.runId ? this.activeComputeBridges.get(params.runId) : undefined;
     if (activeBridge) {
@@ -5090,6 +5186,8 @@ export class HarnessOrchestrator extends EventEmitter {
         estimatedMinutes: params.estimatedMinutes,
         recommendedTarget: params.recommendedTarget,
         recommendationReason: params.recommendationReason,
+        colabAccelerator: params.colabAccelerator,
+        colabHighMem: params.colabHighMem,
       });
     }
     // Fallback if called with workspaceId directly (e.g. local CLI script)
@@ -5107,7 +5205,8 @@ export class HarnessOrchestrator extends EventEmitter {
       return JSON.stringify({ executedOn: 'local', nodeId: 'local', jobId: job.id, status: job.status });
     }
     const subdir = computeWorkspaceSubdir(ws.id, ws.name);
-    if (params.syncWorkspace !== false) {
+    const isColab = targetNode.id === COLAB_COMPUTE_NODE_ID;
+    if (!isColab && params.syncWorkspace !== false) {
       await this.compute.pushWorkspaceToNode(targetNode.id, ws.rootPath, subdir);
     }
     const job = await this.compute.runNodeJob(targetNode.id, {
@@ -5115,6 +5214,15 @@ export class HarnessOrchestrator extends EventEmitter {
       command: params.command,
       label: params.label,
       subdir,
+      ...(isColab
+        ? {
+            workspaceRoot: ws.rootPath,
+            syncWorkspace: params.syncWorkspace !== false,
+            pullPaths: params.pullPaths,
+            colabAccelerator: params.colabAccelerator,
+            colabHighMem: params.colabHighMem,
+          }
+        : {}),
     });
     return JSON.stringify({ executedOn: 'remote', nodeId: targetNode.id, jobId: job.id, status: job.status });
   }

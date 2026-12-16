@@ -3,6 +3,7 @@ import {
   Activity,
   Check,
   ChevronDown,
+  Cloud,
   Copy,
   Cpu,
   Download,
@@ -26,24 +27,27 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import type {
-  ComputeConnectionMode,
-  ComputeDeployBundle,
-  ComputeInviteResult,
-  ComputeJobKind,
-  ComputeJobRecord,
-  ComputeMemberRecord,
-  ComputeNode,
-  ComputeNodeMetrics,
-  ComputeOsHint,
-  ComputePolicy,
-  ComputeWatchNotifyMode,
-  LocalComputePreferences,
-  NasStorageConfig,
-  VpsProfile,
+import {
+  COLAB_COMPUTE_NODE_ID,
+  type ColabStatusSnapshot,
+  type ComputeConnectionMode,
+  type ComputeDeployBundle,
+  type ComputeInviteResult,
+  type ComputeJobKind,
+  type ComputeJobRecord,
+  type ComputeMemberRecord,
+  type ComputeNode,
+  type ComputeNodeMetrics,
+  type ComputeOsHint,
+  type ComputePolicy,
+  type ComputeWatchNotifyMode,
+  type LocalComputePreferences,
+  type NasStorageConfig,
+  type VpsProfile,
 } from '@theteam/shared';
 import { daemonApi } from '../lib/api';
 import { useCompactViewport } from '../lib/useCompactViewport';
+import { ColabComputePanel } from './ColabComputePanel';
 import { NasStoragePanel } from './NasStoragePanel';
 
 interface ComputeNodesModalProps {
@@ -177,8 +181,9 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
   const [copiedInvite, setCopiedInvite] = useState(false);
   const [revokingUserId, setRevokingUserId] = useState<string | null>(null);
 
-  // NAS Storage Hub state
+  // NAS Storage Hub & Google Colab Cloud state
   const [nasConfig, setNasConfig] = useState<NasStorageConfig | null>(null);
+  const [colabStatus, setColabStatus] = useState<ColabStatusSnapshot | null>(null);
   const [pushingJobId, setPushingJobId] = useState<string | null>(null);
   const [jobNasNotice, setJobNasNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -203,11 +208,18 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
   }, [open]);
 
   const selectedNode = useMemo(
-    () => (selectedId === 'local' || selectedId === 'nas' ? null : nodes.find((n) => n.id === selectedId) ?? null),
+    () =>
+      selectedId === 'local' || selectedId === 'nas' || selectedId === COLAB_COMPUTE_NODE_ID
+        ? null
+        : nodes.find((n) => n.id === selectedId) ?? null,
     [nodes, selectedId],
   );
   const activeTargetId: string | null =
-    selectedId === 'local' ? 'local' : selectedId === 'nas' ? null : selectedNode?.id ?? null;
+    selectedId === 'local'
+      ? 'local'
+      : selectedId === 'nas' || selectedId === COLAB_COMPUTE_NODE_ID
+        ? null
+        : selectedNode?.id ?? null;
 
   useEffect(() => {
     if (!open) {
@@ -262,16 +274,18 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
 
   const refreshAll = useCallback(async () => {
     try {
-      const [localRes, nodesRes, prefsRes, nasRes] = await Promise.all([
+      const [localRes, nodesRes, prefsRes, nasRes, colabRes] = await Promise.all([
         daemonApi.getLocalComputeMetrics(),
         daemonApi.listComputeNodes(),
         daemonApi.getLocalComputePrefs().catch(() => null),
         daemonApi.getNasConfig().catch(() => null),
+        daemonApi.getColabStatus(false).catch(() => null),
       ]);
       setLocalMetrics(localRes.metrics);
       setNodes(nodesRes.nodes);
       if (prefsRes?.prefs) setLocalPrefs(prefsRes.prefs);
       if (nasRes?.config) setNasConfig(nasRes.config);
+      if (colabRes?.status) setColabStatus(colabRes.status);
       // Probe remote nodes in parallel without blocking initial render
       void Promise.all(nodesRes.nodes.map((n) => probeNode(n.id)));
     } catch {
@@ -330,7 +344,7 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
           .getLocalComputeMetrics()
           .then(({ metrics }) => setLocalMetrics(metrics))
           .catch(() => {});
-      } else if (selectedId && selectedId !== 'nas') {
+      } else if (selectedId && selectedId !== 'nas' && selectedId !== COLAB_COMPUTE_NODE_ID) {
         const cur = metricsByNode[selectedId];
         if (cur?.online) {
           void probeNode(selectedId, true);
@@ -897,22 +911,28 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
           ))}
         </div>
       </div>
-      {nodes.length > 0 && computePolicy !== 'local-only' && (
-        <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
-          <span>默认远程算力机：</span>
-          <select
-            value={preferredNodeId || nodes[0]?.id || ''}
-            onChange={(e) => onChangePreferredNodeId(e.target.value)}
-            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
-          >
-            {nodes.map((n) => (
-              <option key={n.id} value={n.id}>
-                {n.name}
-              </option>
-            ))}
-          </select>
-        </div>
-      )}
+      {(nodes.length > 0 || (colabStatus?.prefs.enabled && colabStatus.authenticated)) &&
+        computePolicy !== 'local-only' && (
+          <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+            <span>默认远程算力机：</span>
+            <select
+              value={preferredNodeId || nodes[0]?.id || COLAB_COMPUTE_NODE_ID}
+              onChange={(e) => onChangePreferredNodeId(e.target.value)}
+              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+            >
+              {nodes.map((n) => (
+                <option key={n.id} value={n.id}>
+                  {n.name}
+                </option>
+              ))}
+              {colabStatus?.prefs.enabled && colabStatus.authenticated && (
+                <option value={COLAB_COMPUTE_NODE_ID}>
+                  Google Colab 云端 GPU ({colabStatus.prefs.defaultAccelerator})
+                </option>
+              )}
+            </select>
+          </div>
+        )}
     </div>
   );
 
@@ -962,6 +982,28 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
           </button>
         );
       })}
+
+      <button
+        type="button"
+        onClick={() => {
+          setEditingForm(null);
+          setInviteImportOpen(false);
+          setSelectedId(COLAB_COMPUTE_NODE_ID);
+        }}
+        className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
+          !editingForm && !inviteImportOpen && selectedId === COLAB_COMPUTE_NODE_ID
+            ? 'border-amber-400/70 bg-[var(--bg-active)] text-[var(--text-primary)]'
+            : 'border-[var(--border-subtle)] bg-[var(--bg-card)]/70 text-[var(--text-secondary)]'
+        }`}
+      >
+        <Cloud className="h-3.5 w-3.5 text-amber-400" />
+        <span>Google Colab</span>
+        <span
+          className={`h-1.5 w-1.5 rounded-full ${
+            colabStatus?.authenticated ? 'bg-emerald-400' : 'bg-zinc-500'
+          }`}
+        />
+      </button>
 
       <button
         type="button"
@@ -1291,42 +1333,94 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
               )}
             </div>
 
-            <div className="mt-2.5 border-t border-[var(--border-subtle)] pt-2.5">
-              <div className="mb-1.5 px-1 text-[11px] font-medium text-[var(--text-muted)]">共享存储中转</div>
-              <button
-                type="button"
-                onClick={() => {
-                  setEditingForm(null);
-                  setInviteImportOpen(false);
-                  setSelectedId('nas');
-                }}
-                className={`flex w-full items-center justify-between gap-2 rounded-xl border p-2.5 text-left transition ${
-                  !editingForm && !inviteImportOpen && selectedId === 'nas'
-                    ? 'border-[var(--accent)]/60 bg-[var(--bg-active)]'
-                    : 'border-[var(--border-subtle)] bg-[var(--bg-card)]/70 hover:bg-[var(--bg-hover)]'
-                }`}
-              >
-                <div className="flex min-w-0 items-center gap-2">
-                  <HardDrive className="h-4 w-4 shrink-0 text-[#5CC6FC]" />
-                  <div className="min-w-0">
-                    <div className="truncate text-xs font-semibold text-[var(--text-primary)]">
-                      {nasConfig?.name || 'NAS 共享中转'}
-                    </div>
-                    <div className="truncate font-mono text-[10px] text-[var(--text-muted)]">
-                      {nasConfig?.host ? `${nasConfig.host}:${nasConfig.port} · datatransfer` : '未配置 SFTP 中转'}
-                    </div>
-                  </div>
-                </div>
-                <span
-                  className={`shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-medium ${
-                    nasConfig?.enabled && nasConfig.host
-                      ? 'bg-emerald-500/15 text-emerald-400'
-                      : 'bg-zinc-500/15 text-[var(--text-muted)]'
+            <div className="mt-2.5 border-t border-[var(--border-subtle)] pt-2.5 space-y-2">
+              <div>
+                <div className="mb-1.5 px-1 text-[11px] font-medium text-[var(--text-muted)]">云端按需 GPU</div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingForm(null);
+                    setInviteImportOpen(false);
+                    setSelectedId(COLAB_COMPUTE_NODE_ID);
+                  }}
+                  className={`flex w-full items-center justify-between gap-2 rounded-xl border p-2.5 text-left transition ${
+                    !editingForm && !inviteImportOpen && selectedId === COLAB_COMPUTE_NODE_ID
+                      ? 'border-amber-400/60 bg-[var(--bg-active)]'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-card)]/70 hover:bg-[var(--bg-hover)]'
                   }`}
                 >
-                  {nasConfig?.enabled && nasConfig.host ? '已启用' : '待配置'}
-                </span>
-              </button>
+                  <div className="flex min-w-0 items-center gap-2">
+                    <Cloud className="h-4 w-4 shrink-0 text-amber-400" />
+                    <div className="min-w-0">
+                      <div className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                        Google Colab 云端 GPU
+                      </div>
+                      <div className="truncate font-mono text-[10px] text-[var(--text-muted)]">
+                        {colabStatus?.authenticated
+                          ? `${colabStatus.prefs.defaultAccelerator}${colabStatus.usage?.balanceUnits !== undefined ? ` · ${colabStatus.usage.balanceUnits.toFixed(1)} CCU` : ''}`
+                          : colabStatus?.cliInstalled
+                            ? '点击绑定个人 Google 账号'
+                            : '点击一键安装 Colab CLI'}
+                      </div>
+                    </div>
+                  </div>
+                  <span
+                    className={`shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-medium ${
+                      colabStatus?.authenticated
+                        ? colabStatus.prefs.enabled
+                          ? 'bg-emerald-500/15 text-emerald-400'
+                          : 'bg-sky-500/15 text-sky-300'
+                        : 'bg-zinc-500/15 text-[var(--text-muted)]'
+                    }`}
+                  >
+                    {colabStatus?.authenticated
+                      ? colabStatus.prefs.enabled
+                        ? '已启用'
+                        : '已登录'
+                      : colabStatus?.cliInstalled
+                        ? '待登录'
+                        : '待安装'}
+                  </span>
+                </button>
+              </div>
+
+              <div>
+                <div className="mb-1.5 px-1 text-[11px] font-medium text-[var(--text-muted)]">共享存储中转</div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingForm(null);
+                    setInviteImportOpen(false);
+                    setSelectedId('nas');
+                  }}
+                  className={`flex w-full items-center justify-between gap-2 rounded-xl border p-2.5 text-left transition ${
+                    !editingForm && !inviteImportOpen && selectedId === 'nas'
+                      ? 'border-[var(--accent)]/60 bg-[var(--bg-active)]'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-card)]/70 hover:bg-[var(--bg-hover)]'
+                  }`}
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <HardDrive className="h-4 w-4 shrink-0 text-[#5CC6FC]" />
+                    <div className="min-w-0">
+                      <div className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                        {nasConfig?.name || 'NAS 共享中转'}
+                      </div>
+                      <div className="truncate font-mono text-[10px] text-[var(--text-muted)]">
+                        {nasConfig?.host ? `${nasConfig.host}:${nasConfig.port} · datatransfer` : '未配置 SFTP 中转'}
+                      </div>
+                    </div>
+                  </div>
+                  <span
+                    className={`shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-medium ${
+                      nasConfig?.enabled && nasConfig.host
+                        ? 'bg-emerald-500/15 text-emerald-400'
+                        : 'bg-zinc-500/15 text-[var(--text-muted)]'
+                    }`}
+                  >
+                    {nasConfig?.enabled && nasConfig.host ? '已启用' : '待配置'}
+                  </span>
+                </button>
+              </div>
             </div>
 
             <div className="mt-3 space-y-1.5">
@@ -1660,6 +1754,11 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                   </button>
                 </div>
               </form>
+            ) : selectedId === COLAB_COMPUTE_NODE_ID ? (
+              <ColabComputePanel
+                activeWorkspaceRoot={activeWorkspaceRoot}
+                onStatusChange={setColabStatus}
+              />
             ) : selectedId === 'nas' ? (
               <NasStoragePanel
                 nodes={nodes}

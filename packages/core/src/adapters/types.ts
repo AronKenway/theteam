@@ -1,6 +1,7 @@
 import type {
   ApprovalDecision,
   ApprovalRequest,
+  ColabAccelerator,
   ComputeJobKind,
   ComputePolicy,
   InteractiveQuestionRequest,
@@ -105,6 +106,8 @@ export interface ComputeToolBridge {
     estimatedMinutes?: number;
     recommendedTarget?: 'local' | 'remote';
     recommendationReason?: string;
+    colabAccelerator?: ColabAccelerator;
+    colabHighMem?: boolean;
   }) => Promise<string>;
   getJobLogs: (req: { nodeId?: string; jobId: string; offset?: number }) => Promise<string>;
   killJob: (req: { nodeId?: string; jobId: string }) => Promise<string>;

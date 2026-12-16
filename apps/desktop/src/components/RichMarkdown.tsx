@@ -4,7 +4,6 @@ import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
-import mermaid from 'mermaid';
 import {
   Check,
   Code2,
@@ -48,15 +47,19 @@ function MermaidBlock({ chart }: { chart: string }) {
   useEffect(() => {
     let active = true;
     const isDark = isPrismDarkTheme();
-    mermaid.initialize({
-      startOnLoad: false,
-      theme: isDark ? 'dark' : 'neutral',
-      securityLevel: 'strict',
-    });
-    mermaid
-      .render(`mh-mermaid-${id}`, chart)
+    import('mermaid')
+      .then((mod) => {
+        if (!active) return;
+        const mermaid = mod.default;
+        mermaid.initialize({
+          startOnLoad: false,
+          theme: isDark ? 'dark' : 'neutral',
+          securityLevel: 'strict',
+        });
+        return mermaid.render(`mh-mermaid-${id}`, chart);
+      })
       .then((res) => {
-        if (active) {
+        if (active && res) {
           setSvg(res.svg);
           setErr(null);
         }

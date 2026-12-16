@@ -8,27 +8,29 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
-import type {
-  ComputeAgentUpgradeResult,
-  ComputeDeployBundle,
-  ComputeGpuMetric,
-  ComputeInvitePayload,
-  ComputeInviteResult,
-  ComputeJobLogsResult,
-  ComputeJobRecord,
-  ComputeMemberRecord,
-  ComputeNode,
-  ComputeNodeMetrics,
-  ComputePolicy,
-  ComputeRelayProvisionResult,
-  ComputeSyncPullResult,
-  ComputeSyncPushResult,
-  ProviderId,
-  RunComputeJobInput,
-  VpsProfile,
+import {
+  COLAB_COMPUTE_NODE_ID,
+  type ComputeAgentUpgradeResult,
+  type ComputeDeployBundle,
+  type ComputeGpuMetric,
+  type ComputeInvitePayload,
+  type ComputeInviteResult,
+  type ComputeJobLogsResult,
+  type ComputeJobRecord,
+  type ComputeMemberRecord,
+  type ComputeNode,
+  type ComputeNodeMetrics,
+  type ComputePolicy,
+  type ComputeRelayProvisionResult,
+  type ComputeSyncPullResult,
+  type ComputeSyncPushResult,
+  type ProviderId,
+  type RunComputeJobInput,
+  type VpsProfile,
 } from '@theteam/shared';
 import { killProcessTree, logProcessKillAudit } from '../process-utils.js';
 import type { HarnessStore } from '../storage/workspace-store.js';
+import { ColabComputeDriver } from './colab-driver.js';
 import { buildSshBaseArgs, buildSshEnv } from './ssh-relay.js';
 
 const execFileAsync = promisify(execFile);
@@ -624,6 +626,7 @@ export function decodeMixedBuffer(buf: Buffer): string {
 }
 
 export class ComputeManager {
+  readonly colab: ColabComputeDriver;
   private readonly store: HarnessStore;
   private readonly tunnels = new Map<string, ActiveForwardTunnel>();
   private readonly tunnelOpenLocks = new Map<string, Promise<ActiveForwardTunnel>>();
@@ -643,6 +646,7 @@ export class ComputeManager {
 
   constructor(store: HarnessStore) {
     this.store = store;
+    this.colab = new ColabComputeDriver(store);
   }
 
   onLocalJobExit(listener: (jobId: string) => void): () => void {
@@ -1468,6 +1472,7 @@ export class ComputeManager {
 
   closeAll(): void {
     this.stopDetachedLocalJobWatcher();
+    this.colab.dispose();
     for (const nodeId of Array.from(this.tunnels.keys())) {
       this.closeNodeTunnel(nodeId);
     }
@@ -2152,6 +2157,11 @@ export class ComputeManager {
   }
 
   async getNodeMetrics(nodeId: string): Promise<ComputeNodeMetrics> {
+    if (nodeId === COLAB_COMPUTE_NODE_ID) {
+      const metrics = await this.colab.getMetrics();
+      this.metricsCache.set(COLAB_COMPUTE_NODE_ID, { ts: Date.now(), metrics });
+      return metrics;
+    }
     const node = this.store.getComputeNode(nodeId);
     if (!node) throw new Error('算力节点不存在');
     const bundledAgentVersion = getBundledComputeAgentVersion();
@@ -2283,13 +2293,42 @@ export class ComputeManager {
       }
     }
 
+    const colabPrefs = this.colab.getPreferences();
+    let colabEnabledOnline = false;
+    if (params.policy !== 'local-only' && colabPrefs.enabled) {
+      const colabMetrics =
+        this.metricsCache.get(COLAB_COMPUTE_NODE_ID)?.metrics ??
+        (await this.getNodeMetrics(COLAB_COMPUTE_NODE_ID).catch(() => null));
+      const isPref = params.preferredNodeId === COLAB_COMPUTE_NODE_ID;
+      const tag = isPref ? ' [preferred]' : '';
+      if (colabMetrics?.online) {
+        colabEnabledOnline = true;
+        const balStr =
+          colabMetrics.colab?.balanceUnits !== undefined
+            ? `${colabMetrics.colab.balanceUnits.toFixed(2)} CCU`
+            : 'authenticated';
+        const rateStr =
+          colabMetrics.colab?.usageRateHourly !== undefined && colabMetrics.colab.usageRateHourly > 0
+            ? `, burn=${colabMetrics.colab.usageRateHourly.toFixed(2)}/hr`
+            : '';
+        remoteLines.push(
+          `- nodeId="colab" name="Google Colab 云端 GPU"${tag} (linux cloud, ONLINE): default=${colabPrefs.defaultAccelerator}${colabPrefs.highMem ? ' high-mem' : ''}, balance=${balStr}${rateStr}, activeSessions=${colabMetrics.colab?.sessions.length ?? 0}, runtimes: Python/CUDA/Shell (NO commercial MATLAB; VM auto-stops on completion; ALWAYS requires manual user confirmation card)`,
+        );
+      } else {
+        remoteLines.push(
+          `- nodeId="colab" name="Google Colab 云端 GPU"${tag} (linux cloud, status=${colabMetrics?.error || 'not signed in'})`,
+        );
+      }
+    }
+
+    const hasAnyRemote = nodes.length > 0 || colabEnabledOnline;
     const syncWait = localPrefs.syncWaitSeconds ?? 60;
     const policyDesc =
-      params.policy === 'local-only' || nodes.length === 0
+      params.policy === 'local-only' || !hasAnyRemote
         ? `local-only (local jobs estimated < 30 min run quietly in the background with ZERO card/popup; local jobs estimated >= 30 min show a card recommending local with 40s auto-confirm)`
         : params.policy === 'prefer-remote'
-          ? `prefer-remote (auto-dispatch compute_run to preferred remote compute node; pass recommendedTarget="local" with estimatedMinutes < 30 to run quietly on local)`
-          : `ask (local jobs estimated < 30 min with recommendedTarget="local" run quietly with ZERO card/popup; jobs estimated >= 30 min or targeting remote show an inline Compute Routing Card highlighting your recommendedTarget with a 40s auto-confirm countdown)`;
+          ? `prefer-remote (auto-dispatch compute_run to preferred remote compute node; pass recommendedTarget="local" with estimatedMinutes < 30 to run quietly on local; nodeId="colab" always requires manual confirmation)`
+          : `ask (local jobs estimated < 30 min with recommendedTarget="local" run quietly with ZERO card/popup; jobs estimated >= 30 min or targeting remote show an inline Compute Routing Card highlighting your recommendedTarget with a 40s auto-confirm countdown; nodeId="colab" always requires manual confirmation)`;
 
     const lines = [
       '<compute_nodes>',
@@ -2302,6 +2341,11 @@ export class ComputeManager {
       '   - Local compute_run launches fully detached from The Team\'s process tree with disk-file logging (zero pipes) and automatically re-attaches across app restarts — do NOT use WMI / Start-Process workarounds inside workspace_shell.',
       '   - Local tasks < 30 min (`recommendedTarget="local"`, `estimatedMinutes < 30`): run silently with zero approval card or popup.',
       '   - Heavy tasks >= 30 min (local or remote) or remote compute jobs: pop the Compute Routing Card with your recommended device highlighted and 40s auto-confirm.',
+      ...(colabEnabledOnline
+        ? [
+            '   - Google Colab (`nodeId="colab"`, optional `colabAccelerator`: CPU/T4/L4/A100/H100, `colabHighMem`): on-demand Linux cloud GPU for Python/PyTorch/CuPy/CUDA/Shell (NO commercial MATLAB). Always declare `pullPaths` for result files because the VM auto-stops immediately after the job ends to save Compute Units. For heavy MATLAB numerical sweeps, proactively offer to rewrite the compute kernel in GPU Python, cross-check numerical equivalence against original MATLAB on small cases locally, run the full sweep on Colab/local GPU, and export `.mat` via `scipy.io.savemat` for existing MATLAB plotting scripts.',
+          ]
+        : []),
       '3. Supply a concise `label`, optional `recommendationReason`, `onCompletePrompt` for long jobs, and `pullPaths` for expected plots/CSVs.',
     ];
 
@@ -2330,6 +2374,16 @@ export class ComputeManager {
     remoteSubdir: string,
     options?: { maxFileBytes?: number; maxFiles?: number },
   ): Promise<ComputeSyncPushResult> {
+    if (nodeId === COLAB_COMPUTE_NODE_ID) {
+      return {
+        nodeId: COLAB_COMPUTE_NODE_ID,
+        remoteSubdir: '/content/workspace',
+        uploadedFiles: [],
+        skippedUnchangedCount: 0,
+        skippedLargeCount: 0,
+        totalBytesUploaded: 0,
+      };
+    }
     const maxFileBytes = options?.maxFileBytes ?? 5 * 1024 * 1024;
     const maxFiles = options?.maxFiles ?? 400;
     const rootAbs = path.resolve(localWorkspaceRoot);
@@ -2434,6 +2488,9 @@ export class ComputeManager {
     remotePaths: string[],
     destSubdir = 'compute_outputs',
   ): Promise<ComputeSyncPullResult & { localHostPaths: string[] }> {
+    if (nodeId === COLAB_COMPUTE_NODE_ID) {
+      return this.colab.pullFilesFromSession(localWorkspaceRoot, remotePaths, destSubdir);
+    }
     const cleanPaths = remotePaths
       .map((p) => p.replace(/\\/g, '/').replace(/^\/+/, '').trim())
       .filter(Boolean);
@@ -2577,6 +2634,9 @@ export class ComputeManager {
     if (nodeId === 'local') {
       return this.listLocalJobsSync();
     }
+    if (nodeId === COLAB_COMPUTE_NODE_ID) {
+      return this.colab.listJobs();
+    }
     const res = await this.callNode<{ jobs: Array<Omit<ComputeJobRecord, 'nodeId'>> }>(
       nodeId,
       'GET',
@@ -2591,6 +2651,9 @@ export class ComputeManager {
     if (nodeId === 'local') {
       return this.startLocalBackgroundJob(input);
     }
+    if (nodeId === COLAB_COMPUTE_NODE_ID) {
+      return this.colab.startJob(input);
+    }
     const res = await this.callNode<{ job: Omit<ComputeJobRecord, 'nodeId'> }>(
       nodeId,
       'POST',
@@ -2604,6 +2667,9 @@ export class ComputeManager {
   async getNodeJobLogs(nodeId: string, jobId: string, offset = 0): Promise<ComputeJobLogsResult> {
     if (nodeId === 'local') {
       return this.getLocalJobLogsSync(jobId, offset);
+    }
+    if (nodeId === COLAB_COMPUTE_NODE_ID) {
+      return this.colab.getJobLogs(jobId, offset);
     }
     const safeOffset = Math.max(0, Math.floor(offset));
     const res = await this.callNode<{
@@ -2626,6 +2692,9 @@ export class ComputeManager {
     if (nodeId === 'local') {
       return this.killLocalJob(jobId);
     }
+    if (nodeId === COLAB_COMPUTE_NODE_ID) {
+      return this.colab.killJob(jobId);
+    }
     const res = await this.callNode<{ job: Omit<ComputeJobRecord, 'nodeId'> }>(
       nodeId,
       'POST',
@@ -2639,6 +2708,9 @@ export class ComputeManager {
   async deleteNodeJob(nodeId: string, jobId: string): Promise<{ ok: boolean; deletedJobId: string }> {
     if (nodeId === 'local') {
       return this.deleteLocalJob(jobId);
+    }
+    if (nodeId === COLAB_COMPUTE_NODE_ID) {
+      return this.colab.deleteJob(jobId);
     }
     try {
       const res = await this.callNode<{ ok: boolean; deletedJobId: string }>(
@@ -2666,6 +2738,9 @@ export class ComputeManager {
   ): Promise<{ ok: boolean; deletedIds: string[]; deletedCount: number }> {
     if (nodeId === 'local') {
       return this.cleanupLocalJobs(opts);
+    }
+    if (nodeId === COLAB_COMPUTE_NODE_ID) {
+      return this.colab.cleanupJobs(opts);
     }
     try {
       const res = await this.callNode<{ ok: boolean; deletedIds: string[]; deletedCount: number }>(

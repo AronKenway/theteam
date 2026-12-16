@@ -1598,6 +1598,8 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
           estimatedMinutes?: number;
           recommendedTarget?: 'local' | 'remote';
           recommendationReason?: string;
+          colabAccelerator?: 'CPU' | 'T4' | 'L4' | 'G4' | 'A100' | 'H100' | 'V5E1' | 'V6E1';
+          colabHighMem?: boolean;
         }>(req);
         const resultText = await orchestrator.handleAiComputeDispatch({
           runId: body.runId,
@@ -1616,8 +1618,57 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
               ? body.recommendedTarget
               : undefined,
           recommendationReason: typeof body.recommendationReason === 'string' ? body.recommendationReason : undefined,
+          colabAccelerator: body.colabAccelerator,
+          colabHighMem: typeof body.colabHighMem === 'boolean' ? body.colabHighMem : undefined,
         });
         return sendJson(res, 200, { ok: true, output: resultText });
+      }
+      // ---- Google Colab Cloud GPU Compute Routes (Single Personal Account via official google-colab-cli) ----
+      if (method === 'GET' && pathname === '/api/compute/colab/status') {
+        const force = url.searchParams.get('force') === '1';
+        const status = await computeManager.colab.getStatus({ force });
+        return sendJson(res, 200, { status });
+      }
+      if (method === 'PATCH' && pathname === '/api/compute/colab/prefs') {
+        const body = await readJsonBody<{
+          enabled?: boolean;
+          defaultAccelerator?: 'CPU' | 'T4' | 'L4' | 'G4' | 'A100' | 'H100' | 'V5E1' | 'V6E1';
+          highMem?: boolean;
+          autoStopAfterJob?: boolean;
+          colabBinPath?: string;
+        }>(req);
+        const prefs = computeManager.colab.setPreferences(body);
+        return sendJson(res, 200, { prefs });
+      }
+      if (method === 'POST' && pathname === '/api/compute/colab/install-cli') {
+        const result = await computeManager.colab.installCli();
+        return sendJson(res, result.ok ? 200 : 500, { result });
+      }
+      if (method === 'POST' && pathname === '/api/compute/colab/login/start') {
+        const result = await computeManager.colab.startLogin();
+        return sendJson(res, result.ok ? 200 : 500, { result });
+      }
+      if (method === 'POST' && pathname === '/api/compute/colab/login/submit') {
+        const body = await readJsonBody<{ loginId?: string; code?: string }>(req);
+        const result = await computeManager.colab.submitLoginCode(String(body.loginId ?? ''), String(body.code ?? ''));
+        return sendJson(res, result.ok ? 200 : 400, { result });
+      }
+      if (method === 'POST' && pathname === '/api/compute/colab/login/cancel') {
+        computeManager.colab.cancelLogin();
+        return sendJson(res, 200, { ok: true });
+      }
+      if (method === 'POST' && pathname === '/api/compute/colab/logout') {
+        const result = await computeManager.colab.logout();
+        return sendJson(res, 200, { result });
+      }
+      if (method === 'POST' && pathname === '/api/compute/colab/sessions/stop') {
+        const body = await readJsonBody<{ session?: string; all?: boolean }>(req).catch(() => ({}));
+        const b = body as { session?: string; all?: boolean };
+        const result = await computeManager.colab.stopSessions({
+          session: b.session,
+          all: b.all ?? !b.session,
+        });
+        return sendJson(res, result.ok ? 200 : 500, { result });
       }
       if (method === 'GET' && pathname === '/api/compute/local-prefs') {
         return sendJson(res, 200, { prefs: orchestrator.store.getLocalComputePreferences() });

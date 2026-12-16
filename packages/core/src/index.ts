@@ -7,6 +7,7 @@ export * from './bridge/virtual-fs.js';
 export * from './bridge/local-mcp-server.js';
 export * from './bridge/ssh-relay.js';
 export * from './bridge/compute-manager.js';
+export * from './bridge/colab-driver.js';
 export * from './bridge/compute-client-server.js';
 export * from './bridge/nas-storage.js';
 export * from './context/context-engine.js';

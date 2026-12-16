@@ -584,6 +584,80 @@ export type ComputeWatchNotifyMode = 'notify' | 'wake-ai';
 export type ComputeWatchStatus = 'watching' | 'completed' | 'failed' | 'killed' | 'dismissed';
 
 export const LOCAL_COMPUTE_NODE_ID = 'local';
+export const COLAB_COMPUTE_NODE_ID = 'colab';
+
+export type ColabAccelerator = 'CPU' | 'T4' | 'L4' | 'G4' | 'A100' | 'H100' | 'V5E1' | 'V6E1';
+
+export interface ColabComputePreferences {
+  /** Whether Colab cloud node is enabled and visible to AI models (single personal Google account). */
+  enabled: boolean;
+  /** Default accelerator tier when launching a Colab job. */
+  defaultAccelerator: ColabAccelerator;
+  /** Request --high-mem machine shape when supported (CPU / T4 / A100). */
+  highMem: boolean;
+  /** Automatically stop/release Colab VM immediately after job finishes or fails to protect Compute Units. */
+  autoStopAfterJob: boolean;
+  /** Optional custom path to `colab` CLI binary; omitted = auto-discovered. */
+  colabBinPath?: string;
+}
+
+export interface ColabUsageInfo {
+  balanceUnits?: number;
+  usageRateHourly?: number;
+  activeAssignments?: number;
+  rawText?: string;
+}
+
+export interface ColabSessionInfo {
+  name: string;
+  endpoint: string;
+  hardware: string;
+  shape?: string;
+  variant?: string;
+  status?: string;
+}
+
+export interface ColabStatusSnapshot {
+  cliInstalled: boolean;
+  cliVersion?: string | null;
+  cliPath?: string | null;
+  authenticated: boolean;
+  usage?: ColabUsageInfo;
+  sessions: ColabSessionInfo[];
+  prefs: ColabComputePreferences;
+  loginPending?: {
+    loginId: string;
+    authUrl: string;
+    startedAt: string;
+  } | null;
+  error?: string;
+  checkedAt: string;
+}
+
+export interface ColabCliInstallResult {
+  ok: boolean;
+  beforeVersion?: string | null;
+  afterVersion?: string | null;
+  binaryPath?: string | null;
+  message: string;
+  logs: string;
+}
+
+export interface ColabLoginStartResult {
+  ok: boolean;
+  alreadyAuthenticated: boolean;
+  loginId?: string;
+  authUrl?: string;
+  usage?: ColabUsageInfo;
+  message?: string;
+}
+
+export interface ColabLoginSubmitResult {
+  ok: boolean;
+  authenticated: boolean;
+  usage?: ColabUsageInfo;
+  message: string;
+}
 
 export interface LocalComputePreferences {
   defaultNotifyMode: ComputeWatchNotifyMode;
@@ -798,7 +872,7 @@ export interface ComputeNodeMetrics {
   bundledAgentVersion?: string;
   role?: 'admin' | 'member';
   userId?: string;
-  route: 'local' | 'direct' | 'vps-relay' | 'offline';
+  route: 'local' | 'direct' | 'vps-relay' | 'colab' | 'offline';
   latencyMs?: number;
   hostname?: string;
   platform?: string;
@@ -821,6 +895,18 @@ export interface ComputeNodeMetrics {
   };
   activeJobsCount: number;
   myActiveJobsCount?: number;
+  /** Populated when nodeId === 'colab'. */
+  colab?: {
+    cliInstalled: boolean;
+    authenticated: boolean;
+    balanceUnits?: number;
+    usageRateHourly?: number;
+    activeAssignments?: number;
+    defaultAccelerator: ColabAccelerator;
+    highMem: boolean;
+    autoStopAfterJob: boolean;
+    sessions: ColabSessionInfo[];
+  };
   error?: string;
   checkedAt: string;
 }
@@ -852,6 +938,10 @@ export interface ComputeJobRecord {
   workerPidCreatedAt?: string;
   /** Launch strategy used for local background jobs ('wmi' = detached from parent Job Object). */
   detachedMode?: 'wmi' | 'spawn';
+  /** Populated for Google Colab cloud jobs. */
+  colabSessionName?: string;
+  colabAccelerator?: ColabAccelerator;
+  colabHighMem?: boolean;
   exitCode?: number | null;
   startedAt: string;
   finishedAt?: string;
@@ -864,6 +954,18 @@ export interface RunComputeJobInput {
   /** Relative path under workRoot (defaults to workspaces/default). */
   subdir?: string;
   env?: Record<string, string>;
+  /** Optional local workspace root to sync before running (used by Colab & local runs). */
+  workspaceRoot?: string;
+  /** Whether to sync workspace files into Colab before executing (default true when workspaceRoot is given). */
+  syncWorkspace?: boolean;
+  /** Relative paths under workspace to download after Colab job finishes. */
+  pullPaths?: string[];
+  /** Google Colab accelerator override (defaults to ColabComputePreferences.defaultAccelerator). */
+  colabAccelerator?: ColabAccelerator;
+  /** Google Colab high-RAM machine shape override. */
+  colabHighMem?: boolean;
+  /** Keep Colab session alive after job ends instead of auto-stopping (default false to protect CCU). */
+  colabKeepSession?: boolean;
 }
 
 export interface ComputeJobLogsResult {

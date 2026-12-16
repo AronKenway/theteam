@@ -14,9 +14,94 @@
     <link rel="icon" type="image/png" href="/brand-icon.png" />
     <link rel="apple-touch-icon" href="/brand-icon.png" />
     <title>奇迹小组 · The Team</title>
+    <style>
+      html, body, #root {
+        margin: 0;
+        height: 100%;
+        background: #0b0b0e;
+        color: #f2f3f7;
+        font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", system-ui, sans-serif;
+      }
+      .tt-boot-splash {
+        display: flex;
+        min-height: 100dvh;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 12px;
+        padding: 24px;
+        text-align: center;
+        background: #0b0b0e;
+        color: #dce1eb;
+      }
+      .tt-boot-spinner {
+        width: 26px;
+        height: 26px;
+        border: 2.5px solid rgba(92, 198, 252, 0.25);
+        border-top-color: #5cc6fc;
+        border-radius: 999px;
+        animation: tt-spin 0.85s linear infinite;
+      }
+      .tt-boot-btn {
+        margin-top: 8px;
+        padding: 8px 16px;
+        border-radius: 10px;
+        border: 1px solid rgba(92, 198, 252, 0.45);
+        background: rgba(49, 134, 255, 0.2);
+        color: #f2f3f7;
+        font-size: 12px;
+        cursor: pointer;
+      }
+      @keyframes tt-spin { to { transform: rotate(360deg); } }
+    </style>
   </head>
   <body class="antialiased">
-    <div id="root"></div>
+    <div id="root">
+      <div class="tt-boot-splash" id="tt-boot-splash">
+        <div class="tt-boot-spinner"></div>
+        <div id="tt-boot-msg" style="font-size: 13px; font-weight: 500;">正在加载奇迹小组...</div>
+        <div id="tt-boot-sub" style="font-size: 11px; color: #848da2; max-width: 300px; line-height: 1.5;">
+          首次加载或网络切换时可能需要数秒
+        </div>
+      </div>
+    </div>
+    <script>
+      (function () {
+        var booted = false;
+        function showRecover(title, detail) {
+          if (booted) return;
+          var splash = document.getElementById('tt-boot-splash');
+          if (!splash) return;
+          var msg = document.getElementById('tt-boot-msg');
+          var sub = document.getElementById('tt-boot-sub');
+          if (msg) msg.textContent = title;
+          if (sub) sub.textContent = detail;
+          if (!document.getElementById('tt-boot-reload')) {
+            var btn = document.createElement('button');
+            btn.id = 'tt-boot-reload';
+            btn.className = 'tt-boot-btn';
+            btn.textContent = '清除缓存并重新加载';
+            btn.onclick = function () {
+              var u = new URL(window.location.href);
+              u.searchParams.set('_r', String(Date.now()));
+              window.location.replace(u.toString());
+            };
+            splash.appendChild(btn);
+          }
+        }
+        window.__TT_MARK_BOOTED = function () { booted = true; };
+        window.addEventListener('error', function (ev) {
+          if (!booted) {
+            showRecover('页面资源加载中断', (ev && ev.message) || '可能是旧缓存或网络波动导致，点击下方按钮强制刷新。');
+          }
+        });
+        window.setTimeout(function () {
+          if (!booted && document.getElementById('tt-boot-splash')) {
+            showRecover('加载耗时较长', '若长期停留在此页面，可能是缓存过期或隧道抖动，请点击下方按钮重新加载。');
+          }
+        }, 12000);
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

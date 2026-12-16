@@ -57,6 +57,8 @@ class AppErrorBoundary extends React.Component<
   }
 }
 
+(window as unknown as { __TT_MARK_BOOTED?: () => void }).__TT_MARK_BOOTED?.();
+
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <AppErrorBoundary>

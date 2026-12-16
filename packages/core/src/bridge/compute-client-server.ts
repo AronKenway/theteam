@@ -2,16 +2,18 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import type {
-  ComputeJobKind,
-  ComputeNode,
-  ComputeNodeMetrics,
-  NasPullInput,
-  NasPushInput,
-  NasStorageConfig,
-  RunComputeJobInput,
-  SaveComputeNodeInput,
-  SaveNasStorageInput,
+import {
+  COLAB_COMPUTE_NODE_ID,
+  type ColabAccelerator,
+  type ComputeJobKind,
+  type ComputeNode,
+  type ComputeNodeMetrics,
+  type NasPullInput,
+  type NasPushInput,
+  type NasStorageConfig,
+  type RunComputeJobInput,
+  type SaveComputeNodeInput,
+  type SaveNasStorageInput,
 } from '@theteam/shared';
 import {
   ComputeManager,
@@ -107,18 +109,23 @@ function resolveTargetNodeId(
 ): string {
   const clean = (requestedNodeId ?? '').trim();
   if (clean === 'local') return 'local';
+  if (clean === COLAB_COMPUTE_NODE_ID || clean.toLowerCase() === 'colab') return COLAB_COMPUTE_NODE_ID;
   const nodes = store.listComputeNodes();
-  if (nodes.length === 0) return 'local';
   if (clean && clean !== 'auto') {
     const exact = nodes.find((n) => n.id === clean || n.name === clean);
     if (exact) return exact.id;
     throw new Error(`未找到算力节点: ${clean}`);
   }
+  if (defaultNodeId === COLAB_COMPUTE_NODE_ID && store.getColabComputePreferences().enabled) {
+    return COLAB_COMPUTE_NODE_ID;
+  }
   if (defaultNodeId) {
     const pref = nodes.find((n) => n.id === defaultNodeId);
     if (pref) return pref.id;
   }
-  return nodes[0].id;
+  if (nodes.length > 0) return nodes[0].id;
+  if (store.getColabComputePreferences().enabled) return COLAB_COMPUTE_NODE_ID;
+  return 'local';
 }
 
 export function buildAiIntegrationKit(params: {
@@ -131,6 +138,7 @@ export function buildAiIntegrationKit(params: {
   cliScriptPath?: string;
   nodeExecPath?: string;
   nasConfig?: NasStorageConfig;
+  colabMetrics?: ComputeNodeMetrics;
 }): {
   bridgeUrl: string;
   mcpUrl: string;
@@ -189,8 +197,25 @@ export function buildAiIntegrationKit(params: {
     }
   }
 
-  const defaultNodeId = targetNode?.id ?? 'local';
-  const defaultNodeLabel = targetNode ? `${targetNode.name} (nodeId="${targetNode.id}")` : '本机设备 (nodeId="local")';
+  if (params.colabMetrics?.online) {
+    const cm = params.colabMetrics;
+    const bal =
+      cm.colab?.balanceUnits !== undefined ? `，余额 ${cm.colab.balanceUnits.toFixed(2)} CCU` : '';
+    nodeLines.push(
+      `- nodeId="colab"（Google Colab 云端 GPU，在线）：默认 ${cm.colab?.defaultAccelerator ?? 'L4'}${cm.colab?.highMem ? ' 大内存' : ''}${bal}，环境: Python / CUDA / Shell（不支持商业版 MATLAB；任务完成后自动销毁云端 VM 止损；支持 \`colabAccelerator\` 参数按需选 CPU/T4/L4/A100/H100）`,
+    );
+  }
+
+  const defaultNodeId =
+    params.preferredNodeId === COLAB_COMPUTE_NODE_ID && params.colabMetrics?.online
+      ? COLAB_COMPUTE_NODE_ID
+      : targetNode?.id ?? (params.colabMetrics?.online ? COLAB_COMPUTE_NODE_ID : 'local');
+  const defaultNodeLabel =
+    defaultNodeId === COLAB_COMPUTE_NODE_ID
+      ? 'Google Colab 云端 GPU (nodeId="colab")'
+      : targetNode
+        ? `${targetNode.name} (nodeId="${targetNode.id}")`
+        : '本机设备 (nodeId="local")';
 
   const hasCli = Boolean(params.cliScriptPath && params.nodeExecPath);
   const cliInvoke = hasCli
@@ -324,7 +349,16 @@ const MCP_TOOLS_SPEC = [
       properties: {
         nodeId: {
           type: 'string',
-          description: 'Target compute nodeId, "auto" (default remote node), or "local".',
+          description: 'Target compute nodeId, "colab" (Google Colab Cloud GPU, Python/Shell only), "auto" (default remote node), or "local".',
+        },
+        colabAccelerator: {
+          type: 'string',
+          enum: ['CPU', 'T4', 'L4', 'G4', 'A100', 'H100', 'V5E1', 'V6E1'],
+          description: 'Optional Google Colab accelerator override when nodeId="colab".',
+        },
+        colabHighMem: {
+          type: 'boolean',
+          description: 'Optional Google Colab high-RAM shape override when nodeId="colab".',
         },
         kind: {
           type: 'string',
@@ -496,18 +530,23 @@ export async function startComputeClientServer(
     syncWorkspace?: boolean;
     waitSeconds?: number;
     pullPaths?: string[];
+    colabAccelerator?: ColabAccelerator;
+    colabHighMem?: boolean;
   }) => {
     const settings = readSettings();
     const effectiveWsDir = input.workspaceDir?.trim() || settings.defaultWorkspaceDir?.trim() || '';
     const targetNodeId = resolveTargetNodeId(store, input.nodeId, settings.defaultNodeId);
     const isLocal = targetNodeId === 'local';
-    const remoteSubdir = deriveSubdirFromWorkspaceDir(effectiveWsDir || undefined, input.subdir);
+    const isColab = targetNodeId === COLAB_COMPUTE_NODE_ID;
+    const remoteSubdir = isColab
+      ? '/content/workspace'
+      : deriveSubdirFromWorkspaceDir(effectiveWsDir || undefined, input.subdir);
 
     let syncInfo:
       | { remoteSubdir: string; uploadedCount: number; skippedUnchanged: number; skippedLarge: number }
       | undefined;
 
-    if (!isLocal && input.syncWorkspace !== false && effectiveWsDir && fs.existsSync(effectiveWsDir)) {
+    if (!isLocal && !isColab && input.syncWorkspace !== false && effectiveWsDir && fs.existsSync(effectiveWsDir)) {
       const synced = await compute.pushWorkspaceToNode(targetNodeId, effectiveWsDir, remoteSubdir);
       syncInfo = {
         remoteSubdir,
@@ -522,6 +561,15 @@ export async function startComputeClientServer(
       command: input.command,
       label: input.label || input.command.slice(0, 60),
       subdir: isLocal ? effectiveWsDir || undefined : remoteSubdir,
+      ...(isColab
+        ? {
+            workspaceRoot: effectiveWsDir || undefined,
+            syncWorkspace: input.syncWorkspace !== false,
+            pullPaths: input.pullPaths,
+            colabAccelerator: input.colabAccelerator,
+            colabHighMem: input.colabHighMem,
+          }
+        : {}),
     });
 
     const waitSec = Math.min(90, Math.max(0, Number(input.waitSeconds ?? 30) || 0));
@@ -571,11 +619,11 @@ export async function startComputeClientServer(
       }
     }
 
-    const targetNode = isLocal ? null : store.getComputeNode(targetNodeId);
+    const targetNode = isLocal || isColab ? null : store.getComputeNode(targetNodeId);
     return {
       ok: status === 'completed' || status === 'running',
       nodeId: targetNodeId,
-      nodeName: isLocal ? '本机设备' : targetNode?.name ?? targetNodeId,
+      nodeName: isLocal ? '本机设备' : isColab ? 'Google Colab 云端 GPU' : targetNode?.name ?? targetNodeId,
       jobId: job.id,
       status,
       exitCode,
@@ -599,10 +647,16 @@ export async function startComputeClientServer(
       if (requested === 'local') {
         return { local, remoteNodes: [] };
       }
+      if (requested === COLAB_COMPUTE_NODE_ID || requested.toLowerCase() === 'colab') {
+        return { local, remoteNodes: [await compute.getNodeMetrics(COLAB_COMPUTE_NODE_ID)] };
+      }
       const nodes = requested
         ? store.listComputeNodes().filter((n) => n.id === requested || n.name === requested)
         : store.listComputeNodes();
       const remoteNodes = await Promise.all(nodes.map((n) => compute.getNodeMetrics(n.id)));
+      if (!requested && store.getColabComputePreferences().enabled) {
+        remoteNodes.push(await compute.getNodeMetrics(COLAB_COMPUTE_NODE_ID));
+      }
       return { local, remoteNodes };
     }
     if (toolName === 'compute_run') {
@@ -618,6 +672,11 @@ export async function startComputeClientServer(
         syncWorkspace: typeof args.syncWorkspace === 'boolean' ? args.syncWorkspace : true,
         waitSeconds: typeof args.waitSeconds === 'number' ? args.waitSeconds : undefined,
         pullPaths: Array.isArray(args.pullPaths) ? args.pullPaths.map(String) : undefined,
+        colabAccelerator:
+          typeof args.colabAccelerator === 'string'
+            ? (args.colabAccelerator.toUpperCase() as ColabAccelerator)
+            : undefined,
+        colabHighMem: typeof args.colabHighMem === 'boolean' ? args.colabHighMem : undefined,
       });
     }
     if (toolName === 'compute_job_logs') {
@@ -628,7 +687,9 @@ export async function startComputeClientServer(
           ? args.nodeId.trim()
           : jobId.startsWith('loc-')
             ? 'local'
-            : 'auto';
+            : jobId.startsWith('colab-')
+              ? COLAB_COMPUTE_NODE_ID
+              : 'auto';
       const targetNodeId = resolveTargetNodeId(store, reqNode, settings.defaultNodeId);
       const offset = typeof args.offset === 'number' ? args.offset : 0;
       const res = await compute.getNodeJobLogs(targetNodeId, jobId, offset);
@@ -651,7 +712,9 @@ export async function startComputeClientServer(
           ? args.nodeId.trim()
           : jobId.startsWith('loc-')
             ? 'local'
-            : 'auto';
+            : jobId.startsWith('colab-')
+              ? COLAB_COMPUTE_NODE_ID
+              : 'auto';
       const targetNodeId = resolveTargetNodeId(store, reqNode, settings.defaultNodeId);
       const job = await compute.killNodeJob(targetNodeId, jobId);
       return { nodeId: targetNodeId, job };
@@ -863,11 +926,62 @@ export async function startComputeClientServer(
         return sendJson(res, 200, { settings: writeSettings(body) });
       }
 
+      // ---- Google Colab Cloud GPU Compute Routes (Single Personal Account) ----
+      if (method === 'GET' && pathname === '/api/compute/colab/status') {
+        const force = url.searchParams.get('force') === '1';
+        const status = await compute.colab.getStatus({ force });
+        return sendJson(res, 200, { status });
+      }
+      if (method === 'PATCH' && pathname === '/api/compute/colab/prefs') {
+        const body = await readJsonBody<{
+          enabled?: boolean;
+          defaultAccelerator?: ColabAccelerator;
+          highMem?: boolean;
+          autoStopAfterJob?: boolean;
+          colabBinPath?: string;
+        }>(req);
+        const prefs = compute.colab.setPreferences(body);
+        return sendJson(res, 200, { prefs });
+      }
+      if (method === 'POST' && pathname === '/api/compute/colab/install-cli') {
+        const result = await compute.colab.installCli();
+        return sendJson(res, result.ok ? 200 : 500, { result });
+      }
+      if (method === 'POST' && pathname === '/api/compute/colab/login/start') {
+        const result = await compute.colab.startLogin();
+        return sendJson(res, result.ok ? 200 : 500, { result });
+      }
+      if (method === 'POST' && pathname === '/api/compute/colab/login/submit') {
+        const body = await readJsonBody<{ loginId?: string; code?: string }>(req);
+        const result = await compute.colab.submitLoginCode(String(body.loginId ?? ''), String(body.code ?? ''));
+        return sendJson(res, result.ok ? 200 : 400, { result });
+      }
+      if (method === 'POST' && pathname === '/api/compute/colab/login/cancel') {
+        compute.colab.cancelLogin();
+        return sendJson(res, 200, { ok: true });
+      }
+      if (method === 'POST' && pathname === '/api/compute/colab/logout') {
+        const result = await compute.colab.logout();
+        return sendJson(res, 200, { result });
+      }
+      if (method === 'POST' && pathname === '/api/compute/colab/sessions/stop') {
+        const body = await readJsonBody<{ session?: string; all?: boolean }>(req).catch(() => ({}));
+        const b = body as { session?: string; all?: boolean };
+        const result = await compute.colab.stopSessions({
+          session: b.session,
+          all: b.all ?? !b.session,
+        });
+        return sendJson(res, result.ok ? 200 : 500, { result });
+      }
+
       // ---- Unified AI Status / Execute / Kit ----
       if (method === 'GET' && pathname === '/api/compute/status') {
         const local = await compute.getLocalMetrics();
         const nodes = store.listComputeNodes();
         const remoteNodes = await Promise.all(nodes.map((n) => compute.getNodeMetrics(n.id)));
+        if (store.getColabComputePreferences().enabled) {
+          remoteNodes.push(await compute.getNodeMetrics(COLAB_COMPUTE_NODE_ID));
+        }
         return sendJson(res, 200, { local, remoteNodes });
       }
 
@@ -882,6 +996,8 @@ export async function startComputeClientServer(
           syncWorkspace?: boolean;
           waitSeconds?: number;
           pullPaths?: string[];
+          colabAccelerator?: ColabAccelerator;
+          colabHighMem?: boolean;
         }>(req);
         const kind: ComputeJobKind = body.kind === 'matlab' || body.kind === 'python' ? body.kind : 'shell';
         const result = await executeUnifiedJob({
@@ -894,6 +1010,8 @@ export async function startComputeClientServer(
           syncWorkspace: body.syncWorkspace,
           waitSeconds: body.waitSeconds,
           pullPaths: Array.isArray(body.pullPaths) ? body.pullPaths.map(String) : undefined,
+          colabAccelerator: body.colabAccelerator,
+          colabHighMem: typeof body.colabHighMem === 'boolean' ? body.colabHighMem : undefined,
         });
         return sendJson(res, 200, result);
       }
@@ -903,8 +1021,10 @@ export async function startComputeClientServer(
         const wsDir = url.searchParams.get('workspaceDir') ?? settings.defaultWorkspaceDir;
         const prefNode = url.searchParams.get('nodeId') ?? settings.defaultNodeId;
         const nodes = store.listComputeNodes();
-        const [localMetrics, ...remoteMetricsList] = await Promise.all([
+        const colabEnabled = store.getColabComputePreferences().enabled;
+        const [localMetrics, colabMetrics, ...remoteMetricsList] = await Promise.all([
           compute.getLocalMetrics(),
+          colabEnabled ? compute.getCachedOrFreshMetrics(COLAB_COMPUTE_NODE_ID, 30_000) : Promise.resolve(undefined),
           ...nodes.map((n) => compute.getCachedOrFreshMetrics(n.id, 30_000)),
         ]);
         const metricsByNode: Record<string, ComputeNodeMetrics> = {};
@@ -921,6 +1041,7 @@ export async function startComputeClientServer(
           cliScriptPath: options.cliScriptPath,
           nodeExecPath: options.nodeExecPath ?? process.execPath,
           nasConfig: nasStorage.getConfig(),
+          colabMetrics,
         });
         return sendJson(res, 200, { kit });
       }

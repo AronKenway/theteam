@@ -7,6 +7,8 @@ import type {
   ActivityHeatmapDay,
   ActivityHeatmapResponse,
   ArtifactItem,
+  ColabAccelerator,
+  ColabComputePreferences,
   ComputeConnectionMode,
   ComputeJobKind,
   ComputeNode,
@@ -975,6 +977,68 @@ export class HarnessStore {
            updated_at = excluded.updated_at`,
       )
       .run('local_compute_prefs', JSON.stringify(next), new Date().toISOString());
+    return next;
+  }
+
+  getColabComputePreferences(): ColabComputePreferences {
+    const defaults: ColabComputePreferences = {
+      enabled: false,
+      defaultAccelerator: 'L4',
+      highMem: false,
+      autoStopAfterJob: true,
+    };
+    const row = this.db
+      .prepare('SELECT value_json FROM app_settings WHERE key = ?')
+      .get('colab_compute_prefs') as { value_json: string } | undefined;
+    if (!row) return defaults;
+    try {
+      const parsed = JSON.parse(row.value_json) as Partial<ColabComputePreferences>;
+      const validAcc = new Set<ColabAccelerator>(['CPU', 'T4', 'L4', 'G4', 'A100', 'H100', 'V5E1', 'V6E1']);
+      const defaultAccelerator: ColabAccelerator =
+        parsed.defaultAccelerator && validAcc.has(parsed.defaultAccelerator)
+          ? parsed.defaultAccelerator
+          : defaults.defaultAccelerator;
+      return {
+        enabled: Boolean(parsed.enabled),
+        defaultAccelerator,
+        highMem: Boolean(parsed.highMem),
+        autoStopAfterJob: parsed.autoStopAfterJob !== false,
+        colabBinPath:
+          typeof parsed.colabBinPath === 'string' && parsed.colabBinPath.trim()
+            ? parsed.colabBinPath.trim()
+            : undefined,
+      };
+    } catch {
+      return defaults;
+    }
+  }
+
+  setColabComputePreferences(patch: Partial<ColabComputePreferences>): ColabComputePreferences {
+    const cur = this.getColabComputePreferences();
+    const validAcc = new Set<ColabAccelerator>(['CPU', 'T4', 'L4', 'G4', 'A100', 'H100', 'V5E1', 'V6E1']);
+    const next: ColabComputePreferences = {
+      enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : cur.enabled,
+      defaultAccelerator:
+        patch.defaultAccelerator && validAcc.has(patch.defaultAccelerator)
+          ? patch.defaultAccelerator
+          : cur.defaultAccelerator,
+      highMem: patch.highMem !== undefined ? Boolean(patch.highMem) : cur.highMem,
+      autoStopAfterJob:
+        patch.autoStopAfterJob !== undefined ? Boolean(patch.autoStopAfterJob) : cur.autoStopAfterJob,
+      colabBinPath:
+        patch.colabBinPath !== undefined
+          ? patch.colabBinPath.trim() || undefined
+          : cur.colabBinPath,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO app_settings (key, value_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           value_json = excluded.value_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run('colab_compute_prefs', JSON.stringify(next), new Date().toISOString());
     return next;
   }
 

@@ -1,0 +1,1616 @@
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import zlib from 'node:zlib';
+import {
+  COLAB_COMPUTE_NODE_ID,
+  type ColabAccelerator,
+  type ColabCliInstallResult,
+  type ColabComputePreferences,
+  type ColabLoginStartResult,
+  type ColabLoginSubmitResult,
+  type ColabSessionInfo,
+  type ColabStatusSnapshot,
+  type ColabUsageInfo,
+  type ComputeGpuMetric,
+  type ComputeJobLogsResult,
+  type ComputeJobRecord,
+  type ComputeNodeMetrics,
+  type ComputeSyncPullResult,
+  type RunComputeJobInput,
+} from '@theteam/shared';
+import { killProcessTree } from '../process-utils.js';
+import type { HarnessStore } from '../storage/workspace-store.js';
+
+const execFileAsync = promisify(execFile);
+
+const GPU_ACCELERATORS = new Set<ColabAccelerator>(['T4', 'L4', 'G4', 'A100', 'H100']);
+const TPU_ACCELERATORS = new Set<ColabAccelerator>(['V5E1', 'V6E1']);
+const IGNORED_SYNC_DIRS = new Set([
+  '.git',
+  'node_modules',
+  'dist',
+  'target',
+  '__pycache__',
+  '.venv',
+  'venv',
+  '.myharness',
+  'compute_outputs',
+]);
+const MAX_SYNC_FILE_BYTES = 5 * 1024 * 1024;
+const MAX_SYNC_TOTAL_BYTES = 25 * 1024 * 1024;
+const MAX_SYNC_FILES = 150;
+const LOGIN_SESSION_TTL_MS = 10 * 60 * 1000;
+
+interface PendingLoginSession {
+  loginId: string;
+  authUrl: string;
+  startedAt: string;
+  child: ChildProcess;
+  stdoutBuf: string;
+  stderrBuf: string;
+  timer: ReturnType<typeof setTimeout>;
+  closed: boolean;
+}
+
+interface ColabJobMeta extends ComputeJobRecord {
+  logFile: string;
+  workspaceRoot?: string;
+  remoteSubdir?: string;
+  pullPaths?: string[];
+  keepSession?: boolean;
+}
+
+const GPU_VRAM_MIB_HINT: Record<string, number> = {
+  T4: 15360,
+  L4: 23034,
+  G4: 24576,
+  A100: 40960,
+  H100: 81920,
+};
+
+export function stripAnsi(text: string): string {
+  return text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '');
+}
+
+/**
+ * Parses `colab usage` output:
+ *   Current balance: 98.42 compute units
+ *   Usage rate: 1.96/hr
+ *   Active assignments: 1
+ */
+export function parseColabUsageOutput(raw: string): ColabUsageInfo | undefined {
+  const clean = stripAnsi(raw).trim();
+  if (!clean) return undefined;
+  const balMatch = clean.match(/Current\s+balance:\s*([0-9]+(?:\.[0-9]+)?)/i);
+  const rateMatch = clean.match(/Usage\s+rate:\s*([0-9]+(?:\.[0-9]+)?)/i);
+  const assignMatch = clean.match(/Active\s+assignments:\s*([0-9]+)/i);
+  if (!balMatch && !rateMatch && !assignMatch) return undefined;
+  return {
+    balanceUnits: balMatch ? Number(balMatch[1]) : undefined,
+    usageRateHourly: rateMatch ? Number(rateMatch[1]) : undefined,
+    activeAssignments: assignMatch ? Number(assignMatch[1]) : undefined,
+    rawText: clean,
+  };
+}
+
+/**
+ * Parses `colab sessions` lines formatted by google-colab-cli:
+ *   [name] endpoint | Hardware: A100 | Shape: HIGHMEM | Variant: GPU | Status: RUNNING
+ */
+export function parseColabSessionsOutput(raw: string): ColabSessionInfo[] {
+  const clean = stripAnsi(raw);
+  const sessions: ColabSessionInfo[] = [];
+  for (const rawLine of clean.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || !line.includes('|')) continue;
+    const m = line.match(/^\[([^\]]+)\]\s+(\S+)\s*\|\s*(.+)$/);
+    if (!m) continue;
+    const name = m[1].trim();
+    const endpoint = m[2].trim();
+    const rest = m[3];
+    const kv: Record<string, string> = {};
+    for (const part of rest.split('|')) {
+      const idx = part.indexOf(':');
+      if (idx <= 0) continue;
+      const k = part.slice(0, idx).trim().toLowerCase();
+      const v = part.slice(idx + 1).trim();
+      kv[k] = v;
+    }
+    sessions.push({
+      name,
+      endpoint,
+      hardware: kv.hardware || 'CPU',
+      shape: kv.shape,
+      variant: kv.variant,
+      status: kv.status,
+    });
+  }
+  return sessions;
+}
+
+/**
+ * Extracts Google OAuth authorization URL from `colab` stderr/stdout (tolerant to line wrapping).
+ */
+export function extractColabOAuthUrl(raw: string): string | null {
+  const clean = stripAnsi(raw);
+  const startIdx = clean.indexOf('https://accounts.google.com/');
+  if (startIdx < 0) return null;
+  // URL ends at blank line or instruction text ("After approving")
+  const tail = clean.slice(startIdx);
+  const lines = tail.split(/\r?\n/);
+  const urlParts: string[] = [];
+  for (const line of lines) {
+    const t = line.trim();
+    if (!t) break;
+    if (/^After\s+approving|^Enter\s+the\s+authorization/i.test(t)) break;
+    if (urlParts.length > 0 && /\s/.test(t)) break;
+    urlParts.push(t);
+  }
+  const joined = urlParts.join('');
+  return /^https:\/\/accounts\.google\.com\/\S+/.test(joined) ? joined : null;
+}
+
+export function buildColabNewArgs(
+  sessionName: string,
+  accelerator: ColabAccelerator,
+  highMem: boolean,
+): string[] {
+  const args = ['new', '-s', sessionName];
+  if (GPU_ACCELERATORS.has(accelerator)) {
+    args.push('--gpu', accelerator);
+  } else if (TPU_ACCELERATORS.has(accelerator)) {
+    args.push('--tpu', accelerator);
+  }
+  if (highMem) {
+    args.push('--high-mem');
+  }
+  return args;
+}
+
+export function resolveColabBinaryPath(customPath?: string): string | null {
+  if (customPath?.trim()) {
+    const expanded = customPath.trim().replace(/^~(?=$|[\\/])/, os.homedir());
+    if (fs.existsSync(expanded)) return expanded;
+  }
+
+  const isWin = process.platform === 'win32';
+  const home = os.homedir();
+  const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
+  const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+  const exe = isWin ? 'colab.exe' : 'colab';
+
+  const candidates: string[] = [];
+  const pathEnv = process.env.PATH || process.env.Path || '';
+  const sep = isWin ? ';' : ':';
+  for (const dir of pathEnv.split(sep).map((d) => d.trim().replace(/^"|"$/g, '')).filter(Boolean)) {
+    candidates.push(path.join(dir, exe));
+  }
+
+  if (isWin) {
+    candidates.push(
+      path.join(home, '.local', 'bin', 'colab.exe'),
+      path.join(appData, 'uv', 'tools', 'google-colab-cli', 'Scripts', 'colab.exe'),
+      path.join(localAppData, 'uv', 'tools', 'google-colab-cli', 'Scripts', 'colab.exe'),
+      path.join(home, '.cargo', 'bin', 'colab.exe'),
+    );
+  } else {
+    candidates.push(
+      path.join(home, '.local', 'bin', 'colab'),
+      '/opt/homebrew/bin/colab',
+      '/usr/local/bin/colab',
+    );
+  }
+
+  for (const c of candidates) {
+    try {
+      if (fs.existsSync(c) && fs.statSync(c).isFile()) {
+        return c;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+function resolveUvBinary(): string | null {
+  const isWin = process.platform === 'win32';
+  const home = os.homedir();
+  const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+  const pathEnv = process.env.PATH || process.env.Path || '';
+  const sep = isWin ? ';' : ':';
+  const dirs = pathEnv.split(sep).map((d) => d.trim().replace(/^"|"$/g, '')).filter(Boolean);
+
+  const uvCandidates = [
+    ...dirs.map((d) => path.join(d, isWin ? 'uv.exe' : 'uv')),
+    path.join(home, '.local', 'bin', isWin ? 'uv.exe' : 'uv'),
+    path.join(home, '.cargo', 'bin', isWin ? 'uv.exe' : 'uv'),
+    ...(isWin
+      ? [
+          path.join(localAppData, 'Microsoft', 'WinGet', 'Links', 'uv.exe'),
+          path.join(localAppData, 'Programs', 'uv', 'uv.exe'),
+        ]
+      : ['/opt/homebrew/bin/uv', '/usr/local/bin/uv']),
+  ];
+  for (const c of uvCandidates) {
+    try {
+      if (fs.existsSync(c) && fs.statSync(c).isFile()) return c;
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+function resolvePythonBinary(): string | null {
+  const isWin = process.platform === 'win32';
+  const pathEnv = process.env.PATH || process.env.Path || '';
+  const sep = isWin ? ';' : ':';
+  const dirs = pathEnv.split(sep).map((d) => d.trim().replace(/^"|"$/g, '')).filter(Boolean);
+  const pyCandidates = [
+    ...dirs.map((d) => path.join(d, isWin ? 'python.exe' : 'python3')),
+    ...(isWin ? [] : ['/usr/bin/python3', '/usr/local/bin/python3']),
+  ];
+  for (const c of pyCandidates) {
+    try {
+      if (fs.existsSync(c) && fs.statSync(c).isFile()) return c;
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+async function bootstrapUvBinary(): Promise<{ uvBin: string | null; logs: string }> {
+  const logs: string[] = [];
+  if (process.platform === 'win32') {
+    // 1. Official Astral PowerShell installer (zero admin rights, respects Windows proxy, no WSL needed)
+    try {
+      const { stdout, stderr } = await execFileAsync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-Command',
+          'irm https://astral.sh/uv/install.ps1 | iex',
+        ],
+        {
+          env: buildColabEnv(),
+          timeout: 120_000,
+          maxBuffer: 4 * 1024 * 1024,
+          windowsHide: true,
+        },
+      );
+      logs.push('[uv-bootstrap:ps1]', stdout || '', stderr || '');
+    } catch (err) {
+      const e = err as { stdout?: string; stderr?: string; message?: string };
+      logs.push('[uv-bootstrap:ps1:err]', e.stdout || '', e.stderr || '', e.message || '');
+    }
+    const afterPs1 = resolveUvBinary();
+    if (afterPs1) return { uvBin: afterPs1, logs: logs.join('\n').trim() };
+
+    // 2. Winget fallback on Windows 10/11
+    try {
+      const { stdout, stderr } = await execFileAsync(
+        'winget.exe',
+        [
+          'install',
+          '--id',
+          'astral-sh.uv',
+          '-e',
+          '--accept-package-agreements',
+          '--accept-source-agreements',
+        ],
+        {
+          env: buildColabEnv(),
+          timeout: 120_000,
+          maxBuffer: 4 * 1024 * 1024,
+          windowsHide: true,
+        },
+      );
+      logs.push('[uv-bootstrap:winget]', stdout || '', stderr || '');
+    } catch (err) {
+      const e = err as { stdout?: string; stderr?: string; message?: string };
+      logs.push('[uv-bootstrap:winget:err]', e.stdout || '', e.stderr || '', e.message || '');
+    }
+    return { uvBin: resolveUvBinary(), logs: logs.join('\n').trim() };
+  }
+
+  // macOS / Linux official Astral shell installer
+  try {
+    const { stdout, stderr } = await execFileAsync(
+      '/bin/sh',
+      ['-c', 'curl -LsSf https://astral.sh/uv/install.sh | sh'],
+      {
+        env: buildColabEnv(),
+        timeout: 120_000,
+        maxBuffer: 4 * 1024 * 1024,
+      },
+    );
+    logs.push('[uv-bootstrap:sh]', stdout || '', stderr || '');
+  } catch (err) {
+    const e = err as { stdout?: string; stderr?: string; message?: string };
+    logs.push('[uv-bootstrap:sh:err]', e.stdout || '', e.stderr || '', e.message || '');
+  }
+  return { uvBin: resolveUvBinary(), logs: logs.join('\n').trim() };
+}
+
+function buildColabEnv(binPath?: string | null): NodeJS.ProcessEnv {
+  const isWin = process.platform === 'win32';
+  const sep = isWin ? ';' : ':';
+  const home = os.homedir();
+  const extraDirs = [
+    ...(binPath ? [path.dirname(binPath)] : []),
+    path.join(home, '.local', 'bin'),
+  ];
+  const curPath = process.env.PATH || process.env.Path || '';
+  const mergedPath = [...extraDirs.filter((d) => fs.existsSync(d)), curPath].filter(Boolean).join(sep);
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    PYTHONUTF8: '1',
+    PYTHONIOENCODING: 'utf-8',
+    NO_COLOR: '1',
+    FORCE_COLOR: '0',
+    TERM: 'dumb',
+    COLUMNS: '240',
+    PATH: mergedPath,
+  };
+  if (isWin) env.Path = mergedPath;
+  return env;
+}
+
+function buildWorkspaceBundleGz(workspaceRoot: string, destFile: string): {
+  fileCount: number;
+  totalBytes: number;
+  skippedLarge: number;
+} {
+  const files: Array<{ path: string; b64: string }> = [];
+  let totalBytes = 0;
+  let skippedLarge = 0;
+
+  const walk = (dir: string, depth: number) => {
+    if (depth > 6 || files.length >= MAX_SYNC_FILES) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of entries) {
+      if (files.length >= MAX_SYNC_FILES) break;
+      if (ent.name.startsWith('.') && ent.name !== '.env.example') continue;
+      if (IGNORED_SYNC_DIRS.has(ent.name)) continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(full, depth + 1);
+      } else if (ent.isFile()) {
+        let st: fs.Stats;
+        try {
+          st = fs.statSync(full);
+        } catch {
+          continue;
+        }
+        if (st.size > MAX_SYNC_FILE_BYTES) {
+          skippedLarge += 1;
+          continue;
+        }
+        if (totalBytes + st.size > MAX_SYNC_TOTAL_BYTES) {
+          skippedLarge += 1;
+          continue;
+        }
+        try {
+          const buf = fs.readFileSync(full);
+          const rel = path.relative(workspaceRoot, full).replace(/\\/g, '/');
+          files.push({ path: rel, b64: buf.toString('base64') });
+          totalBytes += buf.length;
+        } catch {
+          // skip unreadable file
+        }
+      }
+    }
+  };
+
+  walk(workspaceRoot, 0);
+  const gz = zlib.gzipSync(Buffer.from(JSON.stringify({ files }), 'utf8'), { level: 6 });
+  fs.writeFileSync(destFile, gz);
+  return { fileCount: files.length, totalBytes, skippedLarge };
+}
+
+/**
+ * Generates a pure-Python remote runner script executed inside the Colab VM via `colab exec -f`.
+ * Unpacks synced workspace bundle if present, prints GPU telemetry, streams stdout/stderr live,
+ * and emits an explicit exit-code marker so the driver detects failure accurately.
+ */
+export function buildColabRemoteRunnerScript(params: {
+  kind: 'python' | 'shell';
+  command: string;
+  hasWorkspaceBundle: boolean;
+  bundleRemoteName: string;
+  env?: Record<string, string>;
+}): string {
+  const cfg = JSON.stringify({
+    kind: params.kind,
+    command: params.command,
+    hasBundle: params.hasWorkspaceBundle,
+    bundleName: params.bundleRemoteName,
+    env: params.env ?? {},
+  });
+
+  return [
+    '# Auto-generated by The Team ColabComputeDriver',
+    'import base64, gzip, json, os, shlex, subprocess, sys',
+    '',
+    `CFG = json.loads(${JSON.stringify(cfg)})`,
+    'WS_DIR = "/content/workspace"',
+    '',
+    'if CFG["hasBundle"]:',
+    '    os.makedirs(WS_DIR, exist_ok=True)',
+    '    bpath = os.path.join("/content", CFG["bundleName"])',
+    '    if not os.path.exists(bpath):',
+    '        bpath = CFG["bundleName"]',
+    '    if os.path.exists(bpath):',
+    '        with gzip.open(bpath, "rb") as gz:',
+    '            data = json.loads(gz.read().decode("utf-8"))',
+    '        count = 0',
+    '        for item in data.get("files", []):',
+    '            rel = str(item.get("path", "")).lstrip("/")',
+    '            if not rel or ".." in rel.split("/"):',
+    '                continue',
+    '            dst = os.path.normpath(os.path.join(WS_DIR, rel))',
+    '            if not dst.startswith(WS_DIR):',
+    '                continue',
+    '            os.makedirs(os.path.dirname(dst), exist_ok=True)',
+    '            with open(dst, "wb") as f:',
+    '                f.write(base64.b64decode(item["b64"]))',
+    '            count += 1',
+    '        try:',
+    '            os.remove(bpath)',
+    '        except Exception:',
+    '            pass',
+    '        print(f"[Colab] Synced {count} workspace files -> {WS_DIR}", flush=True)',
+    '    os.chdir(WS_DIR)',
+    'else:',
+    '    os.makedirs("/content", exist_ok=True)',
+    '    os.chdir("/content")',
+    '',
+    'try:',
+    '    smi = subprocess.run(',
+    '        ["nvidia-smi", "--query-gpu=name,memory.total,memory.free", "--format=csv,noheader"],',
+    '        capture_output=True, text=True, timeout=5',
+    '    )',
+    '    if smi.returncode == 0 and smi.stdout.strip():',
+    '        print(f"[Colab GPU] {smi.stdout.strip()}", flush=True)',
+    'except Exception:',
+    '    pass',
+    '',
+    'run_env = os.environ.copy()',
+    'run_env["PYTHONUNBUFFERED"] = "1"',
+    'for k, v in (CFG.get("env") or {}).items():',
+    '    run_env[str(k)] = str(v)',
+    '',
+    'cmd_str = str(CFG["command"]).strip()',
+    'kind = CFG["kind"]',
+    'if kind == "shell":',
+    '    popen_cmd = ["/bin/bash", "-lc", cmd_str]',
+    'else:',
+    '    tokens = []',
+    '    try:',
+    '        tokens = shlex.split(cmd_str)',
+    '    except Exception:',
+    '        tokens = []',
+    '    if tokens and tokens[0] in ("python", "python3"):',
+    '        popen_cmd = ["/bin/bash", "-lc", cmd_str]',
+    '    elif tokens and tokens[0].endswith(".py") and os.path.isfile(tokens[0]):',
+    '        popen_cmd = [sys.executable, "-u", *tokens]',
+    '    else:',
+    '        popen_cmd = [sys.executable, "-u", "-c", cmd_str]',
+    '',
+    'proc = subprocess.Popen(',
+    '    popen_cmd,',
+    '    stdout=subprocess.PIPE,',
+    '    stderr=subprocess.STDOUT,',
+    '    text=True,',
+    '    bufsize=1,',
+    '    env=run_env,',
+    ')',
+    'assert proc.stdout is not None',
+    'for line in proc.stdout:',
+    '    sys.stdout.write(line)',
+    '    sys.stdout.flush()',
+    'rc = proc.wait()',
+    'print(f"__THETEAM_COLAB_EXIT__={rc}", flush=True)',
+    'if rc != 0:',
+    '    raise SystemExit(rc)',
+    '',
+  ].join('\n');
+}
+
+export interface ColabDriverOptions {
+  /** Optional command-resolution hook used by unit tests to invoke a fake colab CLI via Node. */
+  resolveSpawn?: (bin: string, args: string[]) => { command: string; args: string[] };
+}
+
+export class ColabComputeDriver {
+  private readonly jobsRoot: string;
+  private readonly activeProcs = new Map<string, { child: ChildProcess; sessionName: string }>();
+  private readonly jobExitListeners = new Set<(jobId: string) => void>();
+  private pendingLogin: PendingLoginSession | null = null;
+  private cachedStatus: { ts: number; snapshot: ColabStatusSnapshot } | null = null;
+
+  constructor(
+    private readonly store: HarnessStore,
+    private readonly options: ColabDriverOptions = {},
+  ) {
+    this.jobsRoot = path.join(store.dataDir, 'colab-jobs');
+    fs.mkdirSync(this.jobsRoot, { recursive: true });
+    this.reconcileStaleJobsOnStartup();
+  }
+
+  private resolveSpawnTarget(bin: string, args: string[]): { command: string; args: string[] } {
+    return this.options.resolveSpawn ? this.options.resolveSpawn(bin, args) : { command: bin, args };
+  }
+
+  onJobExit(listener: (jobId: string) => void): () => void {
+    this.jobExitListeners.add(listener);
+    return () => {
+      this.jobExitListeners.delete(listener);
+    };
+  }
+
+  private emitJobExit(jobId: string): void {
+    for (const listener of this.jobExitListeners) {
+      try {
+        listener(jobId);
+      } catch {
+        // ignore listener error
+      }
+    }
+  }
+
+  private reconcileStaleJobsOnStartup(): void {
+    try {
+      const dirs = fs.readdirSync(this.jobsRoot, { withFileTypes: true });
+      for (const d of dirs) {
+        if (!d.isDirectory()) continue;
+        const metaPath = path.join(this.jobsRoot, d.name, 'meta.json');
+        if (!fs.existsSync(metaPath)) continue;
+        try {
+          const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as ColabJobMeta;
+          if (meta.status === 'running') {
+            meta.status = 'failed';
+            meta.exitCode = -1;
+            meta.finishedAt = meta.finishedAt || new Date().toISOString();
+            fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2), 'utf8');
+            try {
+              fs.appendFileSync(
+                meta.logFile,
+                `\n[Colab] 应用重启，已将前序未完成作业标记为终止（会话 ${meta.colabSessionName || ''} 如仍在云端运行，可在 Colab 面板点击「停止全部会话」）。\n`,
+                'utf8',
+              );
+            } catch {
+              // ignore
+            }
+          }
+        } catch {
+          // ignore corrupt meta
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  getPreferences(): ColabComputePreferences {
+    return this.store.getColabComputePreferences();
+  }
+
+  setPreferences(patch: Partial<ColabComputePreferences>): ColabComputePreferences {
+    this.cachedStatus = null;
+    return this.store.setColabComputePreferences(patch);
+  }
+
+  private getColabBin(): string | null {
+    return resolveColabBinaryPath(this.getPreferences().colabBinPath);
+  }
+
+  private async runColabSync(
+    bin: string,
+    args: string[],
+    timeoutMs = 20_000,
+  ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+    return new Promise((resolve) => {
+      const target = this.resolveSpawnTarget(bin, args);
+      const child = spawn(target.command, target.args, {
+        env: buildColabEnv(bin),
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      let stdout = '';
+      let stderr = '';
+      let done = false;
+      const finish = (exitCode: number) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve({ exitCode, stdout, stderr });
+      };
+      const timer = setTimeout(() => {
+        killProcessTree(child, `colab:${args[0] || 'cmd'}:timeout`);
+        finish(124);
+      }, timeoutMs);
+      child.stdout?.on('data', (c: Buffer) => { stdout += c.toString('utf8'); });
+      child.stderr?.on('data', (c: Buffer) => { stderr += c.toString('utf8'); });
+      child.on('error', (err) => {
+        stderr += `\n${err.message}`;
+        finish(1);
+      });
+      child.on('close', (code) => finish(code ?? 1));
+    });
+  }
+
+  async installCli(): Promise<ColabCliInstallResult> {
+    const existingBin = this.getColabBin();
+    let beforeVersion: string | null = null;
+    if (existingBin) {
+      const ver = await this.runColabSync(existingBin, ['version'], 8_000);
+      if (ver.exitCode === 0) {
+        beforeVersion = stripAnsi(ver.stdout).replace(/^Version:\s*/i, '').trim() || null;
+      }
+    }
+
+    const bootLogs: string[] = [];
+    let uvBin = resolveUvBinary();
+    if (!uvBin) {
+      const boot = await bootstrapUvBinary();
+      if (boot.logs) bootLogs.push(boot.logs);
+      uvBin = boot.uvBin;
+    }
+
+    let installer: { tool: 'uv' | 'pip'; bin: string } | null = uvBin
+      ? { tool: 'uv', bin: uvBin }
+      : null;
+
+    if (!installer) {
+      const pyBin = resolvePythonBinary();
+      if (pyBin) installer = { tool: 'pip', bin: pyBin };
+    }
+
+    if (!installer) {
+      return {
+        ok: false,
+        beforeVersion,
+        message: '自动安装 uv 失败且本机未找到 Python 3.12+，请检查网络连接（能否访问 astral.sh / GitHub）后重试。',
+        logs: bootLogs.join('\n').slice(-2500),
+      };
+    }
+
+    // With uv, `--python ">=3.12"` automatically downloads an isolated managed Python 3.12+
+    // even on a clean Windows PC with zero Python / zero WSL!
+    const args =
+      installer.tool === 'uv'
+        ? ['tool', 'install', '--upgrade', '--python', '>=3.12', 'google-colab-cli']
+        : ['-m', 'pip', 'install', '--user', '--upgrade', 'google-colab-cli'];
+
+    try {
+      const { stdout, stderr } = await execFileAsync(installer.bin, args, {
+        env: buildColabEnv(installer.bin),
+        timeout: 240_000,
+        maxBuffer: 8 * 1024 * 1024,
+        windowsHide: true,
+      });
+      const logs = [...bootLogs, stdout || '', stderr || ''].filter(Boolean).join('\n').trim();
+      this.cachedStatus = null;
+      const newBin = this.getColabBin();
+      let afterVersion: string | null = null;
+      if (newBin) {
+        const ver = await this.runColabSync(newBin, ['version'], 8_000);
+        if (ver.exitCode === 0) {
+          afterVersion = stripAnsi(ver.stdout).replace(/^Version:\s*/i, '').trim() || null;
+        }
+      }
+      if (!newBin) {
+        return {
+          ok: false,
+          beforeVersion,
+          afterVersion,
+          message: '安装命令执行完成，但未在 PATH / ~/.local/bin 中找到 colab 可执行文件。',
+          logs: logs.slice(-2000),
+        };
+      }
+      return {
+        ok: true,
+        beforeVersion,
+        afterVersion,
+        binaryPath: newBin,
+        message: `Google Colab CLI 安装成功（${afterVersion ? `v${afterVersion}` : newBin}）`,
+        logs: logs.slice(-2000),
+      };
+    } catch (err) {
+      const e = err as { stdout?: string; stderr?: string; message?: string };
+      const logs = `${e.stdout || ''}\n${e.stderr || ''}\n${e.message || ''}`.trim();
+      return {
+        ok: false,
+        beforeVersion,
+        message: `安装 google-colab-cli 失败：${(e.message || '请检查网络/代理及 Python >= 3.12').slice(0, 200)}`,
+        logs: logs.slice(-2500),
+      };
+    }
+  }
+
+  async getStatus(opts?: { force?: boolean }): Promise<ColabStatusSnapshot> {
+    if (!opts?.force && this.cachedStatus && Date.now() - this.cachedStatus.ts < 20_000) {
+      return {
+        ...this.cachedStatus.snapshot,
+        prefs: this.getPreferences(),
+        loginPending: this.pendingLogin && !this.pendingLogin.closed
+          ? {
+              loginId: this.pendingLogin.loginId,
+              authUrl: this.pendingLogin.authUrl,
+              startedAt: this.pendingLogin.startedAt,
+            }
+          : null,
+      };
+    }
+
+    const prefs = this.getPreferences();
+    const bin = this.getColabBin();
+    const checkedAt = new Date().toISOString();
+    const loginPending =
+      this.pendingLogin && !this.pendingLogin.closed
+        ? {
+            loginId: this.pendingLogin.loginId,
+            authUrl: this.pendingLogin.authUrl,
+            startedAt: this.pendingLogin.startedAt,
+          }
+        : null;
+
+    if (!bin) {
+      const snap: ColabStatusSnapshot = {
+        cliInstalled: false,
+        cliVersion: null,
+        cliPath: null,
+        authenticated: false,
+        sessions: [],
+        prefs,
+        loginPending,
+        checkedAt,
+      };
+      this.cachedStatus = { ts: Date.now(), snapshot: snap };
+      return snap;
+    }
+
+    const [verRes, usageRes] = await Promise.all([
+      this.runColabSync(bin, ['version'], 8_000),
+      this.runColabSync(bin, ['usage'], 15_000),
+    ]);
+    const cliVersion =
+      verRes.exitCode === 0
+        ? stripAnsi(verRes.stdout).replace(/^Version:\s*/i, '').trim() || null
+        : null;
+
+    const combinedUsage = `${usageRes.stdout}\n${usageRes.stderr}`;
+    const parsedUsage = usageRes.exitCode === 0 ? parseColabUsageOutput(usageRes.stdout) : undefined;
+    const needsAuth =
+      !parsedUsage &&
+      /To authorize colab-cli|Enter the authorization code|EOFError|No valid default credentials/i.test(
+        combinedUsage,
+      );
+
+    let sessions: ColabSessionInfo[] = [];
+    let error: string | undefined;
+    const authenticated = Boolean(parsedUsage);
+    if (authenticated) {
+      const sessRes = await this.runColabSync(bin, ['sessions'], 12_000);
+      if (sessRes.exitCode === 0) {
+        sessions = parseColabSessionsOutput(sessRes.stdout);
+      }
+    } else if (!needsAuth && usageRes.exitCode !== 0) {
+      error = stripAnsi(usageRes.stderr || usageRes.stdout).trim().slice(0, 300) || `colab usage exit ${usageRes.exitCode}`;
+    }
+
+    const snap: ColabStatusSnapshot = {
+      cliInstalled: true,
+      cliVersion,
+      cliPath: bin,
+      authenticated,
+      usage: parsedUsage,
+      sessions,
+      prefs,
+      loginPending,
+      error,
+      checkedAt,
+    };
+    this.cachedStatus = { ts: Date.now(), snapshot: snap };
+    return snap;
+  }
+
+  async startLogin(): Promise<ColabLoginStartResult> {
+    const bin = this.getColabBin();
+    if (!bin) {
+      return {
+        ok: false,
+        alreadyAuthenticated: false,
+        message: '尚未安装 Google Colab CLI，请先点击「一键安装 Colab CLI」。',
+      };
+    }
+
+    this.cancelLogin();
+
+    return new Promise<ColabLoginStartResult>((resolve) => {
+      const target = this.resolveSpawnTarget(bin, ['usage']);
+      const child = spawn(target.command, target.args, {
+        env: buildColabEnv(bin),
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      const loginId = `colab-login-${randomBytes(6).toString('hex')}`;
+      let stdoutBuf = '';
+      let stderrBuf = '';
+      let settled = false;
+
+      const finish = (res: ColabLoginStartResult) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(probeTimer);
+        resolve(res);
+      };
+
+      const checkOutput = () => {
+        const combined = `${stderrBuf}\n${stdoutBuf}`;
+        const url = extractColabOAuthUrl(combined);
+        if (url && /Enter the authorization code/i.test(combined)) {
+          const ttlTimer = setTimeout(() => {
+            if (this.pendingLogin?.loginId === loginId) {
+              this.cancelLogin();
+            }
+          }, LOGIN_SESSION_TTL_MS);
+          ttlTimer.unref?.();
+          this.pendingLogin = {
+            loginId,
+            authUrl: url,
+            startedAt: new Date().toISOString(),
+            child,
+            stdoutBuf,
+            stderrBuf,
+            timer: ttlTimer,
+            closed: false,
+          };
+          finish({
+            ok: true,
+            alreadyAuthenticated: false,
+            loginId,
+            authUrl: url,
+            message: '请在浏览器中完成 Google 授权，并将页面显示的授权码粘贴回来。',
+          });
+        }
+      };
+
+      const probeTimer = setTimeout(() => {
+        killProcessTree(child, 'colab:login-start-timeout');
+        finish({
+          ok: false,
+          alreadyAuthenticated: false,
+          message: `等待 Google 授权链接超时，请检查本机代理是否可访问 Google。${stripAnsi(stderrBuf).slice(-200)}`,
+        });
+      }, 20_000);
+
+      child.stdout?.on('data', (c: Buffer) => {
+        const s = c.toString('utf8');
+        stdoutBuf += s;
+        if (this.pendingLogin?.loginId === loginId) this.pendingLogin.stdoutBuf += s;
+        checkOutput();
+      });
+      child.stderr?.on('data', (c: Buffer) => {
+        const s = c.toString('utf8');
+        stderrBuf += s;
+        if (this.pendingLogin?.loginId === loginId) this.pendingLogin.stderrBuf += s;
+        checkOutput();
+      });
+      child.on('error', (err) => {
+        if (this.pendingLogin?.loginId === loginId) {
+          this.pendingLogin.closed = true;
+          clearTimeout(this.pendingLogin.timer);
+          this.pendingLogin = null;
+        }
+        finish({ ok: false, alreadyAuthenticated: false, message: `启动 colab 登录失败：${err.message}` });
+      });
+      child.on('close', (code) => {
+        if (this.pendingLogin?.loginId === loginId) {
+          this.pendingLogin.closed = true;
+          clearTimeout(this.pendingLogin.timer);
+          this.pendingLogin = null;
+        }
+        if (settled) return;
+        const usage = code === 0 ? parseColabUsageOutput(stdoutBuf) : undefined;
+        if (usage) {
+          this.cachedStatus = null;
+          this.setPreferences({ enabled: true });
+          finish({
+            ok: true,
+            alreadyAuthenticated: true,
+            usage,
+            message: '已检测到本机已登录 Google Colab 账号。',
+          });
+        } else {
+          finish({
+            ok: false,
+            alreadyAuthenticated: false,
+            message:
+              stripAnsi(stderrBuf || stdoutBuf).trim().slice(-300) ||
+              `colab 登录进程退出 (code ${code ?? 1})`,
+          });
+        }
+      });
+    });
+  }
+
+  async submitLoginCode(loginId: string, code: string): Promise<ColabLoginSubmitResult> {
+    const cleanCode = code.trim();
+    if (!cleanCode) {
+      return { ok: false, authenticated: false, message: '授权码不能为空。' };
+    }
+    const pending = this.pendingLogin;
+    if (!pending || pending.closed || (loginId && pending.loginId !== loginId)) {
+      return {
+        ok: false,
+        authenticated: false,
+        message: '登录会话已过期或不存在，请重新点击「登录我的 Google 账号」。',
+      };
+    }
+
+    return new Promise<ColabLoginSubmitResult>((resolve) => {
+      let done = false;
+      const finish = (res: ColabLoginSubmitResult) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        clearTimeout(pending.timer);
+        if (this.pendingLogin?.loginId === pending.loginId) {
+          this.pendingLogin = null;
+        }
+        resolve(res);
+      };
+
+      const timer = setTimeout(() => {
+        killProcessTree(pending.child, 'colab:login-submit-timeout');
+        finish({
+          ok: false,
+          authenticated: false,
+          message: '换取 Google OAuth 令牌超时，请确认代理畅通后重试。',
+        });
+      }, 35_000);
+
+      pending.child.once('close', (exitCode) => {
+        pending.closed = true;
+        const usage = exitCode === 0 ? parseColabUsageOutput(pending.stdoutBuf) : undefined;
+        const stderrClean = stripAnsi(pending.stderrBuf).trim();
+        const keyringWarn = /Could not save the OAuth token to the OS keyring/i.test(stderrClean);
+        if (exitCode === 0 && usage) {
+          this.cachedStatus = null;
+          this.setPreferences({ enabled: true });
+          finish({
+            ok: true,
+            authenticated: true,
+            usage,
+            message: keyringWarn
+              ? '授权验证通过，但系统凭据库未能保存令牌（可能是 Windows 凭据长度限制），建议检查系统凭据管理器或使用 gcloud ADC。'
+              : 'Google Colab 账号绑定成功！已自动启用云端 GPU 节点。',
+          });
+        } else {
+          finish({
+            ok: false,
+            authenticated: false,
+            message:
+              stderrClean.slice(-300) ||
+              stripAnsi(pending.stdoutBuf).trim().slice(-300) ||
+              `授权码校验失败 (exit ${exitCode ?? 1})`,
+          });
+        }
+      });
+
+      try {
+        pending.child.stdin?.write(`${cleanCode}\n`, 'utf8');
+        pending.child.stdin?.end();
+      } catch (err) {
+        finish({
+          ok: false,
+          authenticated: false,
+          message: `提交授权码失败：${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+    });
+  }
+
+  cancelLogin(): void {
+    const pending = this.pendingLogin;
+    if (!pending) return;
+    this.pendingLogin = null;
+    pending.closed = true;
+    clearTimeout(pending.timer);
+    if (pending.child.exitCode === null) {
+      killProcessTree(pending.child, 'colab:login-cancel');
+    }
+  }
+
+  async logout(): Promise<{ ok: boolean; message: string }> {
+    this.cancelLogin();
+    const bin = this.getColabBin();
+    this.cachedStatus = null;
+    if (!bin) {
+      this.setPreferences({ enabled: false });
+      return { ok: true, message: '已退出 Colab 绑定。' };
+    }
+    const res = await this.runColabSync(bin, ['logout'], 15_000);
+    this.setPreferences({ enabled: false });
+    return {
+      ok: res.exitCode === 0,
+      message:
+        res.exitCode === 0
+          ? '已清除本地 Google Colab 授权令牌并退出登录。'
+          : stripAnsi(res.stderr || res.stdout).trim() || '退出登录完成。',
+    };
+  }
+
+  async stopSessions(opts: { session?: string; all?: boolean }): Promise<{ ok: boolean; message: string }> {
+    const bin = this.getColabBin();
+    if (!bin) {
+      return { ok: false, message: '尚未安装 Colab CLI。' };
+    }
+    const args = opts.all
+      ? ['stop', '--all']
+      : opts.session?.trim()
+        ? ['stop', '-s', opts.session.trim()]
+        : ['stop', '--all'];
+    const res = await this.runColabSync(bin, args, 25_000);
+    this.cachedStatus = null;
+    const out = stripAnsi(res.stdout || res.stderr).trim();
+    return {
+      ok: res.exitCode === 0,
+      message: out || (res.exitCode === 0 ? '已停止并释放 Colab 云端会话。' : `停止会话失败 (code ${res.exitCode})`),
+    };
+  }
+
+  async getMetrics(opts?: { force?: boolean }): Promise<ComputeNodeMetrics> {
+    const snap = await this.getStatus(opts);
+    const activeJobs = this.listJobs().filter((j) => j.status === 'running').length;
+    const gpus: ComputeGpuMetric[] = [];
+    if (snap.authenticated) {
+      const activeAcc =
+        snap.sessions[0]?.hardware && snap.sessions[0].hardware !== 'CPU'
+          ? snap.sessions[0].hardware
+          : snap.prefs.defaultAccelerator !== 'CPU'
+            ? snap.prefs.defaultAccelerator
+            : null;
+      if (activeAcc) {
+        gpus.push({
+          index: 0,
+          name: `Google Colab ${activeAcc}${snap.prefs.highMem ? ' (High-RAM)' : ''} · 按需云端`,
+          memoryUsedMiB: 0,
+          memoryTotalMiB: GPU_VRAM_MIB_HINT[activeAcc.toUpperCase()] ?? 16384,
+          utilizationPct: snap.sessions.length > 0 ? 50 : 0,
+        });
+      }
+    }
+
+    return {
+      nodeId: COLAB_COMPUTE_NODE_ID,
+      name: 'Google Colab 云端 GPU',
+      online: snap.cliInstalled && snap.authenticated,
+      agentVersion: snap.cliVersion || undefined,
+      route: snap.cliInstalled && snap.authenticated ? 'colab' : 'offline',
+      platform: 'linux (Colab Cloud)',
+      gpus,
+      runtimes: snap.authenticated
+        ? { python: 'Python 3 (CUDA / PyTorch / CuPy · Linux Cloud)' }
+        : {},
+      activeJobsCount: Math.max(activeJobs, snap.usage?.activeAssignments ?? 0),
+      myActiveJobsCount: activeJobs,
+      colab: {
+        cliInstalled: snap.cliInstalled,
+        authenticated: snap.authenticated,
+        balanceUnits: snap.usage?.balanceUnits,
+        usageRateHourly: snap.usage?.usageRateHourly,
+        activeAssignments: snap.usage?.activeAssignments,
+        defaultAccelerator: snap.prefs.defaultAccelerator,
+        highMem: snap.prefs.highMem,
+        autoStopAfterJob: snap.prefs.autoStopAfterJob,
+        sessions: snap.sessions,
+      },
+      error: !snap.cliInstalled
+        ? '未安装 google-colab-cli'
+        : !snap.authenticated
+          ? snap.error || '尚未登录 Google 账号'
+          : undefined,
+      checkedAt: snap.checkedAt,
+    };
+  }
+
+  private readJobMeta(jobId: string): ColabJobMeta | null {
+    const safeId = jobId.replace(/[^A-Za-z0-9._-]/g, '');
+    const metaPath = path.join(this.jobsRoot, safeId, 'meta.json');
+    if (!fs.existsSync(metaPath)) return null;
+    try {
+      return JSON.parse(fs.readFileSync(metaPath, 'utf8')) as ColabJobMeta;
+    } catch {
+      return null;
+    }
+  }
+
+  private writeJobMeta(meta: ColabJobMeta): void {
+    const dir = path.join(this.jobsRoot, meta.id);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify(meta, null, 2), 'utf8');
+  }
+
+  private appendLog(logFile: string, text: string): void {
+    try {
+      fs.appendFileSync(logFile, text, 'utf8');
+    } catch {
+      // ignore
+    }
+  }
+
+  listJobs(): ComputeJobRecord[] {
+    const out: ComputeJobRecord[] = [];
+    try {
+      const dirs = fs.readdirSync(this.jobsRoot, { withFileTypes: true });
+      for (const d of dirs) {
+        if (!d.isDirectory()) continue;
+        const meta = this.readJobMeta(d.name);
+        if (meta) {
+          const { logFile: _lf, workspaceRoot: _wr, remoteSubdir: _rs, pullPaths: _pp, keepSession: _ks, ...rec } = meta;
+          out.push(rec);
+        }
+      }
+    } catch {
+      // ignore
+    }
+    out.sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt));
+    return out;
+  }
+
+  getJobLogs(jobId: string, offset = 0): ComputeJobLogsResult {
+    const meta = this.readJobMeta(jobId);
+    if (!meta) throw new Error(`未找到 Colab 作业：${jobId}`);
+    const safeOffset = Math.max(0, Math.floor(offset));
+    let content = '';
+    let nextOffset = safeOffset;
+    let truncated = false;
+
+    if (fs.existsSync(meta.logFile)) {
+      const st = fs.statSync(meta.logFile);
+      const maxChunk = 128 * 1024;
+      const start = Math.min(safeOffset, st.size);
+      const len = Math.min(maxChunk, st.size - start);
+      if (len > 0) {
+        const fd = fs.openSync(meta.logFile, 'r');
+        try {
+          const buf = Buffer.allocUnsafe(len);
+          const bytesRead = fs.readSync(fd, buf, 0, len, start);
+          content = buf.subarray(0, bytesRead).toString('utf8');
+          nextOffset = start + bytesRead;
+          truncated = nextOffset < st.size;
+        } finally {
+          fs.closeSync(fd);
+        }
+      } else {
+        nextOffset = st.size;
+      }
+    }
+
+    const { logFile: _lf, workspaceRoot: _wr, remoteSubdir: _rs, pullPaths: _pp, keepSession: _ks, ...job } = meta;
+    return { job, offset: safeOffset, nextOffset, content, truncated };
+  }
+
+  async startJob(input: RunComputeJobInput): Promise<ComputeJobRecord> {
+    if (input.kind === 'matlab') {
+      throw new Error(
+        'Google Colab 为云端 Linux 环境，无法直接运行商业版 MATLAB；建议让 AI 把耗时计算核改写为 GPU Python（PyTorch / CuPy / Numba CUDA）并用 scipy.io.savemat 导出 .mat，在本机与原 MATLAB 数值对拍后再提交到 Colab A100/L4/H100 跑全量！',
+      );
+    }
+
+    const bin = this.getColabBin();
+    if (!bin) {
+      throw new Error('尚未安装 Google Colab CLI，请先在「算力设备 → Google Colab」中点击一键安装。');
+    }
+
+    const prefs = this.getPreferences();
+    const accelerator: ColabAccelerator = input.colabAccelerator || prefs.defaultAccelerator || 'L4';
+    const highMem = input.colabHighMem !== undefined ? Boolean(input.colabHighMem) : prefs.highMem;
+    const keepSession =
+      input.colabKeepSession !== undefined ? Boolean(input.colabKeepSession) : !prefs.autoStopAfterJob;
+
+    const jobId = `colab-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`;
+    const sessionName = `tt-${jobId.slice(-8)}`;
+    const jobDir = path.join(this.jobsRoot, jobId);
+    fs.mkdirSync(jobDir, { recursive: true });
+    const logFile = path.join(jobDir, 'output.log');
+    fs.writeFileSync(logFile, '', 'utf8');
+
+    const meta: ColabJobMeta = {
+      id: jobId,
+      nodeId: COLAB_COMPUTE_NODE_ID,
+      label: input.label?.trim() || `${accelerator} ${input.kind.toUpperCase()} 任务`,
+      kind: input.kind,
+      command: input.command.trim(),
+      cwd: input.workspaceRoot ? '/content/workspace' : '/content',
+      status: 'running',
+      colabSessionName: sessionName,
+      colabAccelerator: accelerator,
+      colabHighMem: highMem,
+      startedAt: new Date().toISOString(),
+      logFile,
+      workspaceRoot: input.workspaceRoot,
+      remoteSubdir: input.subdir,
+      pullPaths: input.pullPaths,
+      keepSession,
+    };
+    this.writeJobMeta(meta);
+
+    // Launch full Colab provisioning + execution + auto-pull + guaranteed auto-stop in background
+    void this.executeJobLifecycle(bin, meta, input).catch(() => {});
+
+    const { logFile: _lf, workspaceRoot: _wr, remoteSubdir: _rs, pullPaths: _pp, keepSession: _ks, ...rec } = meta;
+    return rec;
+  }
+
+  private async executeJobLifecycle(
+    bin: string,
+    meta: ColabJobMeta,
+    input: RunComputeJobInput,
+  ): Promise<void> {
+    const sessionName = meta.colabSessionName!;
+    const acc = meta.colabAccelerator || 'L4';
+    const highMem = Boolean(meta.colabHighMem);
+    const jobDir = path.join(this.jobsRoot, meta.id);
+    let sessionCreated = false;
+    let finalExitCode = 1;
+    let killedByUser = false;
+
+    const isKilled = () => {
+      const latest = this.readJobMeta(meta.id);
+      return latest?.status === 'killed';
+    };
+
+    try {
+      this.appendLog(
+        meta.logFile,
+        `[Colab] 正在申请云端实例（规格：${acc}${highMem ? ' · 大内存' : ''}，会话：${sessionName}）...\n`,
+      );
+      const newArgs = buildColabNewArgs(sessionName, acc, highMem);
+      const newRes = await this.runColabSync(bin, newArgs, 90_000);
+      if (newRes.stdout.trim()) this.appendLog(meta.logFile, `${stripAnsi(newRes.stdout).trim()}\n`);
+      if (newRes.exitCode !== 0) {
+        const errOut = stripAnsi(newRes.stderr || newRes.stdout).trim();
+        this.appendLog(meta.logFile, `[Colab Error] 申请云端实例失败：${errOut || `exit ${newRes.exitCode}`}\n`);
+        finalExitCode = newRes.exitCode || 1;
+        return;
+      }
+      sessionCreated = true;
+      this.cachedStatus = null;
+
+      if (isKilled()) {
+        killedByUser = true;
+        return;
+      }
+
+      // Sync workspace files as a single gzipped JSON bundle for fast upload
+      let hasWorkspaceBundle = false;
+      const bundleRemoteName = `_theteam_ws_${meta.id}.json.gz`;
+      if (input.workspaceRoot && input.syncWorkspace !== false && fs.existsSync(input.workspaceRoot)) {
+        const localBundle = path.join(jobDir, bundleRemoteName);
+        const packed = buildWorkspaceBundleGz(input.workspaceRoot, localBundle);
+        if (packed.fileCount > 0) {
+          this.appendLog(
+            meta.logFile,
+            `[Colab] 正在上传工作区代码包（${packed.fileCount} 个文件，${(packed.totalBytes / 1024).toFixed(1)} KB${packed.skippedLarge > 0 ? `，已跳过 ${packed.skippedLarge} 个大文件` : ''}）...\n`,
+          );
+          const upRes = await this.runColabSync(
+            bin,
+            ['upload', '-s', sessionName, localBundle, bundleRemoteName],
+            120_000,
+          );
+          try {
+            fs.unlinkSync(localBundle);
+          } catch {
+            // ignore
+          }
+          if (upRes.exitCode !== 0) {
+            this.appendLog(
+              meta.logFile,
+              `[Colab Error] 上传工作区失败：${stripAnsi(upRes.stderr || upRes.stdout).trim()}\n`,
+            );
+            finalExitCode = upRes.exitCode || 1;
+            return;
+          }
+          hasWorkspaceBundle = true;
+        } else {
+          try {
+            fs.unlinkSync(localBundle);
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      if (isKilled()) {
+        killedByUser = true;
+        return;
+      }
+
+      // Write runner script and stream execution output live to output.log
+      const runnerPath = path.join(jobDir, 'runner.py');
+      const runnerSrc = buildColabRemoteRunnerScript({
+        kind: input.kind === 'shell' ? 'shell' : 'python',
+        command: input.command.trim(),
+        hasWorkspaceBundle,
+        bundleRemoteName,
+        env: input.env,
+      });
+      fs.writeFileSync(runnerPath, runnerSrc, 'utf8');
+
+      this.appendLog(meta.logFile, `[Colab] 开始在云端执行 ${input.kind.toUpperCase()} 任务...\n`);
+      let sentinelExit: number | null = null;
+      const execExit = await new Promise<number>((resolve) => {
+        const target = this.resolveSpawnTarget(bin, ['exec', '-s', sessionName, '--timeout', '0', '-f', runnerPath]);
+        const child = spawn(
+          target.command,
+          target.args,
+          {
+            env: buildColabEnv(bin),
+            stdio: ['ignore', 'pipe', 'pipe'],
+            windowsHide: true,
+          },
+        );
+        this.activeProcs.set(meta.id, { child, sessionName });
+
+        const onChunk = (buf: Buffer) => {
+          const text = stripAnsi(buf.toString('utf8'));
+          const m = text.match(/__THETEAM_COLAB_EXIT__=(-?\d+)/);
+          if (m) {
+            sentinelExit = Number(m[1]);
+          }
+          const cleaned = text.replace(/__THETEAM_COLAB_EXIT__=-?\d+\r?\n?/g, '');
+          if (cleaned) this.appendLog(meta.logFile, cleaned);
+        };
+        child.stdout?.on('data', onChunk);
+        child.stderr?.on('data', onChunk);
+        child.on('error', (err) => {
+          this.appendLog(meta.logFile, `\n[Colab Error] ${err.message}\n`);
+          this.activeProcs.delete(meta.id);
+          resolve(1);
+        });
+        child.on('close', (code) => {
+          this.activeProcs.delete(meta.id);
+          resolve(code ?? 1);
+        });
+      });
+
+      if (isKilled()) {
+        killedByUser = true;
+        return;
+      }
+
+      finalExitCode = sentinelExit !== null ? sentinelExit : execExit;
+
+      // Auto-download requested output files back to local workspace BEFORE stopping the VM!
+      if (input.workspaceRoot && Array.isArray(input.pullPaths) && input.pullPaths.length > 0) {
+        const destBase = path.join(input.workspaceRoot, 'compute_outputs');
+        fs.mkdirSync(destBase, { recursive: true });
+        for (const rawRel of input.pullPaths) {
+          const cleanRel = String(rawRel || '').trim().replace(/^[/\\]+/, '').replace(/\\/g, '/');
+          if (!cleanRel || cleanRel.split('/').includes('..')) continue;
+          const remotePath = hasWorkspaceBundle ? `/content/workspace/${cleanRel}` : `/content/${cleanRel}`;
+          const localDest = path.resolve(destBase, cleanRel);
+          if (!localDest.startsWith(path.resolve(destBase))) continue;
+          fs.mkdirSync(path.dirname(localDest), { recursive: true });
+          const dlRes = await this.runColabSync(
+            bin,
+            ['download', '-s', sessionName, remotePath, localDest],
+            120_000,
+          );
+          if (dlRes.exitCode === 0) {
+            this.appendLog(meta.logFile, `[Colab] 已拉回产物：compute_outputs/${cleanRel}\n`);
+          } else {
+            this.appendLog(
+              meta.logFile,
+              `[Colab Warning] 拉回产物失败 (${cleanRel})：${stripAnsi(dlRes.stderr || dlRes.stdout).trim()}\n`,
+            );
+          }
+        }
+      }
+    } finally {
+      this.activeProcs.delete(meta.id);
+      if (sessionCreated && (!meta.keepSession || killedByUser)) {
+        const stopRes = await this.runColabSync(bin, ['stop', '-s', sessionName], 25_000);
+        this.appendLog(
+          meta.logFile,
+          stopRes.exitCode === 0
+            ? `[Colab] 已自动销毁会话 ${sessionName} 并释放云端 GPU，停止计费。\n`
+            : `[Colab Warning] 自动释放会话 ${sessionName} 返回异常（请检查 Colab 面板确认是否已停止）。\n`,
+        );
+        this.cachedStatus = null;
+      } else if (sessionCreated && meta.keepSession) {
+        this.appendLog(
+          meta.logFile,
+          `[Colab] 已按配置保留云端会话 ${sessionName}（注意：活跃会话会持续消耗 Compute Units，用完请及时点击停止）。\n`,
+        );
+      }
+
+      const latest = this.readJobMeta(meta.id) || meta;
+      if (latest.status !== 'killed') {
+        latest.status = finalExitCode === 0 ? 'completed' : 'failed';
+        latest.exitCode = finalExitCode;
+      }
+      latest.finishedAt = new Date().toISOString();
+      this.writeJobMeta(latest);
+      this.emitJobExit(meta.id);
+    }
+  }
+
+  async killJob(jobId: string): Promise<ComputeJobRecord> {
+    const meta = this.readJobMeta(jobId);
+    if (!meta) throw new Error(`未找到 Colab 作业：${jobId}`);
+    meta.status = 'killed';
+    meta.exitCode = -1;
+    meta.finishedAt = new Date().toISOString();
+    this.writeJobMeta(meta);
+    this.appendLog(meta.logFile, '\n[Colab] 用户已终止任务，正在销毁云端实例...\n');
+
+    const active = this.activeProcs.get(jobId);
+    if (active) {
+      killProcessTree(active.child, `colab:killJob:${jobId}`);
+      this.activeProcs.delete(jobId);
+    }
+    const bin = this.getColabBin();
+    if (bin && meta.colabSessionName) {
+      await this.runColabSync(bin, ['stop', '-s', meta.colabSessionName], 20_000);
+      this.cachedStatus = null;
+    }
+    this.emitJobExit(jobId);
+
+    const { logFile: _lf, workspaceRoot: _wr, remoteSubdir: _rs, pullPaths: _pp, keepSession: _ks, ...rec } = meta;
+    return rec;
+  }
+
+  deleteJob(jobId: string): { ok: boolean; deletedJobId: string } {
+    const meta = this.readJobMeta(jobId);
+    if (!meta) return { ok: true, deletedJobId: jobId };
+    if (meta.status === 'running') {
+      throw new Error('运行中的 Colab 作业不可直接删除，请先点击「终止」。');
+    }
+    fs.rmSync(path.join(this.jobsRoot, meta.id), { recursive: true, force: true });
+    return { ok: true, deletedJobId: jobId };
+  }
+
+  cleanupJobs(opts?: {
+    statuses?: Array<'failed' | 'killed' | 'completed'>;
+    jobIds?: string[];
+  }): { ok: boolean; deletedIds: string[]; deletedCount: number } {
+    const jobs = this.listJobs();
+    const statusSet =
+      Array.isArray(opts?.statuses) && opts.statuses.length > 0
+        ? new Set(opts.statuses)
+        : new Set<'failed' | 'killed' | 'completed'>(['failed', 'killed']);
+    const idSet =
+      Array.isArray(opts?.jobIds) && opts.jobIds.length > 0
+        ? new Set(opts.jobIds)
+        : null;
+    const deletedIds: string[] = [];
+    for (const j of jobs) {
+      if (j.status === 'running') continue;
+      if (idSet ? !idSet.has(j.id) : !statusSet.has(j.status)) continue;
+      try {
+        fs.rmSync(path.join(this.jobsRoot, j.id), { recursive: true, force: true });
+        deletedIds.push(j.id);
+      } catch {
+        // ignore
+      }
+    }
+    return { ok: true, deletedIds, deletedCount: deletedIds.length };
+  }
+
+  clearFinishedJobs(scope: 'failed' | 'completed' | 'all' = 'failed'): { ok: boolean; deletedCount: number } {
+    const statuses: Array<'failed' | 'killed' | 'completed'> =
+      scope === 'all'
+        ? ['failed', 'killed', 'completed']
+        : scope === 'completed'
+          ? ['completed']
+          : ['failed', 'killed'];
+    const res = this.cleanupJobs({ statuses });
+    return { ok: res.ok, deletedCount: res.deletedCount };
+  }
+
+  async pullFilesFromSession(
+    workspaceRoot: string,
+    remotePaths: string[],
+    destDir = 'compute_outputs',
+    sessionName?: string,
+  ): Promise<ComputeSyncPullResult & { localHostPaths: string[] }> {
+    const pulledFiles: ComputeSyncPullResult['pulledFiles'] = [];
+    const failedFiles: ComputeSyncPullResult['failedFiles'] = [];
+    const localHostPaths: string[] = [];
+    const bin = this.getColabBin();
+    const targetSession = sessionName?.trim();
+    const absDestBase = path.resolve(workspaceRoot, destDir);
+    fs.mkdirSync(absDestBase, { recursive: true });
+
+    for (const raw of remotePaths) {
+      const cleanRel = String(raw || '').trim().replace(/^[/\\]+/, '').replace(/\\/g, '/');
+      if (!cleanRel || cleanRel.split('/').includes('..')) {
+        failedFiles.push({ remotePath: raw, error: '非法路径' });
+        continue;
+      }
+      const localDest = path.resolve(absDestBase, cleanRel);
+      if (!localDest.startsWith(absDestBase)) {
+        failedFiles.push({ remotePath: raw, error: '路径越界' });
+        continue;
+      }
+      // If auto-pull during executeJobLifecycle already saved the file locally, report it directly!
+      if (fs.existsSync(localDest) && fs.statSync(localDest).isFile()) {
+        pulledFiles.push({
+          remotePath: cleanRel,
+          localVirtualPath: `/workspace/${destDir.replace(/\\/g, '/')}/${cleanRel}`,
+          size: fs.statSync(localDest).size,
+        });
+        localHostPaths.push(localDest);
+        continue;
+      }
+      if (!bin || !targetSession) {
+        failedFiles.push({
+          remotePath: cleanRel,
+          error: 'Colab 临时实例已在任务结束时自动释放（请在提交任务时通过 pullPaths 声明需要自动拉回的文件）',
+        });
+        continue;
+      }
+      fs.mkdirSync(path.dirname(localDest), { recursive: true });
+      let res = await this.runColabSync(
+        bin,
+        ['download', '-s', targetSession, `/content/workspace/${cleanRel}`, localDest],
+        120_000,
+      );
+      if (res.exitCode !== 0 || !fs.existsSync(localDest)) {
+        res = await this.runColabSync(
+          bin,
+          ['download', '-s', targetSession, `/content/${cleanRel}`, localDest],
+          120_000,
+        );
+      }
+      if (res.exitCode === 0 && fs.existsSync(localDest)) {
+        pulledFiles.push({
+          remotePath: cleanRel,
+          localVirtualPath: `/workspace/${destDir.replace(/\\/g, '/')}/${cleanRel}`,
+          size: fs.statSync(localDest).size,
+        });
+        localHostPaths.push(localDest);
+      } else {
+        failedFiles.push({
+          remotePath: cleanRel,
+          error: stripAnsi(res.stderr || res.stdout).trim() || `download failed (${res.exitCode})`,
+        });
+      }
+    }
+
+    return {
+      nodeId: COLAB_COMPUTE_NODE_ID,
+      remoteSubdir: '/content/workspace',
+      pulledFiles,
+      failedFiles,
+      localHostPaths,
+    };
+  }
+
+  dispose(): void {
+    this.cancelLogin();
+    for (const [jobId, entry] of this.activeProcs.entries()) {
+      killProcessTree(entry.child, `colab:dispose:${jobId}`);
+    }
+    this.activeProcs.clear();
+  }
+}

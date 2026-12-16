@@ -970,7 +970,9 @@ export class RemoteGatewayManager {
     const ext = path.extname(candidate).toLowerCase();
     const mime = STATIC_MIME[ext] ?? 'application/octet-stream';
     const isImmutable = !isIndexFallback && rel.startsWith('assets/');
-    const cacheControl = isImmutable ? 'public, max-age=31536000, immutable' : 'no-cache';
+    const cacheControl = isImmutable
+      ? 'public, max-age=31536000, immutable'
+      : 'no-store, no-cache, must-revalidate';
     const isHead = req.method === 'HEAD';
     const acceptsGzip = /\bgzip\b/i.test(String(req.headers['accept-encoding'] ?? ''));
 
@@ -991,6 +993,7 @@ export class RemoteGatewayManager {
         'Content-Encoding': 'gzip',
         'Content-Length': cached.gz.length,
         'Cache-Control': cacheControl,
+        ...(isImmutable ? {} : { Pragma: 'no-cache' }),
         Vary: 'Accept-Encoding',
       });
       if (isHead) {
@@ -1005,6 +1008,7 @@ export class RemoteGatewayManager {
       'Content-Type': mime,
       'Content-Length': stat.size,
       'Cache-Control': cacheControl,
+      ...(isImmutable ? {} : { Pragma: 'no-cache' }),
     });
     if (isHead) {
       res.end();

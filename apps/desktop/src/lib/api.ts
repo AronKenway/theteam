@@ -6,6 +6,11 @@ import type {
   ArtifactItem,
   AttachmentItem,
   BlindProposalInput,
+  ColabCliInstallResult,
+  ColabComputePreferences,
+  ColabLoginStartResult,
+  ColabLoginSubmitResult,
+  ColabStatusSnapshot,
   ComputeAgentUpgradeResult,
   ComputeDeployBundle,
   ComputeInviteResult,
@@ -1005,6 +1010,45 @@ export const daemonApi = {
     apiFetch<{ job: ComputeJobRecord }>(`/api/compute/nodes/${encodeURIComponent(id)}/jobs/run`, {
       method: 'POST',
       body: JSON.stringify(input),
+    }),
+
+  // Google Colab Cloud GPU (Single Personal Account via official google-colab-cli)
+  getColabStatus: (force = false) =>
+    apiFetch<{ status: ColabStatusSnapshot }>(`/api/compute/colab/status${force ? '?force=1' : ''}`),
+  updateColabPrefs: (patch: Partial<ColabComputePreferences>) =>
+    apiFetch<{ prefs: ColabComputePreferences }>('/api/compute/colab/prefs', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  installColabCli: () =>
+    apiFetch<{ result: ColabCliInstallResult }>('/api/compute/colab/install-cli', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  startColabLogin: () =>
+    apiFetch<{ result: ColabLoginStartResult }>('/api/compute/colab/login/start', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  submitColabLoginCode: (loginId: string, code: string) =>
+    apiFetch<{ result: ColabLoginSubmitResult }>('/api/compute/colab/login/submit', {
+      method: 'POST',
+      body: JSON.stringify({ loginId, code }),
+    }),
+  cancelColabLogin: () =>
+    apiFetch<{ ok: boolean }>('/api/compute/colab/login/cancel', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  logoutColab: () =>
+    apiFetch<{ result: { ok: boolean; message: string } }>('/api/compute/colab/logout', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  stopColabSessions: (opts?: { session?: string; all?: boolean }) =>
+    apiFetch<{ result: { ok: boolean; message: string } }>('/api/compute/colab/sessions/stop', {
+      method: 'POST',
+      body: JSON.stringify(opts ?? { all: true }),
     }),
 
   // NAS Shared Transfer & Archive Storage Hub

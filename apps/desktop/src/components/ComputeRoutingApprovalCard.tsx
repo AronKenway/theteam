@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Clock, Cpu, Laptop, Pause, Server, Sparkles, X } from 'lucide-react';
+import { Clock, Cloud, Cpu, Laptop, Pause, Server, ShieldCheck, Sparkles, X } from 'lucide-react';
 import type { ApprovalDecision, ApprovalRequest } from '@theteam/shared';
 import { daemonApi } from '../lib/api';
 
@@ -16,6 +16,12 @@ interface HardwareSnapshot {
   nodeName?: string;
   online?: boolean;
   activeJobsCount?: number;
+  isColab?: boolean;
+  colabAccelerator?: string;
+  colabHighMem?: boolean;
+  colabBalanceUnits?: number;
+  colabUsageRateHourly?: number;
+  colabAutoStop?: boolean;
 }
 
 interface ComputeRoutingApprovalCardProps {
@@ -72,7 +78,8 @@ export const ComputeRoutingApprovalCard: React.FC<ComputeRoutingApprovalCardProp
   const local = (payload.local ?? {}) as HardwareSnapshot;
   const remote = (payload.remote ?? undefined) as HardwareSnapshot | undefined;
   const hasRemote = payload.hasRemote !== false && Boolean(remote);
-  const remoteName = remote?.nodeName || '远程算力机';
+  const isColab = Boolean(payload.isColab || remote?.isColab || remote?.nodeId === 'colab');
+  const remoteName = remote?.nodeName || (isColab ? 'Google Colab 云端 GPU' : '远程算力机');
   const remoteOnline = hasRemote && remote?.online !== false;
   const estimatedMinutes =
     typeof payload.estimatedMinutes === 'number' && Number.isFinite(payload.estimatedMinutes) && payload.estimatedMinutes > 0
@@ -131,6 +138,8 @@ export const ComputeRoutingApprovalCard: React.FC<ComputeRoutingApprovalCardProp
           <div className="flex min-w-0 flex-1 items-center gap-2">
             {decision.startsWith('compute-local') ? (
               <Laptop className="h-3.5 w-3.5 shrink-0 text-[#5CC6FC]" />
+            ) : isColab ? (
+              <Cloud className="h-3.5 w-3.5 shrink-0 text-amber-400" />
             ) : (
               <Server className="h-3.5 w-3.5 shrink-0 text-[#5CC6FC]" />
             )}
@@ -162,12 +171,12 @@ export const ComputeRoutingApprovalCard: React.FC<ComputeRoutingApprovalCardProp
     <div className="rounded-xl border border-[#5CC6FC]/45 bg-gradient-to-br from-[#3186FF]/12 via-[var(--bg-card)]/90 to-[#9B72CB]/14 p-3.5 text-xs shadow-md">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="flex items-center gap-2">
-          <div className="flex h-6 w-6 items-center justify-center rounded-lg bg-[#5CC6FC]/20 text-[#5CC6FC]">
-            {recommendLocal ? <Laptop className="h-3.5 w-3.5" /> : <Server className="h-3.5 w-3.5" />}
+          <div className={`flex h-6 w-6 items-center justify-center rounded-lg ${isColab ? 'bg-amber-500/20 text-amber-400' : 'bg-[#5CC6FC]/20 text-[#5CC6FC]'}`}>
+            {recommendLocal ? <Laptop className="h-3.5 w-3.5" /> : isColab ? <Cloud className="h-3.5 w-3.5" /> : <Server className="h-3.5 w-3.5" />}
           </div>
           <div>
             <div className="flex flex-wrap items-center gap-1.5 font-semibold text-[var(--text-primary)]">
-              <span>{hasRemote ? `计算设备调度 · ${jobKind}` : `长耗时本机计算 · ${jobKind}`}</span>
+              <span>{isColab ? `Google Colab 云端调度 · ${jobKind}` : hasRemote ? `计算设备调度 · ${jobKind}` : `长耗时本机计算 · ${jobKind}`}</span>
               {estimatedMinutes !== undefined && (
                 <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/18 px-2 py-0.5 font-mono text-[10px] font-medium text-amber-300">
                   <Clock className="h-2.5 w-2.5" />
@@ -183,7 +192,12 @@ export const ComputeRoutingApprovalCard: React.FC<ComputeRoutingApprovalCardProp
           </div>
         </div>
         <div className="flex items-center gap-1.5">
-          {remainingSec !== null && !isPaused ? (
+          {isColab ? (
+            <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/12 px-2 py-0.5 text-[10px] font-medium text-amber-300">
+              <ShieldCheck className="h-2.5 w-2.5" />
+              <span>付费 GPU 需手动确认（不自动扣费）</span>
+            </span>
+          ) : remainingSec !== null && !isPaused ? (
             <button
               type="button"
               onClick={() => void handlePauseCountdown()}
@@ -259,7 +273,7 @@ export const ComputeRoutingApprovalCard: React.FC<ComputeRoutingApprovalCardProp
           >
             <div className="flex items-center justify-between gap-1.5 text-[11px] font-medium">
               <span className="flex items-center gap-1.5 text-[var(--text-primary)]">
-                <Cpu className="h-3.5 w-3.5 text-emerald-400" />
+                {isColab ? <Cloud className="h-3.5 w-3.5 text-amber-400" /> : <Cpu className="h-3.5 w-3.5 text-emerald-400" />}
                 <span>{remoteName}</span>
               </span>
               <div className="flex items-center gap-1">
@@ -276,29 +290,44 @@ export const ComputeRoutingApprovalCard: React.FC<ComputeRoutingApprovalCardProp
                       : 'bg-rose-500/20 text-rose-300'
                   }`}
                 >
-                  {remoteOnline ? '在线' : '离线'}
+                  {remoteOnline ? (isColab ? '已就绪' : '在线') : (isColab ? '未登录' : '离线')}
                 </span>
               </div>
             </div>
             {remoteOnline ? (
-              <div className="mt-1 space-y-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
-                <div>
-                  CPU {remote.cpuCores ?? '?'}核
-                  {remote.cpuPercent !== undefined ? ` (${remote.cpuPercent}%)` : ''}
-                  {remote.memoryTotalMB ? ` · ${formatRam(remote.memoryUsedMB, remote.memoryTotalMB)}` : ''}
-                </div>
-                {remote.gpuName && (
-                  <div className="truncate text-emerald-300/90">
-                    GPU: {remote.gpuName}
-                    {remote.gpuMemFreeGB !== undefined
-                      ? ` (${remote.gpuMemFreeGB}/${remote.gpuMemTotalGB}G 空闲)`
+              isColab ? (
+                <div className="mt-1 space-y-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+                  <div className="text-amber-300">
+                    规格: {remote.colabAccelerator || 'L4'}
+                    {remote.colabHighMem ? ' · High-RAM' : ''}
+                    {remote.colabBalanceUnits !== undefined
+                      ? ` · 余额 ${remote.colabBalanceUnits.toFixed(2)} CCU`
                       : ''}
                   </div>
-                )}
-              </div>
+                  <div className="text-[10px] text-emerald-300/90">
+                    {remote.colabAutoStop !== false ? '跑完自动销毁 VM 止损' : '注意：已关闭自动销毁'}
+                  </div>
+                </div>
+              ) : (
+                <div className="mt-1 space-y-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+                  <div>
+                    CPU {remote.cpuCores ?? '?'}核
+                    {remote.cpuPercent !== undefined ? ` (${remote.cpuPercent}%)` : ''}
+                    {remote.memoryTotalMB ? ` · ${formatRam(remote.memoryUsedMB, remote.memoryTotalMB)}` : ''}
+                  </div>
+                  {remote.gpuName && (
+                    <div className="truncate text-emerald-300/90">
+                      GPU: {remote.gpuName}
+                      {remote.gpuMemFreeGB !== undefined
+                        ? ` (${remote.gpuMemFreeGB}/${remote.gpuMemTotalGB}G 空闲)`
+                        : ''}
+                    </div>
+                  )}
+                </div>
+              )
             ) : (
               <div className="mt-1 text-[10.5px] text-rose-300/90">
-                当前离线，已默认推荐本机执行
+                {isColab ? 'Colab 尚未登录，可先在算力设备面板登录或选本机执行' : '当前离线，已默认推荐本机执行'}
               </div>
             )}
           </div>
@@ -332,15 +361,21 @@ export const ComputeRoutingApprovalCard: React.FC<ComputeRoutingApprovalCardProp
 
       {/* Action Buttons — recommended option first with live countdown */}
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-        <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-secondary)]">
-          <input
-            type="checkbox"
-            checked={rememberForRun}
-            onChange={(e) => setRememberForRun(e.target.checked)}
-            className="h-3.5 w-3.5 rounded accent-[#5CC6FC]"
-          />
-          <span>本轮后续任务沿用此选择</span>
-        </label>
+        {!isColab ? (
+          <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-secondary)]">
+            <input
+              type="checkbox"
+              checked={rememberForRun}
+              onChange={(e) => setRememberForRun(e.target.checked)}
+              className="h-3.5 w-3.5 rounded accent-[#5CC6FC]"
+            />
+            <span>本轮后续任务沿用此选择</span>
+          </label>
+        ) : (
+          <span className="text-[10.5px] text-amber-300/90">
+            Colab 每次均需手动确认，保护个人 Compute Units 额度
+          </span>
+        )}
 
         <div className="flex flex-wrap items-center gap-1.5">
           {recommendLocal ? (
@@ -373,18 +408,18 @@ export const ComputeRoutingApprovalCard: React.FC<ComputeRoutingApprovalCardProp
                   onClick={() =>
                     void resolveWith(
                       autoWakeOnComplete
-                        ? rememberForRun
+                        ? !isColab && rememberForRun
                           ? 'compute-remote-wake-run'
                           : 'compute-remote-wake'
-                        : rememberForRun
+                        : !isColab && rememberForRun
                           ? 'compute-remote-run'
                           : 'compute-remote',
                     )
                   }
                   className={secondaryBtnCls}
                 >
-                  <Server className="h-3.5 w-3.5" />
-                  <span>在「{remoteName}」跑</span>
+                  {isColab ? <Cloud className="h-3.5 w-3.5 text-amber-400" /> : <Server className="h-3.5 w-3.5" />}
+                  <span>{isColab ? `在 Colab (${remote?.colabAccelerator || 'L4'}) 跑` : `在「${remoteName}」跑`}</span>
                 </button>
               )}
             </>
@@ -396,19 +431,21 @@ export const ComputeRoutingApprovalCard: React.FC<ComputeRoutingApprovalCardProp
                 onClick={() =>
                   void resolveWith(
                     autoWakeOnComplete
-                      ? rememberForRun
+                      ? !isColab && rememberForRun
                         ? 'compute-remote-wake-run'
                         : 'compute-remote-wake'
-                      : rememberForRun
+                      : !isColab && rememberForRun
                         ? 'compute-remote-run'
                         : 'compute-remote',
                   )
                 }
                 className={primaryBtnCls}
               >
-                <Server className="h-3.5 w-3.5" />
+                {isColab ? <Cloud className="h-3.5 w-3.5" /> : <Server className="h-3.5 w-3.5" />}
                 <span>
-                  在「{remoteName}」后台跑{remainingSec !== null && !isPaused ? ` (${remainingSec}s)` : ''}
+                  {isColab
+                    ? `在 Colab (${remote?.colabAccelerator || 'L4'}) 运行`
+                    : `在「${remoteName}」后台跑${remainingSec !== null && !isPaused ? ` (${remainingSec}s)` : ''}`}
                 </span>
               </button>
               <button

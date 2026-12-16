@@ -1,6 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ComputeWatchNotifyMode, ComputeWatchRecord, ComputeWatchUpdatedEvent } from '@theteam/shared';
+import {
+  COLAB_COMPUTE_NODE_ID,
+  type ComputeWatchNotifyMode,
+  type ComputeWatchRecord,
+  type ComputeWatchUpdatedEvent,
+} from '@theteam/shared';
 import type { HarnessStore } from '../storage/workspace-store.js';
 import type { ComputeManager } from './compute-manager.js';
 
@@ -28,6 +33,7 @@ export class ComputeWatchdog {
   private readonly callbacks: ComputeWatchdogCallbacks;
   private readonly pollIntervalMs: number;
   private readonly unsubLocalExit?: () => void;
+  private readonly unsubColabExit?: () => void;
   private timer: ReturnType<typeof setInterval> | null = null;
   private polling = false;
   private closed = false;
@@ -42,8 +48,13 @@ export class ComputeWatchdog {
     this.compute = compute;
     this.callbacks = callbacks;
     this.pollIntervalMs = Math.max(200, pollIntervalMs);
-    // Instant zero-latency wake when any local background job finishes!
+    // Instant zero-latency wake when any local or Colab background job finishes!
     this.unsubLocalExit = this.compute.onLocalJobExit?.(() => {
+      if (!this.closed) {
+        void this.pollOnce();
+      }
+    });
+    this.unsubColabExit = this.compute.colab?.onJobExit?.(() => {
       if (!this.closed) {
         void this.pollOnce();
       }
@@ -97,6 +108,7 @@ export class ComputeWatchdog {
   close(): void {
     this.closed = true;
     this.unsubLocalExit?.();
+    this.unsubColabExit?.();
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
@@ -151,7 +163,8 @@ export class ComputeWatchdog {
 
   private async checkSingleWatch(watch: ComputeWatchRecord): Promise<void> {
     const isLocal = watch.nodeId === 'local';
-    if (!isLocal) {
+    const isColab = watch.nodeId === COLAB_COMPUTE_NODE_ID;
+    if (!isLocal && !isColab) {
       const node = this.store.getComputeNode(watch.nodeId);
       if (!node) {
         // User deleted the compute node itself — cleanly retire this watch so it does not spin forever.

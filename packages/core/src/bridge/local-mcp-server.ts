@@ -443,7 +443,16 @@ const ALL_TOOLS: McpToolDef[] = [
         },
         nodeId: {
           type: 'string',
-          description: 'Optional compute nodeId ("local" or a specific remote nodeId; omit to follow routing policy).',
+          description: 'Optional compute nodeId ("local", "colab" for Google Colab Cloud GPU, or a specific remote lab nodeId; omit to follow routing policy).',
+        },
+        colabAccelerator: {
+          type: 'string',
+          enum: ['CPU', 'T4', 'L4', 'G4', 'A100', 'H100', 'V5E1', 'V6E1'],
+          description: 'Optional accelerator override when nodeId="colab" (defaults to user Colab preference, e.g. L4/A100/H100).',
+        },
+        colabHighMem: {
+          type: 'boolean',
+          description: 'Optional high-RAM machine shape override when nodeId="colab".',
         },
         estimatedMinutes: {
           type: 'number',
@@ -994,6 +1003,12 @@ export class LocalMcpBridgeHandler {
               typeof args.recommendationReason === 'string' && args.recommendationReason.trim()
                 ? args.recommendationReason.trim()
                 : undefined,
+            colabAccelerator:
+              typeof args.colabAccelerator === 'string' &&
+              ['CPU', 'T4', 'L4', 'G4', 'A100', 'H100', 'V5E1', 'V6E1'].includes(args.colabAccelerator.toUpperCase())
+                ? (args.colabAccelerator.toUpperCase() as 'CPU' | 'T4' | 'L4' | 'G4' | 'A100' | 'H100' | 'V5E1' | 'V6E1')
+                : undefined,
+            colabHighMem: typeof args.colabHighMem === 'boolean' ? args.colabHighMem : undefined,
           });
           break;
         }

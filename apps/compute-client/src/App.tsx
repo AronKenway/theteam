@@ -3,6 +3,7 @@ import {
   Activity,
   Check,
   ChevronDown,
+  Cloud,
   Copy,
   Download,
   ExternalLink,
@@ -35,6 +36,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type {
+  ColabStatusSnapshot,
   ComputeJobKind,
   ComputeJobRecord,
   ComputeMemberRecord,
@@ -61,9 +63,10 @@ import {
   Win11PerCoreGrid,
   Win11ProgressBar,
 } from './components/Win11Charts';
+import { ColabBridgeView } from './components/ColabBridgeView';
 import { NasStorageView } from './components/NasStorageView';
 
-type NavTab = 'tasks' | 'performance' | 'ai-connect' | 'nodes' | 'nas' | 'members' | 'settings';
+type NavTab = 'tasks' | 'performance' | 'ai-connect' | 'nodes' | 'colab' | 'nas' | 'members' | 'settings';
 type PerfResource = 'cpu' | 'memory' | 'disk' | 'runtimes' | `gpu-${number}`;
 type AiKitTab = 'prompt' | 'mcp' | 'skill';
 
@@ -245,8 +248,9 @@ export default function App() {
   const [latestInvite, setLatestInvite] = useState<ComputeInviteResult | null>(null);
   const [revokingUserId, setRevokingUserId] = useState<string | null>(null);
 
-  // NAS Shared Storage Hub state
+  // NAS Shared Storage Hub & Google Colab state
   const [nasConfig, setNasConfig] = useState<NasStorageConfig | null>(null);
+  const [colabStatus, setColabStatus] = useState<ColabStatusSnapshot | null>(null);
   const [pushingJobToNas, setPushingJobToNas] = useState(false);
   const [jobNasNotice, setJobNasNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -338,12 +342,13 @@ export default function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [h, localRes, nodesRes, setRes, nasRes] = await Promise.all([
+      const [h, localRes, nodesRes, setRes, nasRes, colabRes] = await Promise.all([
         computeApi.health(),
         computeApi.getLocalMetrics(),
         computeApi.listNodes(),
         computeApi.getSettings(),
         computeApi.getNasConfig().catch(() => null),
+        computeApi.getColabStatus(false).catch(() => null),
       ]);
       setHealth(h);
       setDaemonError(null);
@@ -353,6 +358,7 @@ export default function App() {
       setSettings(setRes.settings);
       setWorkspaceInput(setRes.settings.defaultWorkspaceDir || '');
       if (nasRes?.config) setNasConfig(nasRes.config);
+      if (colabRes?.status) setColabStatus(colabRes.status);
 
       setSelectedNodeId((prev) => {
         if (prev !== 'local' && nodesRes.nodes.some((n) => n.id === prev)) return prev;
@@ -857,6 +863,7 @@ export default function App() {
     { id: 'performance', label: '性能', icon: <Activity className="h-[17px] w-[17px]" /> },
     { id: 'ai-connect', label: 'AI 接入', icon: <Sparkles className="h-[17px] w-[17px]" /> },
     { id: 'nodes', label: '算力节点', icon: <Server className="h-[17px] w-[17px]" />, badge: nodes.length || undefined },
+    { id: 'colab', label: 'Google Colab', icon: <Cloud className="h-[17px] w-[17px]" />, badge: colabStatus?.sessions.length || undefined },
     { id: 'nas', label: 'NAS 中转', icon: <HardDrive className="h-[17px] w-[17px]" /> },
     { id: 'members', label: '成员与邀请', icon: <Users className="h-[17px] w-[17px]" /> },
   ];
@@ -2662,6 +2669,17 @@ export default function App() {
                 )}
               </div>
             </div>
+          )}
+
+          {/* ==================== TAB 5.4: Google Colab 云端 GPU ==================== */}
+          {activeNav === 'colab' && (
+            <ColabBridgeView
+              defaultWorkspaceDir={settings.defaultWorkspaceDir}
+              onStatusChange={(snap) => {
+                setColabStatus(snap);
+                void refreshAiKit(settings.defaultWorkspaceDir, settings.defaultNodeId ?? nodes[0]?.id);
+              }}
+            />
           )}
 
           {/* ==================== TAB 5.5: NAS 中转存储 (datatransfer) ==================== */}
