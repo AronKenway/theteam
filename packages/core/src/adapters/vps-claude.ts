@@ -55,6 +55,7 @@ function formatClaudeToolPrepLabel(rawName: string): string {
     compute_nas_push: '归档计算结果到 NAS',
     compute_nas_pull: '从 NAS 拉取数据',
     ask_user_question: '发起交互式选择题',
+    AskUserQuestion: '发起交互式选择题',
     literature_search: '检索官方学术文献库',
     literature_resolve_doi: '核查 DOI 与引文元数据',
     literature_fetch_oa: '拉取开放获取/订阅全文',
@@ -528,6 +529,7 @@ export function buildRemoteClaudeLaunch(params: {
   prompt: string;
   systemAppend: string;
   extraHttpMcps?: Array<{ name: string; url: string }>;
+  enableNativeAskHook?: boolean;
 }): { remoteCommand: string; stdinJson: string } {
   const {
     profile,
@@ -541,6 +543,7 @@ export function buildRemoteClaudeLaunch(params: {
     prompt,
     systemAppend,
     extraHttpMcps,
+    enableNativeAskHook,
   } = params;
   const claudeBin = profile.claudeBinPath?.trim() || 'claude';
 
@@ -594,6 +597,7 @@ export function buildRemoteClaudeLaunch(params: {
     prompt,
     systemAppend,
     extraHttpMcps: extraHttpMcps ?? [],
+    enableNativeAskHook: Boolean(enableNativeAskHook),
   });
 
   return { remoteCommand, stdinJson };
@@ -956,7 +960,7 @@ export class VpsClaudeAdapter implements WorkerAdapter {
         ? 'Official academic literature tools (`mcp__myharness__literature_search`, `literature_resolve_doi`, `literature_fetch_oa`) are available per <literature_tools>. Always use them to search papers, verify DOIs, and pull legal OA or subscribed Elsevier/Springer full text into /workspace/ before citing.'
         : '',
       ctx.askUserQuestion
-        ? 'Live mid-turn interactive questioning tool `mcp__myharness__ask_user_question` is ENABLED. Whenever you need the user to choose among 2-4 substantive options (design/parameter/path forks or during /grill-me), ALWAYS call `mcp__myharness__ask_user_question` mid-turn — it pops up a live floating choice sheet above the user input bar, pauses cleanly inside the same turn without creating any user chat bubble, and returns their structured selection so you seamlessly keep working. NEVER end your turn with a ```ask-user Markdown code block when `mcp__myharness__ask_user_question` is available.'
+        ? 'Live mid-turn interactive questioning is natively bridged: whenever you need the user to choose among 2-4 substantive options (design/parameter/path forks or during /grill-me), call your built-in `AskUserQuestion` tool directly (no ToolSearch needed!). It opens a floating docked choice sheet above the user input bar, pauses cleanly inside THIS turn with zero chat-bubble clutter, and returns their structured selection straight back into THIS turn so you seamlessly keep working. Put your recommended option first with a `(推荐) ` prefix, and omit "其他"/"Other" (the UI adds it automatically). NEVER write a ```ask-user Markdown code block.'
         : '',
     ]
       .filter(Boolean)
@@ -1056,6 +1060,7 @@ export class VpsClaudeAdapter implements WorkerAdapter {
             prompt: launchPlan.attemptPrompt,
             systemAppend,
             extraHttpMcps: ctx.extraHttpMcps,
+            enableNativeAskHook: Boolean(ctx.askUserQuestion),
           }));
         }
 

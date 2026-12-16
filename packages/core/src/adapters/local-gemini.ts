@@ -4,6 +4,7 @@ import { promisify } from 'node:util';
 import type { NormalizedEvent, ProviderHealth, RunRequest } from '@theteam/shared';
 import { buildEnrichedCliEnv, detectAntigravityDesktopInstalled, killProcessTree, probeCliVersion, resolveCliBinary, spawnCli } from '../process-utils.js';
 import { readAgyLocalQuota } from '../runtime/quota-reader.js';
+import { ensureAgyAskHookInstalled } from './agy-ask-hook.js';
 import { JsonLineParser } from './jsonl-parser.js';
 import { separatorBeforeNewTextSegment } from './text-segment.js';
 import type { RunExecutionContext, WorkerAdapter, WorkerRunResult } from './types.js';
@@ -529,6 +530,7 @@ export class LocalGeminiAdapter implements WorkerAdapter {
     let state: GeminiStreamState;
 
     const extraDirs = ctx.workspace.extraRootPaths ?? [];
+    let childEnv: NodeJS.ProcessEnv | undefined;
     if (useAgy) {
       command = resolveCliBinary('agy');
       args = buildAgyArgs(request, ctx.previousSessionId, extraDirs);
@@ -536,6 +538,15 @@ export class LocalGeminiAdapter implements WorkerAdapter {
       state = createGeminiStreamState(
         request.sessionStrategy === 'resume' ? ctx.previousSessionId : undefined,
       );
+      if (ctx.askBridgeEnv?.url && ctx.askBridgeEnv?.token) {
+        const hookRes = ensureAgyAskHookInstalled();
+        if (hookRes.installed) {
+          childEnv = {
+            THETEAM_ASK_URL: ctx.askBridgeEnv.url,
+            THETEAM_ASK_TOKEN: ctx.askBridgeEnv.token,
+          };
+        }
+      }
     } else {
       const built = buildGeminiArgs(request, ctx.previousSessionId, extraDirs);
       command = 'gemini';
@@ -549,6 +560,7 @@ export class LocalGeminiAdapter implements WorkerAdapter {
         command,
         args,
         cwd: ctx.workspace.rootPath,
+        env: childEnv,
         stdinText,
       });
 

@@ -871,16 +871,19 @@ export class LocalMcpBridgeHandler {
       throw new Error(`Tool '${toolName}' is disabled in read-only mode.`);
     }
 
+    const suppressToolEvents = toolName === 'ask_user_question' && args._fromNativeHook === true;
     const callId = `mcp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const started = Date.now();
-    this.ctx.emit({
-      type: 'tool.started',
-      runId: this.ctx.runId,
-      callId,
-      toolName,
-      inputSummary: this.mapper.sanitizeOutput(JSON.stringify(args).slice(0, 240)),
-      ts: started,
-    });
+    if (!suppressToolEvents) {
+      this.ctx.emit({
+        type: 'tool.started',
+        runId: this.ctx.runId,
+        callId,
+        toolName,
+        inputSummary: this.mapper.sanitizeOutput(JSON.stringify(args).slice(0, 240)),
+        ts: started,
+      });
+    }
 
     try {
       if (toolName === 'workspace_read_attachment') {
@@ -1079,27 +1082,31 @@ export class LocalMcpBridgeHandler {
       const clean = this.mapper.sanitizeOutput(result, {
         redactHostname: !NO_HOSTNAME_REDACT_TOOLS.has(toolName),
       });
-      this.ctx.emit({
-        type: 'tool.finished',
-        runId: this.ctx.runId,
-        callId,
-        ok: true,
-        outputSummary: clean.slice(0, 400),
-        durationMs: Date.now() - started,
-        ts: Date.now(),
-      });
+      if (!suppressToolEvents) {
+        this.ctx.emit({
+          type: 'tool.finished',
+          runId: this.ctx.runId,
+          callId,
+          ok: true,
+          outputSummary: clean.slice(0, 400),
+          durationMs: Date.now() - started,
+          ts: Date.now(),
+        });
+      }
       return [{ type: 'text', text: clean }];
     } catch (err) {
       const msg = this.mapper.sanitizeOutput(err instanceof Error ? err.message : String(err));
-      this.ctx.emit({
-        type: 'tool.finished',
-        runId: this.ctx.runId,
-        callId,
-        ok: false,
-        outputSummary: msg.slice(0, 400),
-        durationMs: Date.now() - started,
-        ts: Date.now(),
-      });
+      if (!suppressToolEvents) {
+        this.ctx.emit({
+          type: 'tool.finished',
+          runId: this.ctx.runId,
+          callId,
+          ok: false,
+          outputSummary: msg.slice(0, 400),
+          durationMs: Date.now() - started,
+          ts: Date.now(),
+        });
+      }
       throw err;
     }
   }

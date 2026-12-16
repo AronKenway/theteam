@@ -26,7 +26,7 @@ import {
   resolveMarkdownImageSrc,
 } from '../lib/markdownHelpers';
 import { stripHandoffForDisplay } from '../lib/timelineMessage';
-import { AskUserCard, parseAskUserJson } from './AskUserCard';
+import { AskUserCard, parseAskUserJson, stripAskUserBlocks } from './AskUserCard';
 import { ImageLightbox } from './ImageLightbox';
 
 const WorkspaceMarkdownContext = createContext<string | undefined>(undefined);
@@ -439,14 +439,17 @@ export const RichMarkdown: React.FC<{
   className?: string;
   workspaceId?: string;
   onSubmitAskUser?: (resolution: InteractiveQuestionResolution) => Promise<void> | void;
+  /** When true, strips ```ask-user blocks from the bubble body (they are hoisted to the docked sheet or already superseded). */
+  suppressAskUserBlocks?: boolean;
 }> = memo(
-  ({ content, className = '', workspaceId, onSubmitAskUser }) => {
+  ({ content, className = '', workspaceId, onSubmitAskUser, suppressAskUserBlocks = false }) => {
+    const baseText = stripHandoffForDisplay(content)
+      .replace(/\[\[GRILL_ME_READY\]\]/g, '')
+      .replace(/\[\[GOAL_COMPLETE\]\]/g, '')
+      .replace(/\[\[GOAL_BLOCKED\]\]/g, '')
+      .replace(/<!--\s*GOAL_STEPS_START\s*-->[\s\S]*?<!--\s*GOAL_STEPS_END\s*-->/g, '');
     const cleaned = normalizeMathDelimiters(
-      stripHandoffForDisplay(content)
-        .replace(/\[\[GRILL_ME_READY\]\]/g, '')
-        .replace(/\[\[GOAL_COMPLETE\]\]/g, '')
-        .replace(/\[\[GOAL_BLOCKED\]\]/g, '')
-        .replace(/<!--\s*GOAL_STEPS_START\s*-->[\s\S]*?<!--\s*GOAL_STEPS_END\s*-->/g, ''),
+      suppressAskUserBlocks ? stripAskUserBlocks(baseText) : baseText,
     );
 
     return (

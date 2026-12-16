@@ -4137,29 +4137,18 @@ export class HarnessOrchestrator extends EventEmitter {
         };
       }
 
-      // Live mid-turn interactive question HTTP bridge for local Gemini & Codex runs
-      // so ALL 3 models can hot-ask mid-turn via the docked floating choice sheet with zero chat clutter.
-      if (!request.noSessionPersistence && request.provider !== 'claude-vps') {
+      // Native mid-turn interactive question bridge for local Gemini (agy PostToolUse hook)
+      // and legacy Gemini CLI fallback: works in EVERY permission mode including read-only!
+      let askBridgeEnv: { url: string; token: string } | undefined;
+      if (!request.noSessionPersistence && request.provider === 'gemini-local') {
         const questionToken = randomBytes(16).toString('hex');
+        const qUrl = `http://127.0.0.1:${daemonPort}/api/runs/${request.runId}/ask-question`;
         this.activeQuestionBridges.set(request.runId, {
           token: questionToken,
           provider: request.provider,
           abortSignal: abortController.signal,
         });
-        if (request.permission !== 'read-only') {
-          const qUrl = `http://127.0.0.1:${daemonPort}/api/runs/${request.runId}/ask-question`;
-          request.questionBridgePrompt = [
-            '<interactive_question_bridge>',
-            'Live mid-turn interactive questioning (Antigravity-style hot ask_question) is ENABLED for this run.',
-            'Whenever you need the user to decide among 2-4 substantive options (design/parameter/scheduling forks or /grill-me), call this blocking local HTTP endpoint MID-TURN instead of ending your turn with plain text A/B/C or a ```ask-user code block:',
-            `- POST ${qUrl}`,
-            `- Header: Authorization: Bearer ${questionToken}`,
-            '- Body JSON: {"title":"简短标题","questions":[{"question":"问题","options":["(推荐) 选项A","选项B","选项C"],"isMultiSelect":false}]}',
-            '- The UI immediately pops up a floating choice sheet above the user input bar (with auto-numbered choices + "其他" custom input), pauses cleanly without creating any user chat bubble, and returns JSON {"cancelled":false,"answers":[...],"summary":"..."} directly into this same turn so you keep working seamlessly.',
-            `PowerShell example (UTF-8 safe, long timeout): $b = [Text.Encoding]::UTF8.GetBytes((@{ title = "方案确认"; questions = @(@{ question = "..."; options = @("(推荐) 选项A", "选项B") }) } | ConvertTo-Json -Depth 6 -Compress)); Invoke-RestMethod -Method Post -TimeoutSec 1800 -Uri "${qUrl}" -Headers @{ Authorization = "Bearer ${questionToken}" } -ContentType "application/json; charset=utf-8" -Body $b | ConvertTo-Json -Depth 6`,
-            '</interactive_question_bridge>',
-          ].join('\n');
-        }
+        askBridgeEnv = { url: qUrl, token: questionToken };
       }
 
       // Pre-extract Office/PDF attachments asynchronously so PDF subprocesses never block the daemon event loop.
@@ -4247,6 +4236,7 @@ export class HarnessOrchestrator extends EventEmitter {
         emit,
         requestApproval: (req) => this.approvals.request(req, emit, abortController.signal),
         askUserQuestion: (req) => this.questions.request(req, emit, abortController.signal),
+        askBridgeEnv,
         consultPeer: consultPeerFn,
         // Bounded multi-hop relay: top-level and intermediate dispatched runs can hand off up to maxDepth (3)
         // and maxDispatches (4) per chain, preventing infinite loops while letting models relay & review.

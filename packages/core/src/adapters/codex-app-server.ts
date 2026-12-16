@@ -24,6 +24,8 @@ interface ActiveTurnHandler {
   finalText: string;
   streamedByItem: Map<string, string>;
   toolStartedAt: Map<string, number>;
+  asyncQuestionItemIds: Set<string>;
+  handledAsyncQuestionIds: Set<string>;
   lastTextItemId?: string;
   needParagraphBreak?: boolean;
   hadStructuredError: boolean;
@@ -41,6 +43,57 @@ function windowRemaining(win?: { usedPercent?: number; resetsAt?: number } | nul
   if (!win || typeof win.usedPercent !== 'number') return undefined;
   if (typeof win.resetsAt === 'number' && win.resetsAt * 1000 <= Date.now()) return 100;
   return Math.max(0, Math.min(100, Math.round(100 - win.usedPercent)));
+}
+
+export interface ParsedCodexQuestionItem {
+  id: string;
+  header?: string;
+  question: string;
+  options: string[];
+  isMultiSelect?: boolean;
+}
+
+/**
+ * Normalizes both blocking `item/tool/requestUserInput` questions and Codex 0.177+
+ * async `agentMessage.questions` (`{ title, options }`) into The Team's unified sheet schema.
+ */
+export function parseCodexQuestions(rawQuestions: unknown): ParsedCodexQuestionItem[] {
+  const rawList = Array.isArray(rawQuestions) ? rawQuestions : [];
+  const items: ParsedCodexQuestionItem[] = [];
+  for (const rawQ of rawList.slice(0, 4)) {
+    if (!rawQ || typeof rawQ !== 'object') continue;
+    const rec = rawQ as Record<string, unknown>;
+    const qId = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : `q${items.length + 1}`;
+    const qText = String(rec.question ?? rec.title ?? '').trim();
+    const header = typeof rec.header === 'string' && rec.header.trim() ? rec.header.trim() : undefined;
+    const rawOpts = Array.isArray(rec.options) ? rec.options : [];
+    const opts = rawOpts
+      .map((o) => {
+        if (typeof o === 'string') {
+          const s = o.trim();
+          return /^(其他|其它|other)$/i.test(s) ? '' : s;
+        }
+        if (o && typeof o === 'object') {
+          const obj = o as Record<string, unknown>;
+          const label = String(obj.label ?? obj.text ?? obj.title ?? '').trim();
+          if (!label || /^(其他|其它|other)$/i.test(label)) return '';
+          const desc = String(obj.description ?? '').trim();
+          return desc && !label.includes(desc) ? `${label} — ${desc}` : label;
+        }
+        return '';
+      })
+      .filter(Boolean)
+      .slice(0, 6);
+    if (!qText || opts.length < 2) continue;
+    items.push({
+      id: qId,
+      header,
+      question: qText,
+      options: opts,
+      isMultiSelect: Boolean(rec.isMultiSelect ?? rec.multiSelect ?? rec.is_multi_select),
+    });
+  }
+  return items;
 }
 
 export function buildCodexSandboxPolicy(
@@ -270,7 +323,14 @@ export class CodexAppServerClient {
     this.loadedThreads.clear();
     this.stdoutBuf = '';
 
-    const featureArgs = ['-c', 'features.multi_agent_v2=true'];
+    const featureArgs = [
+      '--enable',
+      'multi_agent_v2',
+      '--enable',
+      'default_mode_request_user_input',
+      '-c',
+      'suppress_unstable_features_warning=true',
+    ];
     const disableArgs: string[] = [...featureArgs];
     for (const name of disabledMcpNames) {
       if (/^[A-Za-z0-9_-]+$/.test(name)) {
@@ -343,6 +403,7 @@ export class CodexAppServerClient {
     this.initializedPromise = (async () => {
       await this.request('initialize', {
         clientInfo: { name: 'theteam', version: '0.1.0' },
+        capabilities: { experimentalApi: true },
       });
       this.notify('initialized', {});
     })();
@@ -486,41 +547,29 @@ export class CodexAppServerClient {
         this.respondToServer(id, { answers: {} });
         return;
       }
-      const rawQs = Array.isArray(params.questions) ? params.questions : [];
-      const mappedIds: string[] = [];
-      const items: Array<{ question: string; options: string[]; isMultiSelect?: boolean }> = [];
-      for (const rawQ of rawQs.slice(0, 4)) {
-        if (!rawQ || typeof rawQ !== 'object') continue;
-        const rec = rawQ as Record<string, unknown>;
-        const qId = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : `q${items.length + 1}`;
-        const qText = typeof rec.question === 'string' ? rec.question.trim() : '';
-        const rawOpts = Array.isArray(rec.options) ? rec.options : [];
-        const opts = rawOpts
-          .map((o) => {
-            if (typeof o === 'string') return o.trim();
-            if (o && typeof o === 'object') {
-              const label = String((o as Record<string, unknown>).label ?? '').trim();
-              const desc = String((o as Record<string, unknown>).description ?? '').trim();
-              return desc && !label.includes(desc) ? `${label} — ${desc}` : label;
-            }
-            return '';
-          })
-          .filter((o) => Boolean(o) && !/^(其他|其它|other)$/i.test(o))
-          .slice(0, 6);
-        if (!qText || opts.length < 2) continue;
-        mappedIds.push(qId);
-        items.push({ question: qText, options: opts, isMultiSelect: false });
-      }
-      if (items.length === 0) {
+      const parsed = parseCodexQuestions(params.questions);
+      if (parsed.length === 0) {
         this.respondToServer(id, { answers: {} });
         return;
       }
+      const sheetTitle =
+        parsed.length === 1 && parsed[0].header ? parsed[0].header.slice(0, 80) : 'Codex 确认选择';
       try {
+        active.ctx.emit({
+          type: 'status.updated',
+          runId: active.runId,
+          status: '等待用户选择确认...',
+          ts: Date.now(),
+        });
         const res = await active.ctx.askUserQuestion({
           runId: active.runId,
           provider: 'codex-local',
-          title: 'Codex 确认选择',
-          questions: items,
+          title: sheetTitle,
+          questions: parsed.map((q) => ({
+            question: q.question,
+            options: q.options,
+            isMultiSelect: q.isMultiSelect,
+          })),
         });
         if (res.cancelled) {
           this.respondToServer(id, { answers: {} });
@@ -528,12 +577,18 @@ export class CodexAppServerClient {
         }
         const answersObj: Record<string, { answers: string[] }> = {};
         for (const ans of res.answers) {
-          const targetId = mappedIds[ans.questionIndex];
-          if (!targetId) continue;
+          const target = parsed[ans.questionIndex];
+          if (!target) continue;
           const vals = [...ans.selectedOptions];
           if (ans.otherText?.trim()) vals.push(ans.otherText.trim());
-          answersObj[targetId] = { answers: vals };
+          answersObj[target.id] = { answers: vals };
         }
+        active.ctx.emit({
+          type: 'status.updated',
+          runId: active.runId,
+          status: '已收到你的选择，Codex 正在继续处理...',
+          ts: Date.now(),
+        });
         this.respondToServer(id, { answers: answersObj });
       } catch {
         this.respondToServer(id, { answers: {} });
@@ -543,6 +598,76 @@ export class CodexAppServerClient {
 
     // Default safe response for any other interactive server request in headless mode
     this.respondToServer(id, { decision: 'decline' });
+  }
+
+  private async handleAsyncAgentQuestions(
+    threadId: string,
+    active: ActiveTurnHandler,
+    parsed: ParsedCodexQuestionItem[],
+  ): Promise<void> {
+    if (!active.ctx.askUserQuestion || active.settled || active.ctx.abortSignal.aborted) {
+      return;
+    }
+    const sheetTitle =
+      parsed.length === 1 && parsed[0].header ? parsed[0].header.slice(0, 80) : 'Codex 确认选择';
+    try {
+      active.ctx.emit({
+        type: 'status.updated',
+        runId: active.runId,
+        status: '等待用户选择确认...',
+        ts: Date.now(),
+      });
+      const res = await active.ctx.askUserQuestion({
+        runId: active.runId,
+        provider: 'codex-local',
+        title: sheetTitle,
+        questions: parsed.map((q) => ({
+          question: q.question,
+          options: q.options,
+          isMultiSelect: q.isMultiSelect,
+        })),
+      });
+      if (active.settled || active.ctx.abortSignal.aborted) return;
+
+      let steerText: string;
+      if (res.cancelled) {
+        steerText = '用户取消了交互选择卡片，请简洁总结当前分岔点并结束本轮等待用户自由回复。';
+      } else if (res.answers.length === 1) {
+        const a = res.answers[0];
+        const chosen = [...a.selectedOptions];
+        if (a.otherText?.trim()) chosen.push(a.otherText.trim());
+        steerText = `我的选择：${chosen.join('；') || '未选择'}`;
+      } else {
+        const lines = res.answers.map((a, idx) => {
+          const chosen = [...a.selectedOptions];
+          if (a.otherText?.trim()) chosen.push(`其他：${a.otherText.trim()}`);
+          return `${idx + 1}. ${a.question} → ${chosen.join('；') || '未选择'}`;
+        });
+        steerText = `我的选择：\n${lines.join('\n')}`;
+      }
+
+      active.needParagraphBreak = true;
+      active.ctx.emit({
+        type: 'status.updated',
+        runId: active.runId,
+        status: '已收到你的选择，Codex 正在继续处理...',
+        ts: Date.now(),
+      });
+
+      if (active.turnId) {
+        await this.request(
+          'turn/steer',
+          {
+            threadId,
+            expectedTurnId: active.turnId,
+            input: [{ type: 'text', text: steerText }],
+          },
+          15_000,
+        ).catch(() => {});
+      }
+    } catch {
+      // ignore if run aborted or app-server recycled
+    }
   }
 
   private handleNotification(method: string, params: Record<string, unknown>): void {
@@ -570,9 +695,20 @@ export class CodexAppServerClient {
 
     const emit: (ev: NormalizedEvent) => void = active.ctx.emit;
 
+    if (method === 'turn/started') {
+      const turn = params.turn as { id?: string } | undefined;
+      if (turn?.id) {
+        active.turnId = turn.id;
+      }
+      return;
+    }
+
     if (method === 'item/agentMessage/delta') {
       const delta = typeof params.delta === 'string' ? params.delta : '';
       const itemId = String(params.itemId ?? 'msg');
+      if (active.asyncQuestionItemIds?.has(itemId)) {
+        return;
+      }
       if (delta) {
         active.consecutiveRetries = 0;
         const isNewSegment =
@@ -610,6 +746,23 @@ export class CodexAppServerClient {
       const item = (params.item ?? {}) as Record<string, unknown>;
       const itemId = String(item.id ?? `item-${now}`);
       const itemType = String(item.type ?? '');
+
+      if (itemType === 'agentMessage') {
+        const parsedQs =
+          active.ctx.askUserQuestion && Array.isArray(item.questions) && item.questions.length > 0
+            ? parseCodexQuestions(item.questions)
+            : [];
+        if (parsedQs.length > 0) {
+          if (!active.asyncQuestionItemIds) active.asyncQuestionItemIds = new Set();
+          if (!active.handledAsyncQuestionIds) active.handledAsyncQuestionIds = new Set();
+          active.asyncQuestionItemIds.add(itemId);
+          if (method === 'item/completed' && !active.handledAsyncQuestionIds.has(itemId)) {
+            active.handledAsyncQuestionIds.add(itemId);
+            void this.handleAsyncAgentQuestions(threadId, active, parsedQs);
+          }
+          return;
+        }
+      }
 
       if (method === 'item/completed' && itemType === 'agentMessage') {
         const fullText = typeof item.text === 'string' ? item.text : '';
@@ -930,6 +1083,8 @@ export class CodexAppServerClient {
         finalText: '',
         streamedByItem: new Map(),
         toolStartedAt: new Map(),
+        asyncQuestionItemIds: new Set(),
+        handledAsyncQuestionIds: new Set(),
         hadStructuredError: false,
         consecutiveRetries: 0,
         resolve,

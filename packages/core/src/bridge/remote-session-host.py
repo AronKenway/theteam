@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Pure-memory, zero-install VPS session host for The Team (奇迹小组).
+Pure-memory, zero-install VPS session host for The Team.
 
 Decouples the remote Claude CLI lifecycle and MCP reverse-tunnel traffic from
 transient SSH connections:
@@ -18,6 +18,8 @@ from __future__ import annotations
 from collections import OrderedDict
 import json
 import os
+import re
+import shlex
 import shutil
 import signal
 import socket
@@ -121,6 +123,8 @@ class McpProxyForwarder:
         self._pending: OrderedDict[str, bytes] = OrderedDict()
         self._notifications: list[bytes] = []
         self._disconnected_since: float | None = None
+        self._internal_waiters: dict[str, tuple[threading.Event, list[bytes | None]]] = {}
+        self._internal_seq = 0
 
         self._server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -156,19 +160,65 @@ class McpProxyForwarder:
 
     def _fail_all_pending(self, message: str) -> None:
         with self._cond:
-            pending_lines = list(self._pending.values())
+            pending_items = list(self._pending.items())
             self._pending.clear()
+            waiters = dict(self._internal_waiters)
+            self._internal_waiters.clear()
             self._disconnected_since = None
             relay = self._relay_sock
-        if relay is None or not pending_lines:
+        if not pending_items:
+            for ev, slot in waiters.values():
+                slot[0] = None
+                ev.set()
             return
-        for raw_line in pending_lines:
+        for req_key, raw_line in pending_items:
             err_line = _build_mcp_error_line(raw_line, message)
-            if err_line is not None:
+            waiter = waiters.pop(req_key, None)
+            if waiter is not None:
+                ev, slot = waiter
+                slot[0] = err_line
+                ev.set()
+                continue
+            if relay is not None and err_line is not None:
                 try:
                     relay.sendall(err_line)
                 except Exception:
-                    break
+                    relay = None
+        for ev, slot in waiters.values():
+            slot[0] = None
+            ev.set()
+
+    def call_internal_rpc(self, method: str, params: dict, timeout_sec: float = 1800.0) -> dict | None:
+        with self._cond:
+            if self._stopped:
+                return None
+            self._internal_seq += 1
+            req_id = f"__theteam_hook_{self._internal_seq}_{int(time.time() * 1000)}"
+            req_key = json.dumps(req_id, sort_keys=True)
+            ev = threading.Event()
+            slot: list[bytes | None] = [None]
+            self._internal_waiters[req_key] = (ev, slot)
+
+        raw_line = (
+            json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}, ensure_ascii=True)
+            + "\n"
+        ).encode("utf-8")
+        self._enqueue_from_relay(raw_line)
+        finished = ev.wait(timeout=timeout_sec)
+
+        with self._cond:
+            self._internal_waiters.pop(req_key, None)
+            if not finished:
+                self._pending.pop(req_key, None)
+
+        resp_bytes = slot[0]
+        if not resp_bytes:
+            return None
+        try:
+            parsed = json.loads(resp_bytes.decode("utf-8"))
+            return parsed if isinstance(parsed, dict) else None
+        except Exception:
+            return None
 
     def stop(self) -> None:
         self._fail_all_pending("The Team harness session closed -- please retry this tool call.")
@@ -358,11 +408,309 @@ class McpProxyForwarder:
             if resp_key is not None:
                 self._pending.pop(resp_key, None)
             relay = self._relay_sock
+        waiter: tuple[threading.Event, list[bytes | None]] | None = None
+        with self._cond:
+            self._disconnected_since = None
+            if resp_key is not None:
+                self._pending.pop(resp_key, None)
+                waiter = self._internal_waiters.pop(resp_key, None)
+            relay = self._relay_sock
+        if waiter is not None:
+            ev, slot = waiter
+            slot[0] = resp_line
+            ev.set()
+            return
         if relay is not None:
             try:
                 relay.sendall(resp_line)
             except Exception:
                 pass
+
+
+CLAUDE_ASK_HOOK_PY = r'''#!/usr/bin/env python3
+"""
+Per-run Claude Code native AskUserQuestion bridge hook for The Team.
+Runs purely from RAM tmp_dir via --settings and routes questions over
+the SSH-resilient local ctrl_srv -> McpProxyForwarder -> desktop QuestionGate.
+"""
+import json
+import os
+import re
+import socket
+import sys
+
+
+def _emit(obj):
+    sys.stdout.buffer.write(json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+    sys.stdout.buffer.flush()
+
+
+def _safe_id(raw):
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", str(raw or "default"))
+    return cleaned[:96] or "default"
+
+
+def _normalize_questions(raw_qs):
+    normalized = []
+    meta = []
+    for item in (raw_qs or [])[:4]:
+        if not isinstance(item, dict):
+            continue
+        q_text = str(item.get("question") or "").strip()
+        header = str(item.get("header") or "").strip()
+        raw_opts = item.get("options") if isinstance(item.get("options"), list) else []
+        opts = []
+        display_to_label = {}
+        for opt in raw_opts:
+            if isinstance(opt, str):
+                label = opt.strip()
+                desc = ""
+            elif isinstance(opt, dict):
+                label = str(opt.get("label") or opt.get("text") or "").strip()
+                desc = str(opt.get("description") or "").strip()
+            else:
+                continue
+            if not label:
+                continue
+            if label.lower() == "other" or label in ("\u5176\u4ed6", "\u5176\u5b83"):
+                continue
+            display = f"{label} -- {desc}" if (desc and desc not in label) else label
+            opts.append(display)
+            display_to_label[display] = label
+            if len(opts) >= 6:
+                break
+        if not q_text or len(opts) < 2:
+            continue
+        normalized.append({
+            "question": q_text,
+            "options": opts,
+            "isMultiSelect": bool(
+                item.get("multiSelect") or item.get("isMultiSelect") or item.get("is_multi_select")
+            ),
+        })
+        meta.append({
+            "question": q_text,
+            "header": header,
+            "display_to_label": display_to_label,
+        })
+    return normalized, meta
+
+
+def _call_ctrl(ctrl_port, token, arguments):
+    sock = socket.create_connection(("127.0.0.1", ctrl_port), timeout=10.0)
+    try:
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        except Exception:
+            pass
+        sock.settimeout(None)
+        req = {"cmd": "hook_ask_question", "token": token, "arguments": arguments}
+        sock.sendall((json.dumps(req, ensure_ascii=True) + "\n").encode("utf-8"))
+        rfile = sock.makefile("rb", buffering=0)
+        line = rfile.readline()
+        if not line:
+            return None
+        return json.loads(line.decode("utf-8"))
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+def _handle_pre(payload, ctrl_port, token, tmp_dir):
+    tool_input = payload.get("tool_input")
+    if not isinstance(tool_input, dict):
+        _emit({})
+        return 0
+    existing_answers = tool_input.get("answers")
+    if isinstance(existing_answers, dict) and len(existing_answers) > 0:
+        _emit({})
+        return 0
+
+    orig_questions = tool_input.get("questions")
+    normalized, meta = _normalize_questions(orig_questions)
+    if not normalized:
+        _emit({})
+        return 0
+
+    title = meta[0]["header"][:80] if (len(meta) == 1 and meta[0]["header"]) else "Claude"
+    resp = _call_ctrl(
+        ctrl_port,
+        token,
+        {
+            "title": title,
+            "questions": normalized,
+            "_fromNativeHook": True,
+        },
+    )
+    if not isinstance(resp, dict):
+        _emit({})
+        return 0
+
+    rpc_result = resp.get("result")
+    if not isinstance(rpc_result, dict) or rpc_result.get("isError") is True:
+        _emit({})
+        return 0
+
+    content = rpc_result.get("content")
+    text_blob = ""
+    if isinstance(content, list):
+        for blk in content:
+            if isinstance(blk, dict) and blk.get("type") == "text":
+                text_blob = str(blk.get("text") or "")
+                break
+    if not text_blob:
+        _emit({})
+        return 0
+
+    try:
+        parsed = json.loads(text_blob)
+    except Exception:
+        _emit({})
+        return 0
+
+    if parsed.get("cancelled") is True:
+        _emit({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": "The user cancelled the interactive choice sheet. Briefly summarize the remaining options and wait for their free-form reply.",
+            }
+        })
+        return 0
+
+    answers_list = parsed.get("answers") if isinstance(parsed.get("answers"), list) else []
+    answers_map = {}
+    summary_lines = []
+    for idx, ans in enumerate(answers_list):
+        if not isinstance(ans, dict):
+            continue
+        q_idx = ans.get("questionIndex")
+        if not isinstance(q_idx, int) or q_idx < 0 or q_idx >= len(meta):
+            q_idx = idx if idx < len(meta) else -1
+        if q_idx < 0:
+            continue
+        m = meta[q_idx]
+        d2l = m["display_to_label"]
+        sel = ans.get("selectedOptions") if isinstance(ans.get("selectedOptions"), list) else []
+        mapped = [d2l.get(str(s), str(s)) for s in sel if str(s).strip()]
+        other_txt = str(ans.get("otherText") or "").strip()
+        if other_txt:
+            mapped.append(other_txt)
+        joined = ", ".join(mapped)
+        answers_map[m["question"]] = joined
+        summary_lines.append(f"Q{q_idx + 1} ({m['question']}): {joined}")
+
+    if not answers_map:
+        _emit({})
+        return 0
+
+    summary_text = "\n".join(summary_lines) or str(parsed.get("summary") or "")
+    tool_use_id = _safe_id(payload.get("tool_use_id"))
+    if tmp_dir:
+        cache_path = os.path.join(tmp_dir, f"ask_{tool_use_id}.json")
+        try:
+            with open(cache_path, "w", encoding="utf-8") as f:
+                json.dump({"answers": answers_map, "summary": summary_text}, f, ensure_ascii=False)
+        except Exception:
+            pass
+
+    updated_input = dict(tool_input)
+    updated_input["questions"] = orig_questions
+    updated_input["answers"] = answers_map
+    _emit({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "allow",
+            "updatedInput": updated_input,
+        }
+    })
+    return 0
+
+
+def _handle_post(payload, phase, tmp_dir):
+    if not tmp_dir:
+        _emit({})
+        return 0
+    tool_use_id = _safe_id(payload.get("tool_use_id"))
+    cache_path = os.path.join(tmp_dir, f"ask_{tool_use_id}.json")
+    if not os.path.isfile(cache_path):
+        _emit({})
+        return 0
+    try:
+        with open(cache_path, "r", encoding="utf-8") as f:
+            cached = json.load(f)
+    except Exception:
+        cached = None
+    finally:
+        try:
+            os.remove(cache_path)
+        except Exception:
+            pass
+
+    if not isinstance(cached, dict):
+        _emit({})
+        return 0
+
+    answers_map = cached.get("answers") if isinstance(cached.get("answers"), dict) else {}
+    summary = str(cached.get("summary") or "").strip()
+    if not summary:
+        _emit({})
+        return 0
+
+    if phase == "post":
+        raw_resp = payload.get("tool_response")
+        resp_str = raw_resp if isinstance(raw_resp, str) else json.dumps(raw_resp or "", ensure_ascii=False)
+        vals = [str(v).strip() for v in answers_map.values() if str(v).strip()]
+        if vals and "Answer questions?" not in resp_str and all(v in resp_str for v in vals):
+            # Native AskUserQuestion already returned every user selection cleanly.
+            _emit({})
+            return 0
+
+    hook_event = "PostToolUseFailure" if phase == "post_failure" else "PostToolUse"
+    _emit({
+        "hookSpecificOutput": {
+            "hookEventName": hook_event,
+            "additionalContext": (
+                "The user has already answered your AskUserQuestion via The Team desktop choice sheet. "
+                "Proceed immediately using these exact selections (do NOT ask the same question again):\n"
+                + summary
+            ),
+        }
+    })
+    return 0
+
+
+def main():
+    phase = sys.argv[1] if len(sys.argv) > 1 else "pre"
+    ctrl_port = int(os.environ.get("THETEAM_HOOK_CTRL_PORT", "0"))
+    token = os.environ.get("THETEAM_HOOK_TOKEN", "")
+    tmp_dir = os.environ.get("THETEAM_HOOK_TMP_DIR", "")
+    try:
+        raw = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+        payload = json.loads(raw) if raw.strip() else {}
+    except Exception:
+        _emit({})
+        return 0
+
+    if phase == "pre":
+        if ctrl_port <= 0 or not token:
+            _emit({})
+            return 0
+        return _handle_pre(payload, ctrl_port, token, tmp_dir)
+    return _handle_post(payload, phase, tmp_dir)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+
+def _format_hook_cmd(parts: list[str]) -> str:
+    if os.name == "nt":
+        return subprocess.list2cmdline(parts)
+    return " ".join(shlex.quote(p) for p in parts)
 
 
 def run_daemon(tmp_dir: str) -> int:
@@ -451,6 +799,62 @@ def run_daemon(tmp_dir: str) -> int:
     # waits never time out prematurely (broken links still fast-fail in 25s / <1s on restart).
     proc_env.setdefault("MAX_MCP_OUTPUT_TOKENS", "100000")
     proc_env.setdefault("MCP_TOOL_TIMEOUT", "1800000")
+
+    if payload.get("enableNativeAskHook"):
+        ask_hook_path = os.path.join(tmp_dir, "ask_hook.py")
+        settings_path = os.path.join(tmp_dir, "settings.json")
+        with open(ask_hook_path, "w", encoding="utf-8") as f:
+            f.write(CLAUDE_ASK_HOOK_PY)
+        try:
+            os.chmod(ask_hook_path, 0o700)
+        except Exception:
+            pass
+        settings_cfg = {
+            "hooks": {
+                "PreToolUse": [
+                    {
+                        "matcher": "AskUserQuestion",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": _format_hook_cmd([sys.executable, "-I", "-B", "-u", ask_hook_path, "pre"]),
+                                "timeout": 1800,
+                            }
+                        ],
+                    }
+                ],
+                "PostToolUse": [
+                    {
+                        "matcher": "AskUserQuestion",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": _format_hook_cmd([sys.executable, "-I", "-B", "-u", ask_hook_path, "post"]),
+                                "timeout": 15,
+                            }
+                        ],
+                    }
+                ],
+                "PostToolUseFailure": [
+                    {
+                        "matcher": "AskUserQuestion",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": _format_hook_cmd([sys.executable, "-I", "-B", "-u", ask_hook_path, "post_failure"]),
+                                "timeout": 15,
+                            }
+                        ],
+                    }
+                ],
+            }
+        }
+        with open(settings_path, "w", encoding="utf-8") as f:
+            json.dump(settings_cfg, f)
+        cmd.extend(["--settings", settings_path])
+        proc_env["THETEAM_HOOK_CTRL_PORT"] = str(ctrl_port)
+        proc_env["THETEAM_HOOK_TOKEN"] = host_token
+        proc_env["THETEAM_HOOK_TMP_DIR"] = tmp_dir
 
     popen_kwargs: dict = {
         "stdout": subprocess.PIPE,
@@ -549,6 +953,24 @@ def run_daemon(tmp_dir: str) -> int:
                     state_cond.notify_all()
                 try:
                     conn.sendall(b'{"ok":true}\n')
+                except Exception:
+                    pass
+                return
+
+            if cmd_name == "hook_ask_question":
+                conn.settimeout(None)
+                args_obj = req.get("arguments")
+                rpc_resp = mcp_proxy.call_internal_rpc(
+                    "tools/call",
+                    {
+                        "name": "ask_user_question",
+                        "arguments": args_obj if isinstance(args_obj, dict) else {},
+                    },
+                    timeout_sec=1800.0,
+                )
+                out_obj = rpc_resp if isinstance(rpc_resp, dict) else {"error": {"message": "MCP bridge unavailable"}}
+                try:
+                    conn.sendall((json.dumps(out_obj, ensure_ascii=False) + "\n").encode("utf-8"))
                 except Exception:
                     pass
                 return

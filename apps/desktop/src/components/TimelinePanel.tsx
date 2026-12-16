@@ -63,7 +63,11 @@ import { getProviderContextSpec } from '../lib/modelCatalog';
 import { parseTimelineMessage, stripHandoffForDisplay } from '../lib/timelineMessage';
 import { useCompactViewport } from '../lib/useCompactViewport';
 import { AmbientAuraCanvas } from './AmbientAuraCanvas';
-import { AskUserCard, formatSilentAskUserReplyText } from './AskUserCard';
+import {
+  AskUserCard,
+  extractAskUserFromMarkdown,
+  formatSilentAskUserReplyText,
+} from './AskUserCard';
 import { ImageLightbox } from './ImageLightbox';
 import { ArtifactContextMenu, type ArtifactMenuState } from './ArtifactContextMenu';
 import { ComputeRoutingApprovalCard } from './ComputeRoutingApprovalCard';
@@ -1063,12 +1067,13 @@ const RunBubbleRow = memo(function RunBubbleRow({
               </div>
             )}
 
-            {/* Bubble Text Content (Markdown + KaTeX + Mermaid + Inline Images + Interactive Widgets + ask-user fallback) */}
+            {/* Bubble Text Content (Markdown + KaTeX + Mermaid + Inline Images + Interactive Widgets) */}
             {run.text ? (
               <div data-side-ask-provider={run.record.provider} data-side-ask-run-id={run.record.id}>
                 <RichMarkdown
                   content={run.text}
                   workspaceId={run.record.workspaceId}
+                  suppressAskUserBlocks
                   onSubmitAskUser={(res) => onSubmitAskUserBlock(run.record.provider, res)}
                 />
               </div>
@@ -1545,19 +1550,57 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     [runs],
   );
 
+  // Optimistic instant dismiss sets so submitted/skipped sheets vanish in 0ms and never linger or allow re-clicking
+  const [submittedLiveQuestionIds, setSubmittedLiveQuestionIds] = useState<Set<string>>(() => new Set());
+  const [dismissedFallbackRunIds, setDismissedFallbackRunIds] = useState<Set<string>>(() => {
+    try {
+      const raw = window.sessionStorage.getItem('theteam.dismissedAskUserRuns');
+      const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+      return new Set(Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : []);
+    } catch {
+      return new Set();
+    }
+  });
+
+  const markFallbackRunDismissed = useCallback((runId: string) => {
+    setDismissedFallbackRunIds((prev) => {
+      if (prev.has(runId)) return prev;
+      const next = new Set(prev);
+      next.add(runId);
+      try {
+        window.sessionStorage.setItem('theteam.dismissedAskUserRuns', JSON.stringify(Array.from(next).slice(-120)));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
+
   // Active mid-turn hot questions (Antigravity-style floating prompt sheet docked right above the composer)
   const pendingLiveQuestions = useMemo(() => {
     const items: Array<{ run: LiveRunView; request: InteractiveQuestionRequest }> = [];
     for (const r of runs) {
       if (r.record.status !== 'running') continue;
       for (const q of r.questions) {
-        if (!q.resolution) {
+        if (!q.resolution && !submittedLiveQuestionIds.has(q.request.questionId)) {
           items.push({ run: r, request: q.request });
         }
       }
     }
     return items;
-  }, [runs]);
+  }, [runs, submittedLiveQuestionIds]);
+
+  // Hoist any unanswered fallback ```ask-user block ONLY from the very latest completed turn
+  // (historical / already-answered turns never re-open or stay clickable!)
+  const pendingFallbackQuestion = useMemo(() => {
+    if (pendingLiveQuestions.length > 0 || isStreaming) return null;
+    const lastRun = visibleRuns[visibleRuns.length - 1];
+    if (!lastRun || lastRun.record.status !== 'completed') return null;
+    if (dismissedFallbackRunIds.has(lastRun.record.id)) return null;
+    const parsed = extractAskUserFromMarkdown(lastRun.text || lastRun.record.finalText || '');
+    if (!parsed) return null;
+    return { run: lastRun, payload: parsed };
+  }, [pendingLiveQuestions.length, isStreaming, visibleRuns, dismissedFallbackRunIds]);
 
   // Compute each provider's TRUE independent single-step context window occupancy (never mixing providers
   // and never miscounting multi-step cumulative tool-call billing totals as window occupancy).
@@ -2602,8 +2645,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             </div>
           )}
 
-          {/* Antigravity-Style Docked Live Mid-Turn Question Sheet (disappears cleanly on submit, zero chat clutter) */}
-          {pendingLiveQuestions.length > 0 && (() => {
+          {/* Antigravity-Style Docked Live Mid-Turn Question Sheet (disappears in 0ms on submit, zero chat clutter) */}
+          {pendingLiveQuestions.length > 0 ? (() => {
             const activeQ = pendingLiveQuestions[0];
             const askingMember = GROUP_MEMBERS[activeQ.run.record.provider];
             return (
@@ -2625,10 +2668,42 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                     <span className="font-normal text-[var(--text-secondary)]">思考中向你确认</span>
                   </span>
                 }
-                onSubmit={(res) => onAnswerQuestion(activeQ.request.questionId, res)}
+                onSubmit={async (res) => {
+                  setSubmittedLiveQuestionIds((prev) => {
+                    const next = new Set(prev);
+                    next.add(activeQ.request.questionId);
+                    return next;
+                  });
+                  await onAnswerQuestion(activeQ.request.questionId, res);
+                }}
               />
             );
-          })()}
+          })() : pendingFallbackQuestion ? (() => {
+            const { run: srcRun, payload } = pendingFallbackQuestion;
+            const askingMember = GROUP_MEMBERS[srcRun.record.provider];
+            return (
+              <AskUserCard
+                key={`fallback-${srcRun.record.id}`}
+                variant="docked"
+                title={payload.title}
+                questions={payload.questions}
+                allowCancel
+                headerMeta={
+                  <span className="inline-flex items-center gap-1.5">
+                    <AgentAvatar who={srcRun.record.provider} size={18} />
+                    <span style={{ color: askingMember.color }}>{askingMember.shortName}</span>
+                    <span className="font-normal text-[var(--text-secondary)]">等你确认选择</span>
+                  </span>
+                }
+                onSubmit={async (res) => {
+                  markFallbackRunDismissed(srcRun.record.id);
+                  if (!res.cancelled) {
+                    await onSend(formatSilentAskUserReplyText(res), [srcRun.record.provider]);
+                  }
+                }}
+              />
+            );
+          })() : null}
 
           <div
             ref={composerBoxRef}

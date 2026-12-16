@@ -142,6 +142,8 @@ export interface RunExecutionContext {
   askUserQuestion?: (
     req: Omit<InteractiveQuestionRequest, 'questionId' | 'createdAt'>,
   ) => Promise<InteractiveQuestionResolution>;
+  /** Local loopback bridge URL/token passed via env to native CLI hooks (e.g. agy PostToolUse). */
+  askBridgeEnv?: { url: string; token: string };
   consultPeer?: PeerConsultHandler;
   dispatchPeer?: PeerDispatchHandler;
   getPeerRunStatus?: PeerRunStatusHandler;

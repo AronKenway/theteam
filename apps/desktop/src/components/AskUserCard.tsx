@@ -63,6 +63,30 @@ export function parseAskUserJson(raw: string): ParsedAskUserPayload | null {
   return { title, questions };
 }
 
+const ASK_USER_FENCE_RE = /```ask-user[^\n]*\r?\n([\s\S]*?)```/gi;
+
+/** Extracts the last valid ```ask-user JSON block from a completed assistant reply (fallback path). */
+export function extractAskUserFromMarkdown(content: string): ParsedAskUserPayload | null {
+  if (!content || !content.includes('```ask-user')) return null;
+  let lastValid: ParsedAskUserPayload | null = null;
+  ASK_USER_FENCE_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = ASK_USER_FENCE_RE.exec(content)) !== null) {
+    const parsed = parseAskUserJson(m[1] ?? '');
+    if (parsed) lastValid = parsed;
+  }
+  return lastValid;
+}
+
+/** Strips completed ```ask-user fenced blocks from prose so they never linger or remain re-clickable inside chat bubbles. */
+export function stripAskUserBlocks(content: string): string {
+  if (!content || !content.includes('```ask-user')) return content;
+  return content
+    .replace(ASK_USER_FENCE_RE, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trimEnd();
+}
+
 export function formatAskUserReplyText(resolution: InteractiveQuestionResolution): string {
   const parts = resolution.answers.map((ans, idx) => {
     const picked = [...ans.selectedOptions];
@@ -153,8 +177,12 @@ export const AskUserCard: React.FC<AskUserCardProps> = ({
           const nextUnanswered = questions.findIndex(
             (_, idx) => idx > qIdx && !isQuestionAnswered(idx, nextMap),
           );
-          if (nextUnanswered >= 0) {
-            setActiveQIdx(nextUnanswered);
+          const fallbackUnanswered =
+            nextUnanswered >= 0
+              ? nextUnanswered
+              : questions.findIndex((_, idx) => idx !== qIdx && !isQuestionAnswered(idx, nextMap));
+          if (fallbackUnanswered >= 0) {
+            window.setTimeout(() => setActiveQIdx(fallbackUnanswered), 120);
           }
         }
         return nextMap;
@@ -231,9 +259,17 @@ export const AskUserCard: React.FC<AskUserCardProps> = ({
         void handleConfirm();
         return;
       }
-      if (questions.length > 1 && (e.key === 'Tab' || e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      if (
+        questions.length > 1 &&
+        (e.key === 'Tab' ||
+          e.key === 'ArrowDown' ||
+          e.key === 'ArrowUp' ||
+          e.key === 'ArrowLeft' ||
+          e.key === 'ArrowRight')
+      ) {
         e.preventDefault();
-        const delta = e.key === 'ArrowUp' || (e.key === 'Tab' && e.shiftKey) ? -1 : 1;
+        const delta =
+          e.key === 'ArrowUp' || e.key === 'ArrowLeft' || (e.key === 'Tab' && e.shiftKey) ? -1 : 1;
         setActiveQIdx((idx) => (idx + delta + questions.length) % questions.length);
         return;
       }
@@ -270,6 +306,8 @@ export const AskUserCard: React.FC<AskUserCardProps> = ({
   ]);
 
   if (effectiveResolution) {
+    // Docked floating sheet vanishes cleanly the instant the user submits or skips (1:1 Antigravity UX)
+    if (isDocked) return null;
     return (
       <div className="my-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 px-3.5 py-2.5 text-xs">
         <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
@@ -343,31 +381,58 @@ export const AskUserCard: React.FC<AskUserCardProps> = ({
         <div className="flex shrink-0 items-center gap-2 text-[10.5px] text-[var(--text-muted)]">
           {isDocked && (
             <span className="hidden font-mono text-[10px] opacity-80 sm:inline">
-              1–9 直选 · Enter 提交 · Esc 跳过
+              {questions.length > 1
+                ? '1–9 直选 · ←/→ 切题 · Enter 提交 · Esc 跳过'
+                : '1–9 直选 · Enter 提交 · Esc 跳过'}
             </span>
           )}
           <span>
-            {questions.length > 1 ? `共 ${questions.length} 题` : questions[0]?.isMultiSelect ? '可多选' : '单选'}
+            {questions.length > 1
+              ? `${activeQIdx + 1} / ${questions.length}`
+              : questions[0]?.isMultiSelect
+                ? '可多选'
+                : '单选'}
           </span>
         </div>
       </div>
 
-      <div className={isDocked ? 'max-h-[44vh] space-y-3.5 overflow-y-auto px-4 py-3' : 'space-y-4'}>
+      {/* Antigravity-style compact stepped tabs when 2-4 questions are present */}
+      {isDocked && questions.length > 1 && (
+        <div className="flex items-center gap-1.5 overflow-x-auto border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/35 px-4 py-1.5">
+          {questions.map((item, idx) => {
+            const done = isQuestionAnswered(idx);
+            const current = activeQIdx === idx;
+            return (
+              <button
+                key={idx}
+                type="button"
+                onClick={() => setActiveQIdx(idx)}
+                className={`inline-flex max-w-[220px] shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] transition ${
+                  current
+                    ? 'border-[#5CC6FC]/70 bg-[#5CC6FC]/16 font-medium text-[var(--text-primary)]'
+                    : done
+                      ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300 hover:border-emerald-400/60'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 text-[var(--text-secondary)] hover:border-[var(--border-strong)]'
+                }`}
+              >
+                <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full font-mono text-[10px] font-semibold">
+                  {done ? <Check className="h-3 w-3 text-emerald-400" /> : idx + 1}
+                </span>
+                <span className="truncate">{item.question}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      <div className={isDocked ? 'max-h-[42vh] space-y-3 overflow-y-auto px-4 py-3' : 'space-y-4'}>
         {questions.map((q, qIdx) => {
+          if (isDocked && questions.length > 1 && qIdx !== activeQIdx) return null;
           const isMulti = Boolean(q.isMultiSelect);
           const selected = selectedByQ[qIdx] ?? [];
           const otherOn = Boolean(otherEnabledByQ[qIdx]);
-          const isActiveFocus = isDocked && questions.length > 1 && activeQIdx === qIdx;
           return (
-            <div
-              key={qIdx}
-              onClick={() => setActiveQIdx(qIdx)}
-              className={`space-y-2 ${
-                isActiveFocus
-                  ? 'rounded-xl border border-[#5CC6FC]/25 bg-[#5CC6FC]/[0.03] p-2.5 -mx-1'
-                  : ''
-              }`}
-            >
+            <div key={qIdx} className="space-y-2">
               <div className="text-[13px] font-medium leading-snug text-[var(--text-primary)]">
                 {questions.length > 1 && (
                   <span className="mr-1.5 font-mono text-xs text-[#5CC6FC]">{qIdx + 1}.</span>

@@ -82,7 +82,14 @@ describe('parseTimelineMessage', () => {
     const parsed = parseTimelineMessage(msg);
     expect(parsed.isSystemTurn).toBe(true);
     expect(parsed.systemBanner).toBe('已确认选择');
-    expect(parsed.systemPreview).toBe('我选：B91 抛光不锈钢 + B92 机加工不锈钢');
+    expect(parsed.systemPreview).toBe('B91 抛光不锈钢 + B92 机加工不锈钢');
+
+    // Multi-question replies must skip the dummy "我的选择：" header line in preview
+    const multiMsg = '[交互选择已确认]\n我的选择：\n1. 图案数算法 → 改用交叉口径\n2. 二维交叉工况 → 不补';
+    const parsedMulti = parseTimelineMessage(multiMsg);
+    expect(parsedMulti.isSystemTurn).toBe(true);
+    expect(parsedMulti.systemPreview).toContain('改用交叉口径');
+    expect(parsedMulti.systemPreview).not.toBe('我的选择：');
   });
 
   it('leaves normal user messages untouched', () => {

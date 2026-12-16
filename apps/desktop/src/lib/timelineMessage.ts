@@ -159,13 +159,23 @@ export function parseTimelineMessage(msg: string): ParsedTimelineMessage {
 
   if (msg.startsWith('[交互选择已确认]')) {
     const body = stripFirstLine(msg);
-    const firstLine = body.split('\n').find((line) => line.trim())?.trim() || '';
+    const meaningfulLines = body
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => Boolean(line) && !/^我的选择[：:]?$/.test(line));
+    const preview =
+      meaningfulLines
+        .map((l) => l.replace(/^我选[：:]\s*/, ''))
+        .join(' · ')
+        .slice(0, 140) ||
+      body.replace(/\s+/g, ' ').trim() ||
+      null;
     return {
       isSystemTurn: true,
       systemBanner: '已确认选择',
       userCollabBadge: null,
       displayUserText: msg,
-      systemPreview: firstLine || body.replace(/\s+/g, ' ').trim() || null,
+      systemPreview: preview,
       systemBody: body || null,
       expandLabel: '选择明细',
       dispatchInfo: null,
