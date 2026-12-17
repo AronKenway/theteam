@@ -25,6 +25,12 @@ import type {
 import { killProcessTree } from '../process-utils.js';
 import { inspectVideoWithFrames, isVideoFilePath } from './video-frames.js';
 import { extractDocumentTextAsync, isExtractableDocumentPath } from '../runtime/document-extractor.js';
+import {
+  ensurePowerShellUtf8Bom,
+  formatPowerShellLintNotice,
+  isPowerShellScriptPath,
+  lintPowerShellScript,
+} from './ps-lint.js';
 import { VirtualPathMapper } from './virtual-fs.js';
 
 const execFileAsync = promisify(execFile);
@@ -1284,7 +1290,8 @@ export class LocalMcpBridgeHandler {
       const msg = `[Binary file: ${virtPath} (${rawBuf.length} bytes) — cannot display raw binary bytes as UTF-8 text.]`;
       return { blocks: [{ type: 'text', text: msg }], summary: msg };
     }
-    const content = rawBuf.toString('utf8');
+    const rawContent = rawBuf.toString('utf8');
+    const content = rawContent.startsWith('\uFEFF') ? rawContent.slice(1) : rawContent;
     const lines = content.split(/\r?\n/);
     const start = Math.max(1, Number(args.startLine ?? 1));
     const end = Math.min(lines.length, Number(args.endLine ?? Math.min(lines.length, start + 399)));
@@ -1400,10 +1407,18 @@ export class LocalMcpBridgeHandler {
 
   private async toolWrite(args: Record<string, unknown>): Promise<string> {
     const hostPath = this.mapper.toHostPath(String(args.path ?? ''));
-    const content = String(args.content ?? '');
+    const rawContent = String(args.content ?? '');
+    const { content, bomAdded } = ensurePowerShellUtf8Bom(hostPath, rawContent);
     await this.atomicWriteUtf8(hostPath, content);
     this.ctx.onFileTouched?.(hostPath);
-    return `Wrote ${Buffer.byteLength(content, 'utf8')} bytes to ${this.mapper.toVirtualPath(hostPath)}`;
+    const virtPath = this.mapper.toVirtualPath(hostPath);
+    const baseMsg = `Wrote ${Buffer.byteLength(content, 'utf8')} bytes to ${virtPath}`;
+    if (isPowerShellScriptPath(hostPath)) {
+      const lint = lintPowerShellScript(content);
+      const notice = formatPowerShellLintNotice(virtPath, lint, { bomAdded });
+      if (notice) return `${baseMsg}\n\n${notice}`;
+    }
+    return baseMsg;
   }
 
   private async toolEdit(args: Record<string, unknown>): Promise<string> {
@@ -1439,11 +1454,20 @@ export class LocalMcpBridgeHandler {
       // Direct slice concatenation avoids JS String.prototype.replace special patterns ($', $&, $`, $$, $1).
       updated = `${current.slice(0, firstIdx)}${newText}${current.slice(firstIdx + oldText.length)}`;
     }
-    await this.atomicWriteUtf8(hostPath, updated);
+    const { content: finalContent, bomAdded } = ensurePowerShellUtf8Bom(hostPath, updated);
+    await this.atomicWriteUtf8(hostPath, finalContent);
     this.ctx.onFileTouched?.(hostPath);
-    return replaceAll && count > 1
-      ? `Updated ${this.mapper.toVirtualPath(hostPath)} (${count} occurrences)`
-      : `Updated ${this.mapper.toVirtualPath(hostPath)}`;
+    const virtPath = this.mapper.toVirtualPath(hostPath);
+    const baseMsg =
+      replaceAll && count > 1
+        ? `Updated ${virtPath} (${count} occurrences)`
+        : `Updated ${virtPath}`;
+    if (isPowerShellScriptPath(hostPath)) {
+      const lint = lintPowerShellScript(finalContent);
+      const notice = formatPowerShellLintNotice(virtPath, lint, { bomAdded });
+      if (notice) return `${baseMsg}\n\n${notice}`;
+    }
+    return baseMsg;
   }
 
   private async toolGit(gitArgs: string[]): Promise<string> {

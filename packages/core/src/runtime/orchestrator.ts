@@ -73,6 +73,11 @@ import { ComputeManager, computeWorkspaceSubdir } from '../bridge/compute-manage
 import { ComputeWatchdog } from '../bridge/compute-watchdog.js';
 import { LiteratureService } from '../bridge/literature-service.js';
 import { NasStorageManager } from '../bridge/nas-storage.js';
+import {
+  extractReferencedPs1Paths,
+  lintPowerShellScript,
+  resolveWorkspacePs1Path,
+} from '../bridge/ps-lint.js';
 import { FileCheckpointManager } from './file-checkpoint.js';
 import { extractDocumentTextAsync, isExtractableDocumentPath } from './document-extractor.js';
 import { LocalCodexAdapter } from '../adapters/local-codex.js';
@@ -5003,6 +5008,26 @@ export class HarnessOrchestrator extends EventEmitter {
           }
         }
 
+        // Static PowerShell safety check on any .ps1 referenced by compute_run (catches Gemini/Codex local edits too!)
+        const psLintWarnings: string[] = [];
+        if (req.kind === 'shell') {
+          for (const ref of extractReferencedPs1Paths(cmd)) {
+            const absPs1 = resolveWorkspacePs1Path(workspace.rootPath, ref);
+            if (!absPs1) continue;
+            try {
+              const st = fs.statSync(absPs1);
+              if (!st.isFile() || st.size > 512 * 1024) continue;
+              const src = fs.readFileSync(absPs1, 'utf8');
+              const lint = lintPowerShellScript(src, { checkBom: true });
+              for (const w of lint.warnings) {
+                psLintWarnings.push(`[${ref}] ${w}`);
+              }
+            } catch {
+              // non-fatal
+            }
+          }
+        }
+
         return JSON.stringify(
           {
             executedOn: route,
@@ -5015,6 +5040,7 @@ export class HarnessOrchestrator extends EventEmitter {
             exitCode: latestExitCode,
             sync: syncInfo,
             autoPulledFiles,
+            ...(psLintWarnings.length > 0 ? { psLintWarnings } : {}),
             nextLogOffset: nextOffset,
             outputTail: logText.slice(-16_000),
             hint:

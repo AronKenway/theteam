@@ -573,6 +573,38 @@ const SYNC_SKIP_DIRS = new Set([
   '.next',
 ]);
 
+/** Source/script/config extensions prioritized first during workspace sync so large output folders never crowd out runnable scripts. */
+const SYNC_PRIORITY_EXTS = new Set([
+  '.ps1',
+  '.psm1',
+  '.m',
+  '.py',
+  '.sh',
+  '.bat',
+  '.cmd',
+  '.cu',
+  '.cuh',
+  '.c',
+  '.cpp',
+  '.cc',
+  '.h',
+  '.hpp',
+  '.ts',
+  '.tsx',
+  '.js',
+  '.mjs',
+  '.cjs',
+  '.json',
+  '.yaml',
+  '.yml',
+  '.toml',
+  '.ini',
+  '.cfg',
+  '.conf',
+  '.txt',
+  '.md',
+]);
+
 export function computeWorkspaceSubdir(workspaceId: string, workspaceName: string): string {
   const slug = workspaceName
     .toLowerCase()
@@ -2392,7 +2424,8 @@ export class ComputeManager {
       };
     }
     const maxFileBytes = options?.maxFileBytes ?? 5 * 1024 * 1024;
-    const maxFiles = options?.maxFiles ?? 400;
+    const maxFiles = options?.maxFiles ?? 1200;
+    const maxScanEntries = Math.max(20_000, maxFiles * 10);
     const rootAbs = path.resolve(localWorkspaceRoot);
 
     const manifestRes = await this.callNode<{
@@ -2403,10 +2436,11 @@ export class ComputeManager {
     const toUpload: Array<{ rel: string; raw: Buffer }> = [];
     let skippedUnchangedCount = 0;
     let skippedLargeCount = 0;
-    let walkedCount = 0;
+    let scannedEntries = 0;
+    const eligible: Array<{ rel: string; full: string; priority: number }> = [];
 
     const walk = (dir: string) => {
-      if (walkedCount >= maxFiles) return;
+      if (scannedEntries >= maxScanEntries) return;
       let entries: fs.Dirent[];
       try {
         entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -2414,7 +2448,7 @@ export class ComputeManager {
         return;
       }
       for (const entry of entries) {
-        if (walkedCount >= maxFiles) break;
+        if (scannedEntries >= maxScanEntries) break;
         if (SYNC_SKIP_DIRS.has(entry.name)) continue;
         const full = path.join(dir, entry.name);
         if (entry.isDirectory()) {
@@ -2422,7 +2456,7 @@ export class ComputeManager {
           continue;
         }
         if (!entry.isFile()) continue;
-        walkedCount += 1;
+        scannedEntries += 1;
         let st: fs.Stats;
         try {
           st = fs.statSync(full);
@@ -2434,16 +2468,28 @@ export class ComputeManager {
           continue;
         }
         const rel = path.relative(rootAbs, full).replace(/\\/g, '/');
-        const raw = fs.readFileSync(full);
-        const sha = createHash('sha256').update(raw).digest('hex');
-        if (remoteFiles[rel]?.sha256 === sha) {
-          skippedUnchangedCount += 1;
-          continue;
-        }
-        toUpload.push({ rel, raw });
+        const ext = path.extname(entry.name).toLowerCase();
+        eligible.push({ rel, full, priority: SYNC_PRIORITY_EXTS.has(ext) ? 0 : 1 });
       }
     };
     walk(rootAbs);
+
+    // Always prioritize runnable scripts & source code ahead of auxiliary small data files
+    eligible.sort((a, b) => a.priority - b.priority || a.rel.localeCompare(b.rel));
+    for (const item of eligible.slice(0, maxFiles)) {
+      let raw: Buffer;
+      try {
+        raw = fs.readFileSync(item.full);
+      } catch {
+        continue;
+      }
+      const sha = createHash('sha256').update(raw).digest('hex');
+      if (remoteFiles[item.rel]?.sha256 === sha) {
+        skippedUnchangedCount += 1;
+        continue;
+      }
+      toUpload.push({ rel: item.rel, raw });
+    }
 
     const uploadedFiles: string[] = [];
     let totalBytesUploaded = 0;

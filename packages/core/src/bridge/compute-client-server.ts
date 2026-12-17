@@ -21,6 +21,11 @@ import {
   getBundledComputeAgentVersion,
 } from './compute-manager.js';
 import { NasStorageManager } from './nas-storage.js';
+import {
+  extractReferencedPs1Paths,
+  lintPowerShellScript,
+  resolveWorkspacePs1Path,
+} from './ps-lint.js';
 import { HarnessStore } from '../storage/workspace-store.js';
 import {
   checkForAppUpdate,
@@ -619,6 +624,25 @@ export async function startComputeClientServer(
       }
     }
 
+    const psLintWarnings: string[] = [];
+    if (input.kind === 'shell' && effectiveWsDir && fs.existsSync(effectiveWsDir)) {
+      for (const ref of extractReferencedPs1Paths(input.command)) {
+        const absPs1 = resolveWorkspacePs1Path(effectiveWsDir, ref);
+        if (!absPs1) continue;
+        try {
+          const st = fs.statSync(absPs1);
+          if (!st.isFile() || st.size > 512 * 1024) continue;
+          const src = fs.readFileSync(absPs1, 'utf8');
+          const lint = lintPowerShellScript(src, { checkBom: true });
+          for (const w of lint.warnings) {
+            psLintWarnings.push(`[${ref}] ${w}`);
+          }
+        } catch {
+          // non-fatal
+        }
+      }
+    }
+
     const targetNode = isLocal || isColab ? null : store.getComputeNode(targetNodeId);
     return {
       ok: status === 'completed' || status === 'running',
@@ -630,6 +654,7 @@ export async function startComputeClientServer(
       remoteSubdir: isLocal ? undefined : remoteSubdir,
       sync: syncInfo,
       pulledFiles,
+      ...(psLintWarnings.length > 0 ? { psLintWarnings } : {}),
       nextLogOffset: nextOffset,
       outputTail: content.slice(-20_000),
       hint:
