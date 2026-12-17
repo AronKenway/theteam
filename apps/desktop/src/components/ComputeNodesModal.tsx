@@ -438,12 +438,25 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
     }
   }, [open, selectedNode, detailTab, refreshMembers]);
 
-  const handleIssueMemberInvite = async (opts?: { userId?: string; label?: string; rotate?: boolean }) => {
+  const handleIssueMemberInvite = async (opts?: {
+    userId?: string;
+    label?: string;
+    rotate?: boolean;
+    activeMember?: boolean;
+  }) => {
     if (!selectedNode || issuingInvite) return;
     const uid = (opts?.userId ?? newMemberUserId).trim().toLowerCase();
     if (!uid) {
       setMembersErr('请填写成员 ID（例如 alice、edward，2~32 位小写字母/数字）');
       return;
+    }
+    if (opts?.rotate && opts?.activeMember) {
+      const ttlText = inviteClaimTtlMinutes >= 60 ? `${Math.round(inviteClaimTtlMinutes / 60)} 小时` : `${inviteClaimTtlMinutes} 分钟`;
+      const accessText = inviteAccessTtlDays ? `${inviteAccessTtlDays} 天` : '长期';
+      const ok = window.confirm(
+        `确定为已连接成员 @${uid} 重签一次性邀请码吗？\n\n• 新兑换码有效期：${ttlText}（绑定后 ${accessText} 权限）\n• 对方兑换新码前，原已绑定设备可继续正常使用；兑换新码后自动切换至新设备（需立即断开请点「立即吊销」）。`,
+      );
+      if (!ok) return;
     }
     setIssuingInvite(true);
     setMembersErr(null);
@@ -3099,9 +3112,12 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                           {members.map((m) => {
                             const status = m.status || 'active';
                             const remainMin =
-                              status === 'pending-claim' && m.claimExpiresAt
-                                ? Math.max(0, Math.ceil((Date.parse(m.claimExpiresAt) - Date.now()) / 60000))
-                                : null;
+                              (status === 'pending-claim' || m.pendingClaim) &&
+                              typeof m.claimRemainingSeconds === 'number'
+                                ? Math.max(0, Math.ceil(m.claimRemainingSeconds / 60))
+                                : (status === 'pending-claim' || m.pendingClaim) && m.claimExpiresAt
+                                  ? Math.max(0, Math.ceil((Date.parse(m.claimExpiresAt) - Date.now()) / 60000))
+                                  : null;
                             const accessLabel = m.accessExpiresAt
                               ? `权限至 ${new Date(m.accessExpiresAt).toLocaleDateString('zh-CN')}`
                               : '长期权限';
@@ -3123,9 +3139,16 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                                       已过期
                                     </span>
                                   ) : (
-                                    <span className="rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
-                                      {m.deviceName ? `已绑定 · ${m.deviceName}` : '已连接'}
-                                    </span>
+                                    <>
+                                      <span className="rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                                        {m.deviceName ? `已绑定 · ${m.deviceName}` : '已连接'}
+                                      </span>
+                                      {m.pendingClaim && (
+                                        <span className="rounded-full bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+                                          有待兑换新码{remainMin !== null ? ` · 剩 ${remainMin} 分` : ''}
+                                        </span>
+                                      )}
+                                    </>
                                   )}
                                   <span className="rounded-full border border-[var(--border-subtle)] px-1.5 py-0.5 text-[9.5px] text-[var(--text-muted)]">
                                     {accessLabel}
@@ -3157,11 +3180,13 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                                 <button
                                   type="button"
                                   disabled={issuingInvite}
+                                  title="按上方所选兑换码有效期重新签发；已绑定成员在兑换新码前原设备保持连接"
                                   onClick={() =>
                                     void handleIssueMemberInvite({
                                       userId: m.userId,
                                       label: m.label,
                                       rotate: true,
+                                      activeMember: status === 'active',
                                     })
                                   }
                                   className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--text-primary)] disabled:opacity-45"

@@ -13,7 +13,7 @@ import {
   encodeComputeInviteCode,
   getBundledComputeAgentVersion,
 } from '../src/bridge/compute-manager.js';
-import { killProcessTree, setProcessKillLogDir } from '../src/process-utils.js';
+import { killProcessTree, resolveSshBinary, setProcessKillLogDir } from '../src/process-utils.js';
 import { HarnessStore } from '../src/storage/workspace-store.js';
 
 function getFreePort(): Promise<number> {
@@ -791,6 +791,51 @@ describe('ComputeManager & Python Compute Agent', () => {
       const legacyImported = await guestMgr.importInviteCode(legacyCode);
       expect(legacyImported.metrics.online).toBe(true);
       expect(legacyImported.metrics.userId).toBe('legacyuser');
+
+      // 6. Safe non-disruptive rotation + server-clock claimRemainingSeconds:
+      //    Re-issuing an invite for an active member keeps their existing device online until the new code is claimed!
+      const secondDeviceDir = fs.mkdtempSync(path.join(os.tmpdir(), 'theteam-v2-dev2-'));
+      tempDirs.push(secondDeviceDir);
+      const dev2Store = new HarnessStore(secondDeviceDir);
+      const dev2Mgr = new ComputeManager(dev2Store);
+      try {
+        const rotatedInvite = await adminMgr.createMemberInvite(adminNode.id, {
+          userId: 'charlie',
+          label: 'Charlie 换机',
+          rotate: true,
+          claimTtlMinutes: 15,
+          accessTtlDays: null,
+        });
+        expect(rotatedInvite.rotated).toBe(true);
+        expect(rotatedInvite.claimTtlMinutes).toBe(15);
+
+        const usersBeforeClaim = await adminMgr.listNodeUsers(adminNode.id);
+        const charlieBefore = usersBeforeClaim.find((u) => u.userId === 'charlie');
+        expect(charlieBefore?.status).toBe('active');
+        expect(charlieBefore?.pendingClaim).toBe(true);
+        expect(charlieBefore?.claimRemainingSeconds ?? 0).toBeGreaterThan(800);
+        expect(charlieBefore?.claimRemainingSeconds ?? 0).toBeLessThanOrEqual(905);
+
+        // Old device MUST remain online before the replacement invite is redeemed!
+        const stillWorking = await guestMgr.getNodeMetrics(claimed.node.id);
+        expect(stillWorking.online).toBe(true);
+
+        // Once the new device redeems the rotated invite, new device works and old device is cut off immediately
+        const claimedDev2 = await dev2Mgr.importInviteCode(rotatedInvite.inviteCode);
+        expect(claimedDev2.metrics.online).toBe(true);
+
+        const oldAfterSwap = await guestMgr.getNodeMetrics(claimed.node.id);
+        expect(oldAfterSwap.online).toBe(false);
+        expect(oldAfterSwap.error).toContain('401');
+
+        const usersAfterClaim = await adminMgr.listNodeUsers(adminNode.id);
+        const charlieAfter = usersAfterClaim.find((u) => u.userId === 'charlie');
+        expect(charlieAfter?.status).toBe('active');
+        expect(charlieAfter?.pendingClaim).toBe(false);
+      } finally {
+        dev2Mgr.closeAll();
+        dev2Store.close();
+      }
     } finally {
       killProcessTree(child);
       adminMgr.closeAll();
@@ -799,6 +844,47 @@ describe('ComputeManager & Python Compute Agent', () => {
       guestStore.close();
     }
   }, 30_000);
+
+  it('resolves SSH binary safely and never crashes when relay tunnel SSH fails', async () => {
+    // resolveSshBinary honors valid override and ignores nonexistent override
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'theteam-ssh-resolve-'));
+    tempDirs.push(tmpDir);
+    const fakeBin = path.join(tmpDir, process.platform === 'win32' ? 'ssh.exe' : 'ssh');
+    fs.writeFileSync(fakeBin, 'stub', 'utf8');
+    expect(resolveSshBinary({ THETEAM_SSH_BIN: fakeBin }, process.platform)).toBe(fakeBin);
+    expect(resolveSshBinary({ PATH: tmpDir }, process.platform)).toBe(fakeBin);
+
+    // Relay invite targeting a closed local SSH port must reject cleanly without crashing Node
+    const clientDir = fs.mkdtempSync(path.join(os.tmpdir(), 'theteam-relay-fail-'));
+    tempDirs.push(clientDir);
+    const store = new HarnessStore(clientDir);
+    const mgr = new ComputeManager(store);
+    try {
+      const closedPort = await getFreePort();
+      const badRelayCode = encodeComputeInviteCode({
+        v: 2,
+        nodeName: 'Offline Relay Node',
+        osHint: 'windows',
+        connectionMode: 'vps-relay',
+        agentPort: 47921,
+        userId: 'xzs',
+        label: 'xzs',
+        claimToken: 'deadbeef1234567890',
+        claimExpiresAt: new Date(Date.now() + 15 * 60_000).toISOString(),
+        relay: {
+          host: '127.0.0.1',
+          sshPort: closedPort,
+          tunnelUser: 'theteam-tunnel',
+          relayPort: 17921,
+          clientPrivateKey: '-----BEGIN OPENSSH PRIVATE KEY-----\nTEST\n-----END OPENSSH PRIVATE KEY-----\n',
+        },
+      });
+      await expect(mgr.importInviteCode(badRelayCode)).rejects.toThrow(/中继隧道失败|OpenSSH/);
+    } finally {
+      mgr.closeAll();
+      store.close();
+    }
+  }, 20_000);
 
   it('launches local background jobs detached with disk logs, re-attaches across manager restarts, and logs kills', async () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'theteam-local-detach-'));

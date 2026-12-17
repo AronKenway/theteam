@@ -244,6 +244,8 @@ export default function App() {
   const [newMemberId, setNewMemberId] = useState('');
   const [newMemberLabel, setNewMemberLabel] = useState('');
   const [inviteIncludeNas, setInviteIncludeNas] = useState(false);
+  const [inviteClaimTtlMinutes, setInviteClaimTtlMinutes] = useState<number>(30);
+  const [inviteAccessTtlDays, setInviteAccessTtlDays] = useState<number | null>(null);
   const [issuingInvite, setIssuingInvite] = useState(false);
   const [latestInvite, setLatestInvite] = useState<ComputeInviteResult | null>(null);
   const [revokingUserId, setRevokingUserId] = useState<string | null>(null);
@@ -730,12 +732,24 @@ export default function App() {
     }
   };
 
-  const handleIssueInvite = async (opts?: { userId?: string; label?: string; rotate?: boolean }) => {
+  const handleIssueInvite = async (opts?: {
+    userId?: string;
+    label?: string;
+    rotate?: boolean;
+    activeMember?: boolean;
+  }) => {
     if (!selectedNode || issuingInvite) return;
     const uid = (opts?.userId ?? newMemberId).trim().toLowerCase();
     if (!uid) {
       setMembersErr('请输入成员 ID（如 zhangsan，仅支持小写字母、数字、下划线或短横线）');
       return;
+    }
+    if (opts?.rotate && opts?.activeMember) {
+      const ttlText = inviteClaimTtlMinutes >= 60 ? `${Math.round(inviteClaimTtlMinutes / 60)} 小时` : `${inviteClaimTtlMinutes} 分钟`;
+      const ok = window.confirm(
+        `确定为已连接成员 @${uid} 重签一次性邀请码（有效期 ${ttlText}）吗？对方兑换新码前原设备仍可正常使用，兑换后自动切换。`,
+      );
+      if (!ok) return;
     }
     setIssuingInvite(true);
     setMembersErr(null);
@@ -745,6 +759,8 @@ export default function App() {
         label: (opts?.label ?? newMemberLabel).trim() || undefined,
         rotate: opts?.rotate,
         includeNas: inviteIncludeNas && Boolean(nasConfig?.enabled && nasConfig.host),
+        claimTtlMinutes: inviteClaimTtlMinutes,
+        accessTtlDays: inviteAccessTtlDays,
       });
       setLatestInvite(invite);
       if (!opts?.userId) {
@@ -2580,6 +2596,51 @@ export default function App() {
                           <span>生成邀请码</span>
                         </button>
                       </div>
+                      <div className="flex flex-wrap items-center gap-4 text-[11px]">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[var(--tm-text-secondary)]">兑换码有效期：</span>
+                          {[
+                            { min: 15, label: '15 分钟' },
+                            { min: 30, label: '30 分钟' },
+                            { min: 120, label: '2 小时' },
+                          ].map((opt) => (
+                            <button
+                              key={opt.min}
+                              type="button"
+                              onClick={() => setInviteClaimTtlMinutes(opt.min)}
+                              className={`rounded border px-2 py-0.5 font-medium transition ${
+                                inviteClaimTtlMinutes === opt.min
+                                  ? 'border-[var(--tm-accent)] bg-[var(--tm-accent-soft)] text-[var(--tm-accent)]'
+                                  : 'border-[var(--tm-border)] bg-[var(--tm-surface)] text-[var(--tm-text-secondary)] hover:bg-[var(--tm-hover)]'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[var(--tm-text-secondary)]">绑定后权限：</span>
+                          {[
+                            { days: null as number | null, label: '长期' },
+                            { days: 7, label: '7 天' },
+                            { days: 30, label: '30 天' },
+                            { days: 90, label: '90 天' },
+                          ].map((opt) => (
+                            <button
+                              key={String(opt.days)}
+                              type="button"
+                              onClick={() => setInviteAccessTtlDays(opt.days)}
+                              className={`rounded border px-2 py-0.5 font-medium transition ${
+                                inviteAccessTtlDays === opt.days
+                                  ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                  : 'border-[var(--tm-border)] bg-[var(--tm-surface)] text-[var(--tm-text-secondary)] hover:bg-[var(--tm-hover)]'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
                       {nasConfig?.enabled && nasConfig.host && (
                         <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[var(--tm-accent)]">
                           <input
@@ -2633,12 +2694,41 @@ export default function App() {
                         </div>
                       ) : (
                         <div className="divide-y divide-[var(--tm-border)]">
-                          {members.map((m) => (
+                          {members.map((m) => {
+                            const status = m.status || 'active';
+                            const remainMin =
+                              (status === 'pending-claim' || m.pendingClaim) &&
+                              typeof m.claimRemainingSeconds === 'number'
+                                ? Math.max(0, Math.ceil(m.claimRemainingSeconds / 60))
+                                : (status === 'pending-claim' || m.pendingClaim) && m.claimExpiresAt
+                                  ? Math.max(0, Math.ceil((Date.parse(m.claimExpiresAt) - Date.now()) / 60000))
+                                  : null;
+                            return (
                             <div key={m.userId} className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-xs">
                               <div>
-                                <div className="flex items-center gap-2">
+                                <div className="flex flex-wrap items-center gap-1.5">
                                   <span className="font-mono font-semibold text-[var(--tm-accent)]">@{m.userId}</span>
                                   <span>{m.label}</span>
+                                  {status === 'pending-claim' ? (
+                                    <span className="rounded-full bg-sky-500/15 px-2 py-0.5 text-[10.5px] text-sky-600 dark:text-sky-300">
+                                      待兑换{remainMin !== null ? ` · 剩 ${remainMin} 分` : ''}
+                                    </span>
+                                  ) : status === 'expired' ? (
+                                    <span className="rounded-full bg-rose-500/15 px-2 py-0.5 text-[10.5px] text-rose-600 dark:text-rose-300">
+                                      已过期
+                                    </span>
+                                  ) : (
+                                    <>
+                                      <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10.5px] text-emerald-600 dark:text-emerald-300">
+                                        {m.deviceName ? `已绑定 · ${m.deviceName}` : '已连接'}
+                                      </span>
+                                      {m.pendingClaim && (
+                                        <span className="rounded-full bg-sky-500/15 px-2 py-0.5 text-[10.5px] text-sky-600 dark:text-sky-300">
+                                          有待兑换新码{remainMin !== null ? ` · 剩 ${remainMin} 分` : ''}
+                                        </span>
+                                      )}
+                                    </>
+                                  )}
                                   {m.activeJobsCount > 0 && (
                                     <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10.5px] text-amber-600 dark:text-amber-300">
                                       {m.activeJobsCount} 运行中
@@ -2652,10 +2742,17 @@ export default function App() {
                               <div className="flex items-center gap-1.5">
                                 <button
                                   type="button"
-                                  onClick={() => void handleIssueInvite({ userId: m.userId, label: m.label, rotate: true })}
+                                  onClick={() =>
+                                    void handleIssueInvite({
+                                      userId: m.userId,
+                                      label: m.label,
+                                      rotate: true,
+                                      activeMember: status === 'active',
+                                    })
+                                  }
                                   className="rounded-md border border-[var(--tm-border-strong)] px-2.5 py-1 text-[11px] hover:bg-[var(--tm-hover)]"
                                 >
-                                  重置邀请码
+                                  重签邀请码
                                 </button>
                                 <button
                                   type="button"
@@ -2667,7 +2764,8 @@ export default function App() {
                                 </button>
                               </div>
                             </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       )}
                     </div>

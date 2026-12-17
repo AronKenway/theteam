@@ -28,7 +28,7 @@ import {
   type RunComputeJobInput,
   type VpsProfile,
 } from '@theteam/shared';
-import { killProcessTree, logProcessKillAudit } from '../process-utils.js';
+import { killProcessTree, logProcessKillAudit, resolveSshBinary } from '../process-utils.js';
 import type { HarnessStore } from '../storage/workspace-store.js';
 import { ColabComputeDriver } from './colab-driver.js';
 import { buildSshBaseArgs, buildSshEnv } from './ssh-relay.js';
@@ -78,9 +78,75 @@ function pickFreeLocalPort(): Promise<number> {
   });
 }
 
-async function waitForLocalTcpPort(port: number, timeoutMs: number): Promise<boolean> {
+const MISSING_SSH_CLIENT_MESSAGE =
+  '本机未找到 OpenSSH 客户端 (ssh.exe)，无法建立加密中继隧道。请在 Windows「设置 → 系统 → 可选功能」中安装「OpenSSH 客户端」（或安装 Git for Windows）后重试。';
+
+let cachedWindowsUserSid: string | null | undefined;
+
+async function resolveCurrentWindowsUserSid(): Promise<string | null> {
+  if (process.platform !== 'win32') return null;
+  if (cachedWindowsUserSid !== undefined) return cachedWindowsUserSid;
+  const sysRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
+  const whoamiBin = fs.existsSync(path.join(sysRoot, 'System32', 'whoami.exe'))
+    ? path.join(sysRoot, 'System32', 'whoami.exe')
+    : 'whoami';
+  try {
+    const { stdout } = await execFileAsync(whoamiBin, ['/user', '/fo', 'csv', '/nh'], {
+      timeout: 4_000,
+      windowsHide: true,
+    });
+    const m = stdout.match(/S-1-5-[\d-]+/i);
+    cachedWindowsUserSid = m ? m[0] : null;
+  } catch {
+    cachedWindowsUserSid = null;
+  }
+  return cachedWindowsUserSid;
+}
+
+async function lockDownWindowsKeyFile(keyPath: string): Promise<void> {
+  if (process.platform !== 'win32') {
+    try {
+      fs.chmodSync(keyPath, 0o600);
+    } catch {
+      // ignore
+    }
+    return;
+  }
+  const sysRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
+  const icaclsBin = fs.existsSync(path.join(sysRoot, 'System32', 'icacls.exe'))
+    ? path.join(sysRoot, 'System32', 'icacls.exe')
+    : 'icacls';
+  const sid = await resolveCurrentWindowsUserSid();
+  const principal = sid ? `*${sid}` : os.userInfo().username;
+  try {
+    await execFileAsync(icaclsBin, [keyPath, '/inheritance:r', '/grant:r', `${principal}:(R,W)`], {
+      timeout: 5_000,
+      windowsHide: true,
+    });
+  } catch {
+    if (sid) {
+      // Fallback to username if SID grant fails on unusual environments
+      try {
+        await execFileAsync(
+          icaclsBin,
+          [keyPath, '/inheritance:r', '/grant:r', `${os.userInfo().username}:(R,W)`],
+          { timeout: 5_000, windowsHide: true },
+        );
+      } catch {
+        // best effort
+      }
+    }
+  }
+}
+
+async function waitForLocalTcpPort(
+  port: number,
+  timeoutMs: number,
+  shouldAbort?: () => boolean,
+): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    if (shouldAbort?.()) return false;
     const ok = await new Promise<boolean>((resolve) => {
       const sock = net.createConnection({ host: '127.0.0.1', port });
       const done = (v: boolean) => {
@@ -94,6 +160,7 @@ async function waitForLocalTcpPort(port: number, timeoutMs: number): Promise<boo
       sock.once('timeout', () => done(false));
     });
     if (ok) return true;
+    if (shouldAbort?.()) return false;
     await new Promise((r) => setTimeout(r, 150));
   }
   return false;
@@ -106,10 +173,14 @@ function runSshWithStdin(params: {
   stdinText?: string;
   timeoutMs: number;
 }): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  const sshBin = resolveSshBinary();
+  if (!sshBin) {
+    return Promise.reject(new Error(MISSING_SSH_CLIENT_MESSAGE));
+  }
   const sshArgs = buildSshBaseArgs(params.profile);
   const sshEnv = buildSshEnv(params.profile, params.password);
   return new Promise((resolve, reject) => {
-    const child = spawn('ssh', [...sshArgs, params.remoteCommand], {
+    const child = spawn(sshBin, [...sshArgs, params.remoteCommand], {
       env: sshEnv,
       stdio: [params.stdinText !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       windowsHide: true,
@@ -175,6 +246,7 @@ function httpJsonRequest<T>(params: {
       },
       (res) => {
         const chunks: Buffer[] = [];
+        res.on('error', reject);
         res.on('data', (c: Buffer) => chunks.push(c));
         res.on('end', () => {
           const text = Buffer.concat(chunks).toString('utf8');
@@ -2021,20 +2093,7 @@ export class ComputeManager {
     const existing = fs.existsSync(keyPath) ? fs.readFileSync(keyPath, 'utf8') : null;
     if (existing !== normalizedPem) {
       fs.writeFileSync(keyPath, normalizedPem, { encoding: 'utf8', mode: 0o600 });
-      if (process.platform === 'win32') {
-        const user = os.userInfo().username;
-        await execFileAsync(
-          'icacls',
-          [keyPath, '/inheritance:r', '/grant:r', `${user}:(R,W)`],
-          { timeout: 5_000, windowsHide: true },
-        ).catch(() => {});
-      } else {
-        try {
-          fs.chmodSync(keyPath, 0o600);
-        } catch {
-          // ignore
-        }
-      }
+      await lockDownWindowsKeyFile(keyPath);
     }
     return keyPath;
   }
@@ -2092,6 +2151,7 @@ export class ComputeManager {
           throw new Error('算力节点未绑定中继服务器配置或缺少受限转发密钥');
         }
         const keyPath = await this.ensureInlineRelayKeyFile(node.id, secrets.inlineRelayPrivateKey);
+        const knownHostsPath = path.join(path.dirname(keyPath), 'known_hosts');
         const sshPort = node.relaySshPort || 22;
         tunnelArgs = [
           '-N',
@@ -2107,6 +2167,8 @@ export class ComputeManager {
           'ServerAliveCountMax=3',
           '-o',
           'StrictHostKeyChecking=accept-new',
+          '-o',
+          `UserKnownHostsFile=${knownHostsPath}`,
           '-i',
           keyPath,
           '-p',
@@ -2118,43 +2180,82 @@ export class ComputeManager {
         ];
       }
 
-      const child = spawn('ssh', tunnelArgs, {
-        env: spawnEnv,
-        stdio: ['ignore', 'ignore', 'pipe'],
-        windowsHide: true,
-      });
-      const errs: string[] = [];
-      child.stderr?.on('data', (d: Buffer) => {
-        const s = d.toString('utf8').trim();
-        if (s) errs.push(s);
-      });
+      const sshBin = resolveSshBinary();
+      if (!sshBin) {
+        throw new Error(MISSING_SSH_CLIENT_MESSAGE);
+      }
 
-      const entry: ActiveForwardTunnel = {
-        nodeId: node.id,
-        vpsProfileId: vpsProfileIdUsed,
-        relayKeySignature: relaySig,
-        relayPort: node.relayPort,
-        localPort,
-        child,
-        closed: false,
-      };
-      child.once('close', () => {
-        entry.closed = true;
-        if (this.tunnels.get(node.id) === entry) {
-          this.tunnels.delete(node.id);
+      const spawnTunnelWithArgs = async (
+        argsToUse: string[],
+      ): Promise<
+        | { ok: true; entry: ActiveForwardTunnel }
+        | { ok: false; errs: string[]; spawnErr: Error | null }
+      > => {
+        const child = spawn(sshBin, argsToUse, {
+          env: spawnEnv,
+          stdio: ['ignore', 'ignore', 'pipe'],
+          windowsHide: true,
+        });
+        const errs: string[] = [];
+        let spawnErr: Error | null = null;
+        let childExited = false;
+        child.on('error', (err) => {
+          spawnErr = err;
+          childExited = true;
+          errs.push(err.message);
+        });
+        child.stderr?.on('data', (d: Buffer) => {
+          const s = d.toString('utf8').trim();
+          if (s) errs.push(s);
+        });
+
+        const entry: ActiveForwardTunnel = {
+          nodeId: node.id,
+          vpsProfileId: vpsProfileIdUsed,
+          relayKeySignature: relaySig,
+          relayPort: node.relayPort,
+          localPort,
+          child,
+          closed: false,
+        };
+        child.once('close', () => {
+          childExited = true;
+          entry.closed = true;
+          if (this.tunnels.get(node.id) === entry) {
+            this.tunnels.delete(node.id);
+          }
+        });
+
+        const ready = await waitForLocalTcpPort(localPort, 10_000, () => childExited || Boolean(spawnErr));
+        if (!ready) {
+          entry.closed = true;
+          killProcessTree(child, `compute:ensureRelayTunnel:not-ready:${node.id}`);
+          return { ok: false as const, errs, spawnErr };
         }
-      });
+        return { ok: true as const, entry };
+      };
 
-      const ready = await waitForLocalTcpPort(localPort, 10_000);
-      if (!ready) {
-        entry.closed = true;
-        killProcessTree(child);
+      let attempt = await spawnTunnelWithArgs(tunnelArgs);
+      if (
+        !attempt.ok &&
+        !attempt.spawnErr &&
+        /bad configuration option|unsupported.*accept-new|StrictHostKeyChecking/i.test(attempt.errs.join(' '))
+      ) {
+        const legacyArgs = tunnelArgs.map((a) =>
+          a === 'StrictHostKeyChecking=accept-new' ? 'StrictHostKeyChecking=no' : a,
+        );
+        attempt = await spawnTunnelWithArgs(legacyArgs);
+      }
+      if (!attempt.ok) {
+        if (attempt.spawnErr && (attempt.spawnErr as NodeJS.ErrnoException).code === 'ENOENT') {
+          throw new Error(MISSING_SSH_CLIENT_MESSAGE);
+        }
         throw new Error(
-          `建立加密转发隧道失败${errs.length ? `：${errs.slice(-3).join(' ')}` : ''}`,
+          `建立加密转发隧道失败${attempt.errs.length ? `：${attempt.errs.slice(-3).join(' ')}` : ''}`,
         );
       }
-      this.tunnels.set(node.id, entry);
-      return entry;
+      this.tunnels.set(node.id, attempt.entry);
+      return attempt.entry;
     })();
 
     this.tunnelOpenLocks.set(node.id, promise);
@@ -3373,12 +3474,8 @@ export class ComputeManager {
     accessExpiresAt?: string | null;
     nas?: ComputeInvitePayload['nas'];
   }> {
-    if (payload.claimExpiresAt) {
-      const expMs = Date.parse(payload.claimExpiresAt);
-      if (Number.isFinite(expMs) && Date.now() > expMs + 30_000) {
-        throw new Error('该邀请码已超过有效期，请联系管理员重新签发');
-      }
-    }
+    // Do NOT reject client-side based on local PC clock vs remote server claimExpiresAt:
+    // cross-machine clock skew must never falsely block a valid invite; let the agent judge authoritatively.
     const claimBody = {
       userId: payload.userId,
       claimToken: payload.claimToken,
@@ -3438,60 +3535,97 @@ export class ComputeManager {
       throw new Error('无法连接算力机完成邀请码兑换，请检查网络与算力机在线状态');
     }
 
+    const sshBin = resolveSshBinary();
+    if (!sshBin) {
+      throw new Error(MISSING_SSH_CLIENT_MESSAGE);
+    }
+
     const localPort = await pickFreeLocalPort();
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'theteam-claim-'));
     const keyPath = path.join(tmpDir, 'relay_key');
+    const knownHostsPath = path.join(tmpDir, 'known_hosts');
     let child: ChildProcess | null = null;
     try {
       const normalized = payload.relay.clientPrivateKey.endsWith('\n')
         ? payload.relay.clientPrivateKey
         : `${payload.relay.clientPrivateKey}\n`;
       fs.writeFileSync(keyPath, normalized, { encoding: 'utf8', mode: 0o600 });
-      if (process.platform === 'win32') {
-        try {
-          const user = os.userInfo().username;
-          await execFileAsync('icacls', [keyPath, '/inheritance:r', '/grant:r', `${user}:(R,W)`], {
-            timeout: 4000,
-            windowsHide: true,
-          });
-        } catch {
-          // best effort
-        }
-      }
+      await lockDownWindowsKeyFile(keyPath);
 
-      const tunnelArgs = [
+      const buildClaimArgs = (strictHostKeyChecking: 'accept-new' | 'no') => [
         '-N',
         '-T',
         '-o',
         'BatchMode=yes',
         '-o',
+        'IdentitiesOnly=yes',
+        '-o',
         'ExitOnForwardFailure=yes',
         '-o',
         'ConnectTimeout=10',
         '-o',
-        'StrictHostKeyChecking=accept-new',
+        `StrictHostKeyChecking=${strictHostKeyChecking}`,
+        '-o',
+        `UserKnownHostsFile=${knownHostsPath}`,
         '-i',
         keyPath,
         '-p',
-        String(payload.relay.sshPort || 22),
+        String(payload.relay!.sshPort || 22),
         '-L',
-        `127.0.0.1:${localPort}:127.0.0.1:${payload.relay.relayPort}`,
+        `127.0.0.1:${localPort}:127.0.0.1:${payload.relay!.relayPort}`,
         '--',
-        `${payload.relay.tunnelUser || 'theteam-tunnel'}@${payload.relay.host}`,
+        `${payload.relay!.tunnelUser || 'theteam-tunnel'}@${payload.relay!.host}`,
       ];
-      child = spawn('ssh', tunnelArgs, { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
-      const errs: string[] = [];
-      child.stderr?.on('data', (d: Buffer) => {
-        const s = d.toString('utf8').trim();
-        if (s) errs.push(s);
-      });
-      const ready = await waitForLocalTcpPort(localPort, 10_000);
-      if (!ready) {
-        throw new Error(`建立中继隧道失败${errs.length ? `：${errs.slice(-2).join(' ')}` : ''}`);
+
+      const openClaimTunnel = async (
+        strictMode: 'accept-new' | 'no',
+      ): Promise<{ ready: boolean; errs: string[]; spawnErr: Error | null }> => {
+        const proc = spawn(sshBin, buildClaimArgs(strictMode), {
+          stdio: ['ignore', 'ignore', 'pipe'],
+          windowsHide: true,
+        });
+        child = proc;
+        const errs: string[] = [];
+        let spawnErr: Error | null = null;
+        let childExited = false;
+        proc.on('error', (err) => {
+          spawnErr = err;
+          childExited = true;
+          errs.push(err.message);
+        });
+        proc.once('exit', () => {
+          childExited = true;
+        });
+        proc.stderr?.on('data', (d: Buffer) => {
+          const s = d.toString('utf8').trim();
+          if (s) errs.push(s);
+        });
+        const ready = await waitForLocalTcpPort(localPort, 10_000, () => childExited || Boolean(spawnErr));
+        return { ready, errs, spawnErr };
+      };
+
+      let tunnelRes = await openClaimTunnel('accept-new');
+      if (
+        !tunnelRes.ready &&
+        !tunnelRes.spawnErr &&
+        /bad configuration option|unsupported.*accept-new|StrictHostKeyChecking/i.test(tunnelRes.errs.join(' '))
+      ) {
+        if (child) killProcessTree(child, 'compute:claimV2Invite:legacy-ssh-retry');
+        child = null;
+        tunnelRes = await openClaimTunnel('no');
+      }
+
+      if (!tunnelRes.ready) {
+        if (tunnelRes.spawnErr && (tunnelRes.spawnErr as NodeJS.ErrnoException).code === 'ENOENT') {
+          throw new Error(MISSING_SSH_CLIENT_MESSAGE);
+        }
+        throw new Error(
+          `建立中继隧道失败${tunnelRes.errs.length ? `：${tunnelRes.errs.slice(-2).join(' ')}` : ''}`,
+        );
       }
       return await tryHttpClaim('127.0.0.1', localPort, 10_000);
     } finally {
-      if (child) killProcessTree(child);
+      if (child) killProcessTree(child, 'compute:claimV2Invite:cleanup');
       try {
         fs.rmSync(tmpDir, { recursive: true, force: true });
       } catch {

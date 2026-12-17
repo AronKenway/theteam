@@ -24,6 +24,7 @@ describe('Standalone Compute Client Bridge Server & MCP', () => {
     const handle = await startComputeClientServer({
       port: 0,
       dataDir,
+      version: '0.1.47-test',
       cliScriptPath: path.join(dataDir, 'ttcompute.mjs'),
       nodeExecPath: process.execPath,
     });
@@ -32,9 +33,24 @@ describe('Standalone Compute Client Bridge Server & MCP', () => {
       const health = (await fetch(`${handle.url}/api/health`).then((r) => r.json())) as {
         ok: boolean;
         app: string;
+        version: string;
       };
       expect(health.ok).toBe(true);
       expect(health.app).toBe('theteam-compute');
+      expect(health.version).toBe('0.1.47-test');
+
+      // Verify Chromium/WebView2 Private Network Access preflight succeeds for POST routes
+      const pnaRes = await fetch(`${handle.url}/api/compute/import-invite`, {
+        method: 'OPTIONS',
+        headers: {
+          Origin: 'http://tauri.localhost',
+          'Access-Control-Request-Method': 'POST',
+          'Access-Control-Request-Headers': 'content-type',
+          'Access-Control-Request-Private-Network': 'true',
+        },
+      });
+      expect(pnaRes.status).toBe(204);
+      expect(pnaRes.headers.get('access-control-allow-private-network')).toBe('true');
 
       // Save default workspaceDir
       await fetch(`${handle.url}/api/compute/settings`, {

@@ -2778,6 +2778,9 @@ function setCorsHeaders(req: http.IncomingMessage, res: http.ServerResponse): vo
   }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  if (req.headers['access-control-request-private-network'] === 'true') {
+    res.setHeader('Access-Control-Allow-Private-Network', 'true');
+  }
 }
 
 function sendJsonMaybeGzip(

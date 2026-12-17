@@ -65,14 +65,36 @@ export async function pickLocalFolder(): Promise<string | null> {
 
 async function apiFetch<T>(urlPath: string, init?: RequestInit): Promise<T> {
   const base = await getBridgeBaseUrl();
-  const res = await fetch(`${base}${urlPath}`, {
-    ...init,
-    headers: {
-      Accept: 'application/json',
-      ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
-      ...(init?.headers ?? {}),
-    },
-  });
+  const doRequest = () =>
+    fetch(`${base}${urlPath}`, {
+      ...init,
+      headers: {
+        Accept: 'application/json',
+        ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+        ...(init?.headers ?? {}),
+      },
+    });
+
+  let res: Response;
+  try {
+    res = await doRequest();
+  } catch (err) {
+    // If the embedded local bridge daemon stopped/restarted, attempt a single auto-revive via Tauri
+    if (window.__TAURI__?.core?.invoke) {
+      try {
+        await window.__TAURI__.core.invoke<string>('ensure_compute_daemon');
+        res = await doRequest();
+      } catch (retryErr) {
+        const detail = retryErr instanceof Error ? retryErr.message : String(retryErr);
+        throw new Error(
+          `无法连接本机算力桥后台服务（${base}）：${detail}。请重试或重启「奇迹算力桥」，仍异常请检查 %APPDATA%\\theteam-compute\\compute-daemon.log`,
+        );
+      }
+    } else {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(`无法连接本机算力桥后台服务（${base}）：${detail}`);
+    }
+  }
   const text = await res.text();
   let parsed: unknown = {};
   try {
@@ -211,7 +233,15 @@ export const computeApi = {
     apiFetch<{ users: ComputeMemberRecord[] }>(`/api/compute/nodes/${encodeURIComponent(id)}/users`),
   createInvite: (
     id: string,
-    input: { userId: string; label?: string; rotate?: boolean; preferDirectOnly?: boolean; includeNas?: boolean },
+    input: {
+      userId: string;
+      label?: string;
+      rotate?: boolean;
+      preferDirectOnly?: boolean;
+      includeNas?: boolean;
+      claimTtlMinutes?: number;
+      accessTtlDays?: number | null;
+    },
   ) =>
     apiFetch<{ invite: ComputeInviteResult }>(`/api/compute/nodes/${encodeURIComponent(id)}/users/invite`, {
       method: 'POST',

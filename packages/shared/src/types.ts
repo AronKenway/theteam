@@ -806,6 +806,10 @@ export interface ComputeMemberRecord {
   lastSeenAt?: string;
   lastSeenIp?: string;
   claimExpiresAt?: string | null;
+  /** Authoritative remaining seconds until one-time claim expires, computed by the agent's own clock. */
+  claimRemainingSeconds?: number | null;
+  /** True when an already-active member also has a newly issued replacement invite awaiting claim. */
+  pendingClaim?: boolean;
   accessExpiresAt?: string | null;
   accessTtlDays?: number | null;
   includesNas?: boolean;

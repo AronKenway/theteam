@@ -296,6 +296,63 @@ export async function pickNewestCodexBinary(force = false): Promise<{ path: stri
 }
 
 /**
+ * Resolves the OpenSSH client binary (`ssh` / `ssh.exe`) across PATH and standard
+ * Windows/POSIX installation paths (Windows System32 OpenSSH, Sysnative, Git for Windows,
+ * MSYS2, Scoop) so desktop/compute-client GUI launches never crash with ENOENT when PATH
+ * omits OpenSSH. Returns `null` if no SSH client exists on the machine.
+ */
+export function resolveSshBinary(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  const override = env.THETEAM_SSH_BIN?.trim();
+  if (override) {
+    try {
+      if (fs.existsSync(override) && fs.statSync(override).isFile()) {
+        return override;
+      }
+    } catch {
+      // ignore invalid override
+    }
+  }
+
+  const fromPath = searchInPathEnv('ssh', env, platform);
+  if (fromPath) return fromPath;
+
+  const home = env.USERPROFILE || env.HOME || os.homedir();
+  const localAppData = env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+  const systemRoot = env.SystemRoot || env.WINDIR || 'C:\\Windows';
+  const programFiles = env.ProgramFiles || 'C:\\Program Files';
+  const programFilesX86 = env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+
+  const candidates =
+    platform === 'win32'
+      ? [
+          path.join(systemRoot, 'System32', 'OpenSSH', 'ssh.exe'),
+          path.join(systemRoot, 'Sysnative', 'OpenSSH', 'ssh.exe'),
+          path.join(programFiles, 'OpenSSH', 'ssh.exe'),
+          path.join(programFiles, 'OpenSSH-Win64', 'ssh.exe'),
+          path.join(programFiles, 'Git', 'usr', 'bin', 'ssh.exe'),
+          path.join(programFilesX86, 'Git', 'usr', 'bin', 'ssh.exe'),
+          path.join(localAppData, 'Programs', 'Git', 'usr', 'bin', 'ssh.exe'),
+          'C:\\msys64\\usr\\bin\\ssh.exe',
+          path.join(home, 'scoop', 'shims', 'ssh.exe'),
+        ]
+      : ['/usr/bin/ssh', '/usr/local/bin/ssh', '/opt/homebrew/bin/ssh'];
+
+  for (const cand of candidates) {
+    try {
+      if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+        return cand;
+      }
+    } catch {
+      // ignore inaccessible paths
+    }
+  }
+  return null;
+}
+
+/**
  * Resolves a CLI binary (`codex`, `agy`, `gemini`, or an explicit path) by checking:
  * 1. Explicit env override (`THETEAM_CODEX_BIN` / `THETEAM_AGY_BIN` / `THETEAM_GEMINI_BIN`)
  * 2. Cached newest Codex binary (when using default process.env)
@@ -553,9 +610,16 @@ export function killProcessTree(child: ChildProcess, reason = 'unspecified'): vo
       reason,
       command: cmdSummary,
     });
-    spawn('taskkill', ['/pid', String(child.pid), '/t', '/f'], {
+    const tk = spawn('taskkill', ['/pid', String(child.pid), '/t', '/f'], {
       stdio: 'ignore',
       windowsHide: true,
+    });
+    tk.on('error', () => {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore fallback kill failure
+      }
     });
   } else {
     logProcessKillAudit({

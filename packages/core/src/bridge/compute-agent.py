@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-AGENT_VERSION = "1.6.0"
+AGENT_VERSION = "1.6.1"
 USER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
 ADMIN_IDENTITY: Dict[str, str] = {"userId": "admin", "role": "admin", "label": "管理员"}
 IS_WINDOWS = os.name == "nt"
@@ -506,6 +506,8 @@ class ComputeAgentState:
                     "claimExpiresAt",
                     "accessTtlDays",
                     "accessTtlSeconds",
+                    "pendingAccessTtlDays",
+                    "pendingAccessTtlSeconds",
                     "accessExpiresAt",
                     "deviceId",
                     "deviceName",
@@ -612,6 +614,14 @@ class ComputeAgentState:
             if len(tok) >= 12
             else ("待兑换" if status == "pending-claim" else "已失效")
         )
+        claim_exp_dt = parse_iso_utc(u.get("claimExpiresAt")) if u.get("claimTokenHash") else None
+        claim_remaining_sec: Optional[int] = None
+        if claim_exp_dt is not None:
+            diff_sec = (claim_exp_dt - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+            claim_remaining_sec = max(0, int(diff_sec + 0.999))
+        has_active_pending_claim = bool(
+            u.get("claimTokenHash") and claim_remaining_sec is not None and claim_remaining_sec > 0
+        )
         out: Dict[str, Any] = {
             "userId": uid,
             "label": str(u.get("label") or uid),
@@ -623,6 +633,7 @@ class ComputeAgentState:
             "accessExpiresAt": u.get("accessExpiresAt"),
             "accessTtlDays": u.get("accessTtlDays"),
             "includesNas": bool(u.get("includesNas") or u.get("pendingNasConfig")),
+            "pendingClaim": has_active_pending_claim,
         }
         if u.get("deviceName"):
             out["deviceName"] = str(u["deviceName"])
@@ -634,8 +645,11 @@ class ComputeAgentState:
             out["lastSeenAt"] = str(u["lastSeenAt"])
         if u.get("lastSeenIp"):
             out["lastSeenIp"] = str(u["lastSeenIp"])
-        if u.get("claimExpiresAt"):
-            out["claimExpiresAt"] = str(u["claimExpiresAt"])
+        if status == "pending-claim" or has_active_pending_claim:
+            if u.get("claimExpiresAt"):
+                out["claimExpiresAt"] = str(u["claimExpiresAt"])
+            if claim_remaining_sec is not None:
+                out["claimRemainingSeconds"] = claim_remaining_sec
         return out
 
     def list_users(self) -> List[Dict[str, Any]]:
@@ -720,22 +734,43 @@ class ComputeAgentState:
             existing = self._users.get(uid)
             if existing and not rotate:
                 raise ValueError(f"成员 {uid} 已存在；如需为其重签一次性邀请码，请点击该成员右侧的「重签邀请码」。")
-            record: Dict[str, Any] = {
-                "userId": uid,
-                "label": clean_label,
-                "token": "",
-                "claimTokenHash": claim_hash,
-                "claimExpiresAt": claim_expires_at,
-                "accessTtlDays": norm_access_days,
-                "accessExpiresAt": None,
-                "includesNas": bool(nas_config),
-                "createdAt": existing["createdAt"] if existing else now,
-                "rotatedAt": now if existing else None,
-            }
-            if norm_access_sec is not None:
-                record["accessTtlSeconds"] = norm_access_sec
-            if nas_config and isinstance(nas_config, dict):
-                record["pendingNasConfig"] = nas_config
+            existing_tok = str(existing.get("token") or "").strip() if existing else ""
+            keep_active_session = bool(existing and existing_tok and not is_iso_expired(existing.get("accessExpiresAt")))
+            if keep_active_session and existing is not None:
+                # Safe non-disruptive rotation: keep the member's currently bound device working
+                # until the new one-time invite is actually redeemed (atomic swap in claim_one_time_invite).
+                record = dict(existing)
+                record["label"] = clean_label
+                record["claimTokenHash"] = claim_hash
+                record["claimExpiresAt"] = claim_expires_at
+                record["pendingAccessTtlDays"] = norm_access_days
+                if norm_access_sec is not None:
+                    record["pendingAccessTtlSeconds"] = norm_access_sec
+                else:
+                    record.pop("pendingAccessTtlSeconds", None)
+                record["rotatedAt"] = now
+                if nas_config and isinstance(nas_config, dict):
+                    record["pendingNasConfig"] = nas_config
+                    record["includesNas"] = True
+                else:
+                    record.pop("pendingNasConfig", None)
+            else:
+                record = {
+                    "userId": uid,
+                    "label": clean_label,
+                    "token": "",
+                    "claimTokenHash": claim_hash,
+                    "claimExpiresAt": claim_expires_at,
+                    "accessTtlDays": norm_access_days,
+                    "accessExpiresAt": None,
+                    "includesNas": bool(nas_config),
+                    "createdAt": existing["createdAt"] if existing else now,
+                    "rotatedAt": now if existing else None,
+                }
+                if norm_access_sec is not None:
+                    record["accessTtlSeconds"] = norm_access_sec
+                if nas_config and isinstance(nas_config, dict):
+                    record["pendingNasConfig"] = nas_config
             self._users[uid] = record
             self._persist_users_locked()
 
@@ -779,6 +814,9 @@ class ComputeAgentState:
                 raise LookupError("邀请码成员标识不匹配，请联系管理员重新签发")
             if is_iso_expired(target.get("claimExpiresAt")):
                 target.pop("claimTokenHash", None)
+                target.pop("claimExpiresAt", None)
+                target.pop("pendingAccessTtlDays", None)
+                target.pop("pendingAccessTtlSeconds", None)
                 target.pop("pendingNasConfig", None)
                 self._persist_users_locked()
                 raise TimeoutError("该邀请码已超过有效期，请联系管理员重新签发")
@@ -795,7 +833,12 @@ class ComputeAgentState:
             if client_ip:
                 target["lastSeenIp"] = str(client_ip)[:64]
 
-            access_sec = target.pop("accessTtlSeconds", None)
+            has_pending_access_days = "pendingAccessTtlDays" in target
+            pending_access_days = target.pop("pendingAccessTtlDays", None)
+            pending_access_sec = target.pop("pendingAccessTtlSeconds", None)
+            access_sec = pending_access_sec if pending_access_sec is not None else target.pop("accessTtlSeconds", None)
+            if has_pending_access_days:
+                target["accessTtlDays"] = pending_access_days
             access_days = target.get("accessTtlDays")
             if access_sec is not None and float(access_sec) > 0:
                 target["accessExpiresAt"] = iso_after_seconds(float(access_sec))

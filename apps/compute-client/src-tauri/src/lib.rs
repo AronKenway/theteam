@@ -259,6 +259,27 @@ fn get_compute_daemon_url(state: tauri::State<'_, DaemonState>) -> String {
 }
 
 #[tauri::command]
+async fn ensure_compute_daemon(state: tauri::State<'_, DaemonState>) -> Result<String, String> {
+    let port = state.port;
+    if is_port_open(port) {
+        return Ok(format!("http://127.0.0.1:{port}"));
+    }
+    let respawned = tauri::async_runtime::spawn_blocking(move || spawn_compute_daemon(port))
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(new_child) = respawned {
+        if let Ok(mut guard) = state.child.lock() {
+            *guard = Some(new_child);
+        }
+    }
+    if is_port_open(port) {
+        Ok(format!("http://127.0.0.1:{port}"))
+    } else {
+        Err(format!("本机算力桥服务 (127.0.0.1:{port}) 未能成功启动，请查看 %APPDATA%\\theteam-compute\\compute-daemon.log"))
+    }
+}
+
+#[tauri::command]
 async fn pick_folder() -> Result<Option<String>, String> {
     #[cfg(target_os = "windows")]
     {
@@ -376,6 +397,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_compute_daemon_url,
+            ensure_compute_daemon,
             pick_folder,
             exit_app,
             open_external_url

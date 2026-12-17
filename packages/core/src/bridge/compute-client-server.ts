@@ -71,6 +71,9 @@ function setCorsHeaders(req: http.IncomingMessage, res: http.ServerResponse): vo
   }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept, Mcp-Session-Id');
+  if (req.headers['access-control-request-private-network'] === 'true') {
+    res.setHeader('Access-Control-Allow-Private-Network', 'true');
+  }
 }
 
 function sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
@@ -1150,6 +1153,8 @@ export async function startComputeClientServer(
           rotate?: boolean;
           preferDirectOnly?: boolean;
           includeNas?: boolean;
+          claimTtlMinutes?: number;
+          accessTtlDays?: number | null;
         }>(req);
         const invite = await compute.createMemberInvite(id, {
           userId: String(body.userId ?? ''),
@@ -1157,6 +1162,8 @@ export async function startComputeClientServer(
           rotate: Boolean(body.rotate),
           preferDirectOnly: Boolean(body.preferDirectOnly),
           includeNas: Boolean(body.includeNas),
+          claimTtlMinutes: body.claimTtlMinutes,
+          accessTtlDays: body.accessTtlDays,
         });
         return sendJson(res, 201, { invite });
       }
