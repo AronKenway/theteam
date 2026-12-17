@@ -931,6 +931,7 @@ export class VpsClaudeAdapter implements WorkerAdapter {
       cancelPeerDispatch: ctx.cancelPeerDispatch,
       computeBridge: ctx.computeBridge,
       literatureBridge: ctx.literatureBridge,
+      connectorBridge: ctx.connectorBridge,
       abortSignal: ctx.abortSignal,
     });
 
@@ -958,6 +959,9 @@ export class VpsClaudeAdapter implements WorkerAdapter {
         : '',
       ctx.literatureBridge
         ? 'Official academic literature tools (`mcp__myharness__literature_search`, `literature_resolve_doi`, `literature_fetch_oa`) are available per <literature_tools>. Always use them to search papers, verify DOIs, and pull legal OA or subscribed Elsevier/Springer full text into /workspace/ before citing.'
+        : '',
+      ctx.connectorBridge
+        ? 'Authorized official external connectors (`mcp__myharness__connector_list_tools`, `connector_call`) are enabled per <connectors_capabilities>. Inspect available tools with `connector_list_tools` first and execute them directly via `connector_call` instead of asking the user for screenshots or raw API tokens.'
         : '',
       ctx.askUserQuestion
         ? 'Live mid-turn interactive questioning is natively bridged: whenever you need the user to choose among 2-4 substantive options (design/parameter/path forks or during /grill-me), call your built-in `AskUserQuestion` tool directly (no ToolSearch needed!). It opens a floating docked choice sheet above the user input bar, pauses cleanly inside THIS turn with zero chat-bubble clutter, and returns their structured selection straight back into THIS turn so you seamlessly keep working. Put your recommended option first with a `(推荐) ` prefix, and omit "其他"/"Other" (the UI adds it automatically). NEVER write a ```ask-user Markdown code block.'

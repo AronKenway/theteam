@@ -16,12 +16,14 @@ import type {
 } from '@theteam/shared';
 import type {
   ComputeToolBridge,
+  ConnectorToolBridge,
   LiteratureToolBridge,
   PeerConsultHandler,
   PeerDispatchCancelHandler,
   PeerDispatchHandler,
   PeerRunStatusHandler,
 } from '../adapters/types.js';
+import { isConnectorId } from './connector-manager.js';
 import { killProcessTree } from '../process-utils.js';
 import { inspectVideoWithFrames, isVideoFilePath } from './video-frames.js';
 import { extractDocumentTextAsync, isExtractableDocumentPath } from '../runtime/document-extractor.js';
@@ -71,7 +73,24 @@ const NO_HOSTNAME_REDACT_TOOLS = new Set([
   'workspace_write',
   'workspace_edit',
   'workspace_git_status',
+  'connector_list_tools',
+  'connector_call',
 ]);
+
+const CONNECTOR_READONLY_TOOL_RE =
+  /^(list|get|search|read|whoami|docs|describe|inspect|fetch|query|check|show|view|find|accounts_list|zones_list|d1_list|kv_list|r2_list)/i;
+const CONNECTOR_MUTATING_TOOL_RE =
+  /(^|_)(create|update|delete|remove|patch|put|post|merge|close|push|fork|deploy|execute|run|write|edit|set|add|assign|comment|trigger|dispatch|purge|revoke|submit|approve|request_copilot|reopen|lock|unlock)(_|$)/i;
+
+function isReadOnlyConnectorToolName(toolName: string): boolean {
+  const normalized = toolName.trim().toLowerCase();
+  if (!normalized) return false;
+  if (CONNECTOR_MUTATING_TOOL_RE.test(normalized)) return false;
+  return (
+    CONNECTOR_READONLY_TOOL_RE.test(normalized) ||
+    /(^|_)(list|get|search|read|info|status|whoami|docs|detail|details)(_|$)/i.test(normalized)
+  );
+}
 
 export interface McpBridgeContext {
   runId: string;
@@ -96,6 +115,7 @@ export interface McpBridgeContext {
   maxPeerDispatches?: number;
   computeBridge?: ComputeToolBridge;
   literatureBridge?: LiteratureToolBridge;
+  connectorBridge?: ConnectorToolBridge;
   abortSignal?: AbortSignal;
   onFileTouched?: (hostPath: string) => void;
 }
@@ -603,13 +623,29 @@ const ALL_TOOLS: McpToolDef[] = [
           minimum: 0,
           description: 'Optional minimum file size filter in MB (0 = push all matched files).',
         },
+        waitSeconds: {
+          type: 'number',
+          minimum: 0,
+          maximum: 90,
+          description:
+            'Max seconds to wait synchronously before automatically handing off to unlimited background transfer + zero-token watchdog (default 55). Never split large batches manually.',
+        },
+        skipExisting: {
+          type: 'boolean',
+          description: 'Skip files already present in remoteDir with identical byte size (default true).',
+        },
+        onCompletePrompt: {
+          type: 'string',
+          description:
+            'Optional follow-up instruction to auto-wake you after a multi-GB background NAS push completes.',
+        },
       },
     },
   },
   {
     name: 'compute_nas_pull',
     description:
-      'Download a file or directory from the lab NAS SFTP transfer hub directly onto the local workspace (/workspace/nas_downloads or custom subdir) or directly onto a remote compute node (datasets/from-nas).',
+      'Download a file or directory from the lab NAS SFTP transfer hub directly onto the local workspace (/workspace/nas_downloads or custom subdir) or directly onto a remote compute node (datasets/from-nas). Large pulls automatically hand off to background tracking with zero time cap.',
     readOnly: false,
     inputSchema: {
       type: 'object',
@@ -625,6 +661,16 @@ const ALL_TOOLS: McpToolDef[] = [
         destDir: {
           type: 'string',
           description: 'Optional destination subdirectory (relative to /workspace for local, or under workRoot for remote node).',
+        },
+        waitSeconds: {
+          type: 'number',
+          minimum: 0,
+          maximum: 90,
+          description: 'Max seconds to wait synchronously before background handoff (default 55).',
+        },
+        onCompletePrompt: {
+          type: 'string',
+          description: 'Optional follow-up instruction to auto-wake you after a large background NAS pull completes.',
         },
       },
       required: ['remotePath'],
@@ -685,6 +731,56 @@ const ALL_TOOLS: McpToolDef[] = [
         subdir: { type: 'string', description: 'Optional workspace subdirectory (defaults to configured literature folder).' },
         filename: { type: 'string', description: 'Optional base filename without extension.' },
       },
+    },
+  },
+  {
+    name: 'connector_list_tools',
+    description:
+      'List or search available tools exposed by an authorized official connector (e.g. "github" or "cloudflare"). Call this before connector_call to discover exact tool names and parameter schemas.',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        connectorId: {
+          type: 'string',
+          enum: ['github', 'cloudflare'],
+          description: 'Authorized official connector ID.',
+        },
+        query: {
+          type: 'string',
+          description: 'Optional keyword filter (e.g. "issue", "pull_request", "dns", "pages", "workers", "tunnel").',
+        },
+        forceRefresh: {
+          type: 'boolean',
+          description: 'Bypass 5-minute tool list cache and re-fetch from the official MCP server.',
+        },
+      },
+      required: ['connectorId'],
+    },
+  },
+  {
+    name: 'connector_call',
+    description:
+      'Invoke a tool on an authorized official connector (e.g. "github" or "cloudflare") with credentials managed securely on the local host. In read-only mode, only read/inspection tools are permitted.',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        connectorId: {
+          type: 'string',
+          enum: ['github', 'cloudflare'],
+          description: 'Authorized official connector ID.',
+        },
+        toolName: {
+          type: 'string',
+          description: 'Exact tool name returned by connector_list_tools (e.g. "whoami", "get_me", "list_issues", "search").',
+        },
+        arguments: {
+          type: 'object',
+          description: 'JSON object of arguments matching the tool inputSchema.',
+        },
+      },
+      required: ['connectorId', 'toolName'],
     },
   },
 ];
@@ -752,6 +848,9 @@ export class LocalMcpBridgeHandler {
     }
     if (!this.ctx.literatureBridge) {
       tools = tools.filter((t) => !t.name.startsWith('literature_'));
+    }
+    if (!this.ctx.connectorBridge) {
+      tools = tools.filter((t) => !t.name.startsWith('connector_'));
     }
     return tools;
   }
@@ -1059,6 +1158,15 @@ export class LocalMcpBridgeHandler {
               typeof args.minFileSizeMb === 'number' && Number.isFinite(args.minFileSizeMb)
                 ? args.minFileSizeMb
                 : undefined,
+            waitSeconds:
+              typeof args.waitSeconds === 'number' && Number.isFinite(args.waitSeconds)
+                ? args.waitSeconds
+                : undefined,
+            skipExisting: typeof args.skipExisting === 'boolean' ? args.skipExisting : undefined,
+            onCompletePrompt:
+              typeof args.onCompletePrompt === 'string' && args.onCompletePrompt.trim()
+                ? args.onCompletePrompt.trim()
+                : undefined,
           });
           break;
         case 'compute_nas_pull':
@@ -1067,6 +1175,14 @@ export class LocalMcpBridgeHandler {
             remotePath: String(args.remotePath ?? ''),
             nodeId: typeof args.nodeId === 'string' && args.nodeId.trim() ? args.nodeId.trim() : undefined,
             destDir: typeof args.destDir === 'string' && args.destDir.trim() ? args.destDir.trim() : undefined,
+            waitSeconds:
+              typeof args.waitSeconds === 'number' && Number.isFinite(args.waitSeconds)
+                ? args.waitSeconds
+                : undefined,
+            onCompletePrompt:
+              typeof args.onCompletePrompt === 'string' && args.onCompletePrompt.trim()
+                ? args.onCompletePrompt.trim()
+                : undefined,
           });
           break;
         case 'literature_search':
@@ -1096,6 +1212,45 @@ export class LocalMcpBridgeHandler {
             filename: typeof args.filename === 'string' && args.filename.trim() ? args.filename.trim() : undefined,
           });
           break;
+        case 'connector_list_tools': {
+          if (!this.ctx.connectorBridge) throw new Error('No official connectors are currently enabled.');
+          const rawId = String(args.connectorId ?? '').trim().toLowerCase();
+          if (!isConnectorId(rawId)) {
+            throw new Error(`Unsupported connectorId: ${rawId || '(empty)'}`);
+          }
+          result = await this.ctx.connectorBridge.listTools({
+            connectorId: rawId,
+            query: typeof args.query === 'string' && args.query.trim() ? args.query.trim() : undefined,
+            forceRefresh: Boolean(args.forceRefresh),
+          });
+          break;
+        }
+        case 'connector_call': {
+          if (!this.ctx.connectorBridge) throw new Error('No official connectors are currently enabled.');
+          const rawId = String(args.connectorId ?? '').trim().toLowerCase();
+          if (!isConnectorId(rawId)) {
+            throw new Error(`Unsupported connectorId: ${rawId || '(empty)'}`);
+          }
+          const targetTool = String(args.toolName ?? '').trim();
+          if (!targetTool) {
+            throw new Error('toolName is required.');
+          }
+          if (this.ctx.permission === 'read-only' && !isReadOnlyConnectorToolName(targetTool)) {
+            throw new Error(
+              `Connector tool '${targetTool}' may modify external state and is blocked in read-only mode. Switch to Guided or Auto mode to execute it.`,
+            );
+          }
+          const toolArgs =
+            args.arguments && typeof args.arguments === 'object' && !Array.isArray(args.arguments)
+              ? (args.arguments as Record<string, unknown>)
+              : {};
+          result = await this.ctx.connectorBridge.callTool({
+            connectorId: rawId,
+            toolName: targetTool,
+            arguments: toolArgs,
+          });
+          break;
+        }
         default:
           throw new Error(`Unsupported tool: ${toolName}`);
       }

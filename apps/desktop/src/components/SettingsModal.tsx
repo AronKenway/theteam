@@ -39,6 +39,7 @@ import type {
   WorkspaceConfig,
 } from '@theteam/shared';
 import { daemonApi, exitDesktopApp, openExternalPath, type AppUpdateInfo, type AppUpdateProgress } from '../lib/api';
+import { ConnectorsSettingsPanel } from './ConnectorsSettingsPanel';
 import { useCompactViewport } from '../lib/useCompactViewport';
 import {
   clampEffortForModel,
@@ -143,7 +144,7 @@ const TABS: Array<{ id: SettingsTabId; label: string; desc: string; icon: React.
   { id: 'appearance', label: '外观', desc: '主题、字号与动效', icon: <Palette className="h-4 w-4" /> },
   { id: 'profile', label: '个人信息', desc: '称呼、头像与偏好', icon: <User className="h-4 w-4" /> },
   { id: 'models', label: '模型与连接', desc: '三家参数 & VPS', icon: <Cpu className="h-4 w-4" /> },
-  { id: 'mcp', label: 'MCP 服务', desc: '桥接与工具扩展', icon: <Plug className="h-4 w-4" /> },
+  { id: 'mcp', label: '连接器与 MCP', desc: 'GitHub / CF 与工具扩展', icon: <Plug className="h-4 w-4" /> },
   { id: 'skills', label: 'Skills 技能', desc: '/ 指令与工作流', icon: <Wand2 className="h-4 w-4" /> },
   { id: 'literature', label: '文献检索增强', desc: '官方学术 API 与权限', icon: <BookOpen className="h-4 w-4" /> },
   { id: 'remote', label: '手机 / 多端', desc: '局域网扫码远程访问', icon: <Smartphone className="h-4 w-4" /> },
@@ -627,7 +628,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   {activeTab === 'appearance' && '自定义四套光学主题、对话字号与低耗能动效'}
                   {activeTab === 'profile' && '设置你的头像、显示名，以及同步给三家模型的统一称呼与偏好'}
                   {activeTab === 'models' && '管理三家 AI 默认模型、思考强度、VPS SSH 零入侵连接与项目存储'}
-                  {activeTab === 'mcp' && '管理 奇迹小组 内置脱敏桥接与外部 stdio / HTTP MCP 工具服务器'}
+                  {activeTab === 'mcp' && '一键授权 GitHub / Cloudflare 官方连接器，并管理本地脱敏桥接与外部 MCP 服务器'}
                   {activeTab === 'skills' && '统一发现与管理 奇迹小组 / Antigravity / Codex Skills，输入框打 / 即用'}
                   {activeTab === 'remote' && '安全开启局域网 / 手机远程控制台，扫码配对即可多端同步对话与审批'}
                 </p>
@@ -1621,6 +1622,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             {/* ==================== TAB 3: MCP SERVERS ==================== */}
             {activeTab === 'mcp' && (
               <>
+                {/* Official Connectors Hub (GitHub / Cloudflare 1-Click OAuth & CLI Reuse) */}
+                <ConnectorsSettingsPanel />
+
                 {/* Built-in Sanitized Local Bridge Card */}
                 <section className="rounded-xl border border-emerald-500/30 bg-emerald-500/8 p-4 text-xs">
                   <div className="flex items-start justify-between gap-3">

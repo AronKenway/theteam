@@ -4,6 +4,7 @@ import type {
   ColabAccelerator,
   ComputeJobKind,
   ComputePolicy,
+  ConnectorId,
   InteractiveQuestionRequest,
   InteractiveQuestionResolution,
   NormalizedEvent,
@@ -90,6 +91,19 @@ export interface LiteratureToolBridge {
   }) => Promise<string>;
 }
 
+export interface ConnectorToolBridge {
+  listTools: (req: {
+    connectorId: ConnectorId;
+    query?: string;
+    forceRefresh?: boolean;
+  }) => Promise<string>;
+  callTool: (req: {
+    connectorId: ConnectorId;
+    toolName: string;
+    arguments?: Record<string, unknown>;
+  }) => Promise<string>;
+}
+
 export interface ComputeToolBridge {
   policy: ComputePolicy;
   preferredNodeId?: string;
@@ -120,11 +134,16 @@ export interface ComputeToolBridge {
     label?: string;
     remoteDir?: string;
     minFileSizeMb?: number;
+    waitSeconds?: number;
+    skipExisting?: boolean;
+    onCompletePrompt?: string;
   }) => Promise<string>;
   nasPull?: (req: {
     remotePath: string;
     nodeId?: string;
     destDir?: string;
+    waitSeconds?: number;
+    onCompletePrompt?: string;
   }) => Promise<string>;
 }
 
@@ -153,6 +172,7 @@ export interface RunExecutionContext {
   cancelPeerDispatch?: PeerDispatchCancelHandler;
   computeBridge?: ComputeToolBridge;
   literatureBridge?: LiteratureToolBridge;
+  connectorBridge?: ConnectorToolBridge;
 }
 
 export interface WorkerRunResult {

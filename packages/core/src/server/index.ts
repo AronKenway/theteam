@@ -47,7 +47,7 @@ import type {
 } from '@theteam/shared';
 
 const execFileAsync = promisify(execFile);
-import { WorkspacePathError } from '../storage/workspace-store.js';
+import { HarnessStore, WorkspacePathError } from '../storage/workspace-store.js';
 import { HarnessOrchestrator } from '../runtime/orchestrator.js';
 import { MiracleSessionManager } from '../runtime/miracle-session.js';
 import { VirtualPathMapper } from '../bridge/virtual-fs.js';
@@ -90,10 +90,57 @@ import {
 import { RemoteGatewayManager } from './remote-gateway.js';
 import { setProcessKillLogDir } from '../process-utils.js';
 import { shutdownAllMcpBridges } from '../bridge/ssh-relay.js';
+import { isConnectorId } from '../bridge/connector-manager.js';
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function renderOAuthCallbackHtml(params: { ok: boolean; connectorName?: string; message: string }): string {
+  const title = params.ok
+    ? `${params.connectorName ?? '连接器'} 授权成功`
+    : `${params.connectorName ?? '连接器'} 授权未完成`;
+  const badgeColor = params.ok ? '#10b981' : '#f43f5e';
+  const badgeIcon = params.ok ? '✓' : '!';
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>${escapeHtml(title)} · 奇迹小组 The Team</title>
+  <style>
+    body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; background: #090d16; color: #e2e8f0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+    .card { width: min(440px, 90vw); padding: 28px 26px; border-radius: 16px; background: #111827; border: 1px solid rgba(148,163,184,.2); box-shadow: 0 24px 60px rgba(0,0,0,.45); text-align: center; }
+    .badge { width: 52px; height: 52px; margin: 0 auto 14px; border-radius: 999px; display: flex; align-items: center; justify-content: center; background: ${badgeColor}22; color: ${badgeColor}; border: 1px solid ${badgeColor}66; font-size: 24px; font-weight: 700; }
+    h1 { margin: 0 0 8px; font-size: 18px; font-weight: 600; color: #f8fafc; }
+    p { margin: 0 0 18px; font-size: 13.5px; line-height: 1.6; color: #94a3b8; word-break: break-word; }
+    .hint { font-size: 12px; color: #64748b; }
+    button { margin-top: 14px; padding: 8px 18px; border-radius: 9px; border: 1px solid rgba(148,163,184,.28); background: #1e293b; color: #e2e8f0; font-size: 13px; cursor: pointer; }
+    button:hover { background: #334155; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">${badgeIcon}</div>
+    <h1>${escapeHtml(title)}</h1>
+    <p>${escapeHtml(params.message)}</p>
+    <div class="hint">${params.ok ? '令牌已加密保存在你本机，你可以关闭此标签页并回到奇迹小组。' : '请回到奇迹小组重试，或改用 API Token 绑定。'}</div>
+    <button onclick="window.close()">关闭窗口</button>
+  </div>
+  ${params.ok ? '<script>setTimeout(function(){try{window.close();}catch(e){}}, 1600);</script>' : ''}
+</body>
+</html>`;
+}
 
 export interface DaemonServerOptions {
   host?: string;
   port?: number;
+  dataDir?: string;
   orchestrator?: HarnessOrchestrator;
   webDistDir?: string | null;
   disableRemoteAutoStart?: boolean;
@@ -112,7 +159,9 @@ export interface RunningDaemonServer {
 export async function startDaemonServer(options: DaemonServerOptions = {}): Promise<RunningDaemonServer> {
   const host = options.host ?? '127.0.0.1';
   const port = options.port ?? Number(process.env.THETEAM_PORT ?? process.env.MYHARNESS_PORT ?? 47821);
-  const orchestrator = options.orchestrator ?? new HarnessOrchestrator();
+  const orchestrator =
+    options.orchestrator ??
+    new HarnessOrchestrator(options.dataDir ? new HarnessStore(options.dataDir) : undefined);
   setProcessKillLogDir(orchestrator.store.dataDir);
   const vpsBrowserManager = new VpsBrowserManager();
   const vpsClaudeLoginManager = new VpsClaudeLoginManager();
@@ -276,6 +325,7 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
   };
 
   let remoteGateway!: RemoteGatewayManager;
+  let resolvedPort = port;
 
   const handleApiRequest = async (
     req: http.IncomingMessage,
@@ -2075,6 +2125,143 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         return sendJson(res, 200, result);
       }
 
+      // ---- Official Connectors Hub (GitHub / Cloudflare 一键授权连接器) ----
+      if (method === 'GET' && pathname === '/api/connectors') {
+        const probeCli = url.searchParams.get('probeCli') === '1' || url.searchParams.get('probeCli') === 'true';
+        const connectors = await orchestrator.connectors.listConnectors({ probeLocalCli: probeCli });
+        return sendJson(res, 200, { connectors });
+      }
+
+      if (method === 'GET' && pathname === '/api/connectors/oauth/callback') {
+        if (opts.isRemote) {
+          return sendJson(res, 403, { error: 'OAuth callback is loopback-only.' });
+        }
+        const cbResult = await orchestrator.connectors.handleOAuthCallback({
+          code: url.searchParams.get('code'),
+          state: url.searchParams.get('state'),
+          error: url.searchParams.get('error'),
+          errorDescription: url.searchParams.get('error_description'),
+        });
+        const html = renderOAuthCallbackHtml(cbResult);
+        res.writeHead(cbResult.ok ? 200 : 400, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(html);
+        return;
+      }
+
+      const connectorRouteMatch = pathname.match(
+        /^\/api\/connectors\/([^/]+)(?:\/(connect-cli|connect-token|oauth\/start|oauth\/cancel|test|tools|call))?$/,
+      );
+      if (connectorRouteMatch) {
+        const rawConnectorId = decodeURIComponent(connectorRouteMatch[1]).toLowerCase();
+        const subRoute = connectorRouteMatch[2];
+        if (!isConnectorId(rawConnectorId)) {
+          return sendJson(res, 404, { error: `Unknown connector: ${rawConnectorId}` });
+        }
+
+        if (!subRoute && method === 'PATCH') {
+          const body = await readJsonBody<{ enabled?: boolean }>(req);
+          if (typeof body.enabled !== 'boolean') {
+            return sendJson(res, 400, { error: 'enabled (boolean) is required' });
+          }
+          orchestrator.connectors.setEnabled(rawConnectorId, body.enabled);
+          const connectors = await orchestrator.connectors.listConnectors();
+          return sendJson(res, 200, {
+            ok: true,
+            connector: connectors.find((c) => c.id === rawConnectorId),
+            connectors,
+          });
+        }
+
+        if (!subRoute && method === 'DELETE') {
+          if (opts.isRemote) {
+            return sendJson(res, 403, { error: '远程设备不可解除宿主机连接器授权，请在电脑桌面端操作。' });
+          }
+          orchestrator.connectors.disconnect(rawConnectorId);
+          const connectors = await orchestrator.connectors.listConnectors({ probeLocalCli: true });
+          return sendJson(res, 200, { ok: true, connectors });
+        }
+
+        if (subRoute === 'connect-cli' && method === 'POST') {
+          if (opts.isRemote) {
+            return sendJson(res, 403, { error: '远程设备不可直接授权宿主机连接器，请在电脑桌面端操作。' });
+          }
+          const result = await orchestrator.connectors.connectViaLocalCli(rawConnectorId);
+          const connectors = await orchestrator.connectors.listConnectors({ probeLocalCli: true });
+          return sendJson(res, 200, {
+            result,
+            connector: connectors.find((c) => c.id === rawConnectorId),
+            connectors,
+          });
+        }
+
+        if (subRoute === 'connect-token' && method === 'POST') {
+          if (opts.isRemote) {
+            return sendJson(res, 403, { error: '远程设备不可配置宿主机连接器密钥，请在电脑桌面端操作。' });
+          }
+          const body = await readJsonBody<{ token?: string }>(req);
+          const result = await orchestrator.connectors.connectWithToken(rawConnectorId, body.token ?? '');
+          const connectors = await orchestrator.connectors.listConnectors();
+          return sendJson(res, 200, {
+            result,
+            connector: connectors.find((c) => c.id === rawConnectorId),
+            connectors,
+          });
+        }
+
+        if (subRoute === 'oauth/start' && method === 'POST') {
+          if (opts.isRemote) {
+            return sendJson(res, 403, { error: '远程设备不可发起宿主机 OAuth 授权，请在电脑桌面端操作。' });
+          }
+          const daemonBaseUrl = `http://127.0.0.1:${resolvedPort}`;
+          const startRes = await orchestrator.connectors.startOAuthFlow(rawConnectorId, daemonBaseUrl);
+          return sendJson(res, 200, startRes);
+        }
+
+        if (subRoute === 'oauth/cancel' && method === 'POST') {
+          if (opts.isRemote) {
+            return sendJson(res, 403, { error: '远程设备不可取消宿主机 OAuth 授权。' });
+          }
+          orchestrator.connectors.cancelOAuthFlow(rawConnectorId);
+          return sendJson(res, 200, { ok: true });
+        }
+
+        if (subRoute === 'test' && method === 'POST') {
+          const result = await orchestrator.connectors.testConnector(rawConnectorId);
+          const connectors = await orchestrator.connectors.listConnectors();
+          return sendJson(res, 200, {
+            result,
+            connector: connectors.find((c) => c.id === rawConnectorId),
+            connectors,
+          });
+        }
+
+        if (subRoute === 'tools' && method === 'GET') {
+          const query = url.searchParams.get('query') ?? undefined;
+          const refresh = url.searchParams.get('refresh') === '1' || url.searchParams.get('refresh') === 'true';
+          const tools = await orchestrator.connectors.listTools(rawConnectorId, {
+            query,
+            forceRefresh: refresh,
+          });
+          return sendJson(res, 200, { connectorId: rawConnectorId, count: tools.length, tools });
+        }
+
+        if (subRoute === 'call' && method === 'POST') {
+          const body = await readJsonBody<{ toolName?: string; arguments?: Record<string, unknown> }>(req);
+          if (!body.toolName?.trim()) {
+            return sendJson(res, 400, { error: 'toolName is required' });
+          }
+          const args =
+            body.arguments && typeof body.arguments === 'object' && !Array.isArray(body.arguments)
+              ? body.arguments
+              : {};
+          const result = await orchestrator.connectors.callTool(rawConnectorId, body.toolName.trim(), args);
+          return sendJson(res, result.ok ? 200 : 400, result);
+        }
+      }
+
       // ---- Activity Heatmap (多模型协作真实热图) ----
       if (method === 'GET' && pathname === '/api/activity/heatmap') {
         const daysRaw = Number(url.searchParams.get('days') ?? 84);
@@ -2437,6 +2624,7 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
 
   const addr = server.address();
   const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+  resolvedPort = actualPort;
 
   return {
     host,

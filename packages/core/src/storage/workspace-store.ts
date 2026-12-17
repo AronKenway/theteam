@@ -147,8 +147,13 @@ export class HarnessStore {
   private readonly db: DatabaseSync;
   private readonly secrets: SecretBox;
 
-  constructor(dataDir: string = getDefaultAppDataDir()) {
-    this.dataDir = path.resolve(dataDir);
+  constructor(dataDir?: string) {
+    if (!dataDir && (process.env.VITEST || process.env.NODE_ENV === 'test')) {
+      throw new Error(
+        'HarnessStore requires an explicit temporary dataDir inside test runs (refusing to open live user database).',
+      );
+    }
+    this.dataDir = path.resolve(dataDir ?? getDefaultAppDataDir());
     fs.mkdirSync(this.dataDir, { recursive: true });
     this.secrets = new SecretBox(this.dataDir);
     const legacyDb = path.join(this.dataDir, 'myharness.db');
@@ -1521,6 +1526,135 @@ export class HarnessStore {
       )
       .run('literature_config', JSON.stringify(next), now);
     return this.getLiteratureConfig();
+  }
+
+  // ---- Official Connectors (Encrypted OAuth2 / Token Credentials) ----
+
+  getConnectorRecord(connectorId: string): {
+    connected: boolean;
+    enabled: boolean;
+    authMode?: 'oauth2' | 'local-cli' | 'token';
+    accountLabel?: string;
+    accessToken?: string;
+    refreshToken?: string;
+    expiresAt?: string;
+    oauthClientId?: string;
+    oauthClientSecret?: string;
+    oauthRedirectUri?: string;
+    toolsCount?: number;
+    lastVerifiedAt?: string;
+    lastError?: string;
+    updatedAt?: string;
+  } | null {
+    const all = this.getAppSetting<Record<string, Record<string, unknown>>>('connectors_state_v1') ?? {};
+    const raw = all[connectorId];
+    if (!raw || typeof raw !== 'object') return null;
+    const dec = (v: unknown): string | undefined => {
+      if (typeof v !== 'string' || !v) return undefined;
+      try {
+        return this.secrets.decrypt(v) ?? undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    return {
+      connected: Boolean(raw.connected),
+      enabled: Boolean(raw.enabled),
+      authMode:
+        raw.authMode === 'oauth2' || raw.authMode === 'local-cli' || raw.authMode === 'token'
+          ? raw.authMode
+          : undefined,
+      accountLabel: typeof raw.accountLabel === 'string' ? raw.accountLabel : undefined,
+      accessToken: dec(raw.encryptedAccessToken),
+      refreshToken: dec(raw.encryptedRefreshToken),
+      expiresAt: typeof raw.expiresAt === 'string' ? raw.expiresAt : undefined,
+      oauthClientId: typeof raw.oauthClientId === 'string' ? raw.oauthClientId : undefined,
+      oauthClientSecret: dec(raw.encryptedOAuthClientSecret),
+      oauthRedirectUri: typeof raw.oauthRedirectUri === 'string' ? raw.oauthRedirectUri : undefined,
+      toolsCount: typeof raw.toolsCount === 'number' ? raw.toolsCount : undefined,
+      lastVerifiedAt: typeof raw.lastVerifiedAt === 'string' ? raw.lastVerifiedAt : undefined,
+      lastError: typeof raw.lastError === 'string' ? raw.lastError : undefined,
+      updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : undefined,
+    };
+  }
+
+  saveConnectorRecord(
+    connectorId: string,
+    patch: {
+      connected?: boolean;
+      enabled?: boolean;
+      authMode?: 'oauth2' | 'local-cli' | 'token';
+      accountLabel?: string | null;
+      accessToken?: string | null;
+      refreshToken?: string | null;
+      expiresAt?: string | null;
+      oauthClientId?: string | null;
+      oauthClientSecret?: string | null;
+      oauthRedirectUri?: string | null;
+      toolsCount?: number | null;
+      lastVerifiedAt?: string | null;
+      lastError?: string | null;
+    },
+  ): void {
+    const all = this.getAppSetting<Record<string, Record<string, unknown>>>('connectors_state_v1') ?? {};
+    const prev = (all[connectorId] && typeof all[connectorId] === 'object' ? { ...all[connectorId] } : {}) as Record<
+      string,
+      unknown
+    >;
+    if (patch.connected !== undefined) prev.connected = patch.connected;
+    if (patch.enabled !== undefined) prev.enabled = patch.enabled;
+    if (patch.authMode !== undefined) prev.authMode = patch.authMode;
+    if (patch.accountLabel !== undefined) {
+      if (patch.accountLabel === null) delete prev.accountLabel;
+      else prev.accountLabel = patch.accountLabel;
+    }
+    if (patch.accessToken !== undefined) {
+      if (!patch.accessToken) delete prev.encryptedAccessToken;
+      else prev.encryptedAccessToken = this.secrets.encrypt(patch.accessToken);
+    }
+    if (patch.refreshToken !== undefined) {
+      if (!patch.refreshToken) delete prev.encryptedRefreshToken;
+      else prev.encryptedRefreshToken = this.secrets.encrypt(patch.refreshToken);
+    }
+    if (patch.expiresAt !== undefined) {
+      if (patch.expiresAt === null) delete prev.expiresAt;
+      else prev.expiresAt = patch.expiresAt;
+    }
+    if (patch.oauthClientId !== undefined) {
+      if (patch.oauthClientId === null) delete prev.oauthClientId;
+      else prev.oauthClientId = patch.oauthClientId;
+    }
+    if (patch.oauthClientSecret !== undefined) {
+      if (!patch.oauthClientSecret) delete prev.encryptedOAuthClientSecret;
+      else prev.encryptedOAuthClientSecret = this.secrets.encrypt(patch.oauthClientSecret);
+    }
+    if (patch.oauthRedirectUri !== undefined) {
+      if (patch.oauthRedirectUri === null) delete prev.oauthRedirectUri;
+      else prev.oauthRedirectUri = patch.oauthRedirectUri;
+    }
+    if (patch.toolsCount !== undefined) {
+      if (patch.toolsCount === null) delete prev.toolsCount;
+      else prev.toolsCount = patch.toolsCount;
+    }
+    if (patch.lastVerifiedAt !== undefined) {
+      if (patch.lastVerifiedAt === null) delete prev.lastVerifiedAt;
+      else prev.lastVerifiedAt = patch.lastVerifiedAt;
+    }
+    if (patch.lastError !== undefined) {
+      if (patch.lastError === null) delete prev.lastError;
+      else prev.lastError = patch.lastError;
+    }
+    prev.updatedAt = new Date().toISOString();
+    all[connectorId] = prev;
+    this.setAppSetting('connectors_state_v1', all);
+  }
+
+  deleteConnectorRecord(connectorId: string): void {
+    const all = this.getAppSetting<Record<string, Record<string, unknown>>>('connectors_state_v1') ?? {};
+    if (connectorId in all) {
+      delete all[connectorId];
+      this.setAppSetting('connectors_state_v1', all);
+    }
   }
 
   // ---- Workspaces ----

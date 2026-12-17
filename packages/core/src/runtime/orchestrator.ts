@@ -56,6 +56,7 @@ import {
 } from '@theteam/shared';
 import type {
   ComputeToolBridge,
+  ConnectorToolBridge,
   LiteratureToolBridge,
   PeerConsultHandler,
   PeerConsultRequest,
@@ -72,6 +73,7 @@ import type {
 import { ComputeManager, computeWorkspaceSubdir } from '../bridge/compute-manager.js';
 import { ComputeWatchdog } from '../bridge/compute-watchdog.js';
 import { LiteratureService } from '../bridge/literature-service.js';
+import { ConnectorManager } from '../bridge/connector-manager.js';
 import { NasStorageManager } from '../bridge/nas-storage.js';
 import {
   extractReferencedPs1Paths,
@@ -511,6 +513,7 @@ export class HarnessOrchestrator extends EventEmitter {
   readonly skills: SkillRegistry;
   readonly compute: ComputeManager;
   readonly literature: LiteratureService;
+  readonly connectors: ConnectorManager;
   readonly nasStorage: NasStorageManager;
   readonly computeWatchdog: ComputeWatchdog;
   readonly fileCheckpoints: FileCheckpointManager;
@@ -618,6 +621,7 @@ export class HarnessOrchestrator extends EventEmitter {
     this.skills = new SkillRegistry(this.store);
     this.compute = new ComputeManager(this.store);
     this.literature = new LiteratureService(this.store);
+    this.connectors = new ConnectorManager(this.store);
     this.nasStorage = new NasStorageManager(this.store, this.compute);
     this.fileCheckpoints = new FileCheckpointManager(this.store.dataDir);
     this.computeWatchdog = new ComputeWatchdog(this.store, this.compute, {
@@ -634,6 +638,8 @@ export class HarnessOrchestrator extends EventEmitter {
         }
       },
       onJobCompleted: async (watch) => {
+        // Never recursively auto-archive a finished NAS transfer watch job!
+        if (watch.jobId.startsWith('nas-')) return null;
         const mode = this.nasStorage.getEffectiveNodeSyncMode(watch.nodeId);
         if (mode === 'off') return null;
         const cfg = this.nasStorage.getConfig();
@@ -646,7 +652,11 @@ export class HarnessOrchestrator extends EventEmitter {
             label: watch.label,
             localDir: watch.nodeId === 'local' ? ws?.rootPath : undefined,
             minFileSizeMb: mode === 'large-only' ? cfg.largeFileThresholdMb : 0,
+            waitSeconds: 30,
           });
+          if (res.ok && res.background && res.transferJobId) {
+            return `[NAS 后台自动归档已启动] ${res.remoteNasDir}（后台传输任务 ${res.transferJobId}，无时间上限）`;
+          }
           if (res.ok) {
             return `[NAS 已自动归档] ${res.remoteNasDir}（${res.transferredFiles.length} 个文件，${res.speedMBps} MB/s）`;
           }
@@ -4148,6 +4158,44 @@ export class HarnessOrchestrator extends EventEmitter {
         };
       }
 
+      let connectorBridge: ConnectorToolBridge | undefined;
+      if (!request.noSessionPersistence) {
+        const connectorPrompt = this.connectors.buildPromptGuidance({
+          provider: request.provider,
+          daemonPort,
+        });
+        if (connectorPrompt) {
+          request.connectorPrompt = connectorPrompt;
+        }
+        if (this.connectors.getEnabledConnectorIds().length > 0) {
+          connectorBridge = {
+            listTools: async (req) => {
+              const tools = await this.connectors.listTools(req.connectorId, {
+                query: req.query,
+                forceRefresh: req.forceRefresh,
+              });
+              return JSON.stringify(
+                {
+                  connectorId: req.connectorId,
+                  count: tools.length,
+                  tools: tools.map((t) => ({
+                    name: t.name,
+                    description: t.description,
+                    inputSchema: t.inputSchema,
+                  })),
+                },
+                null,
+                2,
+              );
+            },
+            callTool: async (req) => {
+              const res = await this.connectors.callTool(req.connectorId, req.toolName, req.arguments ?? {});
+              return JSON.stringify(res, null, 2);
+            },
+          };
+        }
+      }
+
       // Native mid-turn interactive question bridge for local Gemini (agy PostToolUse hook)
       // and legacy Gemini CLI fallback: works in EVERY permission mode including read-only!
       let askBridgeEnv: { url: string; token: string } | undefined;
@@ -4256,6 +4304,7 @@ export class HarnessOrchestrator extends EventEmitter {
         cancelPeerDispatch: cancelPeerDispatchFn,
         computeBridge,
         literatureBridge,
+        connectorBridge,
       });
 
       this.fileCheckpoints.finalizeAfterRun(request.runId);
@@ -5168,6 +5217,9 @@ export class HarnessOrchestrator extends EventEmitter {
               label?: string;
               remoteDir?: string;
               minFileSizeMb?: number;
+              waitSeconds?: number;
+              skipExisting?: boolean;
+              onCompletePrompt?: string;
             }) => {
               const targetNodeId = req.nodeId
                 ? resolveNode(req.nodeId, req.jobId).id
@@ -5183,10 +5235,51 @@ export class HarnessOrchestrator extends EventEmitter {
                 projectName: workspace.name,
                 localDir: targetNodeId === 'local' ? workspace.rootPath : undefined,
                 minFileSizeMb: req.minFileSizeMb,
+                waitSeconds: req.waitSeconds ?? 55,
+                skipExisting: req.skipExisting,
+                onCompletePrompt: req.onCompletePrompt,
               });
+              if (res.ok && res.background && res.transferJobId) {
+                const watch = this.store.createComputeWatch({
+                  nodeId: res.nodeId,
+                  nodeName: res.nodeName,
+                  jobId: res.transferJobId,
+                  workspaceId: workspace.id,
+                  taskId: request.taskId,
+                  provider: request.provider,
+                  label: `NAS 归档 · ${req.label || res.remoteNasDir.split('/').filter(Boolean).pop() || 'push'}`,
+                  kind: 'shell',
+                  remoteSubdir: '',
+                  pullPaths: [],
+                  notifyMode: req.onCompletePrompt?.trim() ? 'wake-ai' : 'notify',
+                  onCompletePrompt: req.onCompletePrompt?.trim() || undefined,
+                  permission: request.permission,
+                  computePolicy: policy,
+                  startedAt: new Date().toISOString(),
+                  silent: false,
+                });
+                this.computeWatchdog.notifyWatchAdded(watch);
+                return JSON.stringify(
+                  {
+                    ...res,
+                    watchId: watch.id,
+                    message:
+                      res.message ||
+                      `大批量 NAS 归档已自动转入后台持续传输（无时间上限，自动跳过同名同大小已传文件），已静默挂载零 Token 守望 #${watch.id.slice(0, 8)}（任务 ${res.transferJobId}）。你无需继续等待，可直接汇报当前进度并结束本轮；全部传完后将自动通知${req.onCompletePrompt?.trim() ? '并唤醒你继续后续分析' : '用户'}。`,
+                  },
+                  null,
+                  2,
+                );
+              }
               return JSON.stringify(res, null, 2);
             },
-            nasPull: async (req: { remotePath: string; nodeId?: string; destDir?: string }) => {
+            nasPull: async (req: {
+              remotePath: string;
+              nodeId?: string;
+              destDir?: string;
+              waitSeconds?: number;
+              onCompletePrompt?: string;
+            }) => {
               const targetNodeId = req.nodeId ? resolveNode(req.nodeId).id : 'local';
               let resolvedDestDir = req.destDir?.trim();
               if (targetNodeId === 'local') {
@@ -5205,7 +5298,42 @@ export class HarnessOrchestrator extends EventEmitter {
                 remotePath: req.remotePath,
                 nodeId: targetNodeId,
                 destDir: resolvedDestDir,
+                waitSeconds: req.waitSeconds ?? 55,
+                onCompletePrompt: req.onCompletePrompt,
               });
+              if (res.ok && res.background && res.transferJobId) {
+                const leaf = req.remotePath.split('/').filter(Boolean).pop() || 'data';
+                const watch = this.store.createComputeWatch({
+                  nodeId: res.nodeId,
+                  nodeName: res.nodeName,
+                  jobId: res.transferJobId,
+                  workspaceId: workspace.id,
+                  taskId: request.taskId,
+                  provider: request.provider,
+                  label: `NAS 拉取 · ${leaf}`,
+                  kind: 'shell',
+                  remoteSubdir: '',
+                  pullPaths: [],
+                  notifyMode: req.onCompletePrompt?.trim() ? 'wake-ai' : 'notify',
+                  onCompletePrompt: req.onCompletePrompt?.trim() || undefined,
+                  permission: request.permission,
+                  computePolicy: policy,
+                  startedAt: new Date().toISOString(),
+                  silent: false,
+                });
+                this.computeWatchdog.notifyWatchAdded(watch);
+                return JSON.stringify(
+                  {
+                    ...res,
+                    watchId: watch.id,
+                    message:
+                      res.message ||
+                      `大批量 NAS 拉取已自动转入后台持续下载（无时间上限），已静默挂载零 Token 守望 #${watch.id.slice(0, 8)}（任务 ${res.transferJobId}）。你无需继续等待，可直接汇报并结束本轮；下载完成后将自动通知${req.onCompletePrompt?.trim() ? '并唤醒你继续' : '用户'}。`,
+                  },
+                  null,
+                  2,
+                );
+              }
               return JSON.stringify(res, null, 2);
             },
           }

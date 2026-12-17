@@ -18,7 +18,7 @@ import {
   X,
   ZoomIn,
 } from 'lucide-react';
-import type { InteractiveQuestionResolution } from '@theteam/shared';
+import type { ConnectorId, InteractiveQuestionResolution } from '@theteam/shared';
 import { getCachedDaemonUrl, getDaemonUrl, openExternalPath } from '../lib/api';
 import {
   buildInteractiveWidgetSrcDoc,
@@ -32,11 +32,15 @@ import {
 } from '../lib/markdownHelpers';
 import { stripHandoffForDisplay } from '../lib/timelineMessage';
 import { AskUserCard, parseAskUserJson, stripAskUserBlocks } from './AskUserCard';
+import { ConnectorCard, parseConnectorCardJson } from './ConnectorCard';
 import { ImageLightbox } from './ImageLightbox';
 
 const WorkspaceMarkdownContext = createContext<string | undefined>(undefined);
 const AskUserSubmitContext = createContext<
   ((resolution: InteractiveQuestionResolution) => Promise<void> | void) | undefined
+>(undefined);
+const ConnectorContinueContext = createContext<
+  ((connectorId: ConnectorId, connectorName: string) => Promise<void> | void) | undefined
 >(undefined);
 
 function readPrismThemeKey(): PrismThemeKey {
@@ -376,6 +380,26 @@ function WorkspaceImage({ src, alt }: { src?: string; alt?: string }) {
 function CodeBlock({ language, code }: { language: string; code: string }) {
   const [copied, setCopied] = useState(false);
   const onSubmitAskUser = useContext(AskUserSubmitContext);
+  const onConnectorContinue = useContext(ConnectorContinueContext);
+
+  if (language.toLowerCase() === 'connector-card') {
+    const parsed = parseConnectorCardJson(code);
+    if (!parsed) {
+      return (
+        <div className="my-2.5 flex items-center gap-2 rounded-xl border border-[#5CC6FC]/30 bg-[var(--bg-card)]/70 px-3.5 py-2.5 text-xs text-[var(--text-secondary)]">
+          <Sparkles className="h-3.5 w-3.5 animate-pulse text-[#5CC6FC]" />
+          <span>正在准备官方连接器卡片...</span>
+        </div>
+      );
+    }
+    return (
+      <ConnectorCard
+        id={parsed.id}
+        reason={parsed.reason}
+        onContinueAfterConnect={onConnectorContinue}
+      />
+    );
+  }
 
   if (language.toLowerCase() === 'ask-user') {
     const parsed = parseAskUserJson(code);
@@ -505,10 +529,18 @@ export const RichMarkdown: React.FC<{
   className?: string;
   workspaceId?: string;
   onSubmitAskUser?: (resolution: InteractiveQuestionResolution) => Promise<void> | void;
+  onConnectorContinue?: (connectorId: ConnectorId, connectorName: string) => Promise<void> | void;
   /** When true, strips ```ask-user blocks from the bubble body (they are hoisted to the docked sheet or already superseded). */
   suppressAskUserBlocks?: boolean;
 }> = memo(
-  ({ content, className = '', workspaceId, onSubmitAskUser, suppressAskUserBlocks = false }) => {
+  ({
+    content,
+    className = '',
+    workspaceId,
+    onSubmitAskUser,
+    onConnectorContinue,
+    suppressAskUserBlocks = false,
+  }) => {
     const baseText = stripHandoffForDisplay(content)
       .replace(/\[\[GRILL_ME_READY\]\]/g, '')
       .replace(/\[\[GOAL_COMPLETE\]\]/g, '')
@@ -521,15 +553,17 @@ export const RichMarkdown: React.FC<{
     return (
       <WorkspaceMarkdownContext.Provider value={workspaceId}>
         <AskUserSubmitContext.Provider value={onSubmitAskUser}>
-          <div className={`harness-prose min-w-0 max-w-full ${className}`}>
-            <ReactMarkdown
-              remarkPlugins={REMARK_PLUGINS}
-              rehypePlugins={REHYPE_PLUGINS}
-              components={MARKDOWN_COMPONENTS}
-            >
-              {cleaned}
-            </ReactMarkdown>
-          </div>
+          <ConnectorContinueContext.Provider value={onConnectorContinue}>
+            <div className={`harness-prose min-w-0 max-w-full ${className}`}>
+              <ReactMarkdown
+                remarkPlugins={REMARK_PLUGINS}
+                rehypePlugins={REHYPE_PLUGINS}
+                components={MARKDOWN_COMPONENTS}
+              >
+                {cleaned}
+              </ReactMarkdown>
+            </div>
+          </ConnectorContinueContext.Provider>
         </AskUserSubmitContext.Provider>
       </WorkspaceMarkdownContext.Provider>
     );

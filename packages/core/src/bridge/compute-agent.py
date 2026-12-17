@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-AGENT_VERSION = "1.5.0"
+AGENT_VERSION = "1.6.0"
 USER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
 ADMIN_IDENTITY: Dict[str, str] = {"userId": "admin", "role": "admin", "label": "管理员"}
 IS_WINDOWS = os.name == "nt"
@@ -469,6 +469,9 @@ class ComputeAgentState:
         self._jobs_lock = threading.Lock()
         self._jobs: Dict[str, Dict[str, Any]] = {}
         self._procs: Dict[str, subprocess.Popen[bytes]] = {}
+        self._nas_transfers: Dict[str, Dict[str, Any]] = {}
+        self._nas_transfer_cancels: Dict[str, threading.Event] = {}
+        self._nas_transfer_procs: Dict[str, subprocess.Popen[bytes]] = {}
         self._last_reconcile_ts: float = 0.0
         self._server: Optional[ThreadingHTTPServer] = None
         self._load_users()
@@ -958,7 +961,9 @@ class ComputeAgentState:
             adopted = [
                 (jid, int(meta.get("pid") or 0))
                 for jid, meta in self._jobs.items()
-                if meta.get("status") == "running" and jid not in self._procs
+                if meta.get("status") == "running"
+                and jid not in self._procs
+                and self._nas_transfers.get(jid, {}).get("status") != "running"
             ]
         for jid, pid in adopted:
             if self._is_pid_alive(pid):
@@ -966,7 +971,12 @@ class ComputeAgentState:
             inferred_rc = self._infer_exit_code_from_log(jid)
             with self._jobs_lock:
                 cur = self._jobs.get(jid)
-                if cur and cur.get("status") == "running" and jid not in self._procs:
+                if (
+                    cur
+                    and cur.get("status") == "running"
+                    and jid not in self._procs
+                    and self._nas_transfers.get(jid, {}).get("status") != "running"
+                ):
                     rc = inferred_rc if inferred_rc is not None else (cur.get("exitCode") if cur.get("exitCode") is not None else 0)
                     cur["exitCode"] = rc
                     cur["status"] = "completed" if rc == 0 else "failed"
@@ -1258,11 +1268,23 @@ class ComputeAgentState:
             self._assert_job_access(meta, auth)
             pid = int(meta.get("pid") or 0)
             proc = self._procs.get(job_id)
+            nas_cancel = self._nas_transfer_cancels.get(job_id)
+            nas_proc = self._nas_transfer_procs.get(job_id)
             meta["status"] = "killed"
             meta["finishedAt"] = utc_now_iso()
             self._persist_job_locked(meta)
             meta_copy = dict(meta)
 
+        if nas_cancel is not None:
+            nas_cancel.set()
+        if nas_proc is not None and nas_proc.poll() is None:
+            try:
+                if IS_WINDOWS:
+                    run_hidden(["taskkill", "/PID", str(nas_proc.pid), "/T", "/F"], timeout=6.0)
+                else:
+                    nas_proc.terminate()
+            except Exception:
+                pass
         if pid > 0:
             if IS_WINDOWS:
                 run_hidden(["taskkill", "/PID", str(pid), "/T", "/F"], timeout=8.0)
@@ -1527,6 +1549,8 @@ class ComputeAgentState:
         nas_cfg: Dict[str, Any],
         batch_lines: List[str],
         timeout: float = 300.0,
+        cancel_event: Optional[threading.Event] = None,
+        job_id: Optional[str] = None,
     ) -> Tuple[int, str, str]:
         host = str(nas_cfg.get("host") or "").strip()
         port = int(nas_cfg.get("port") or 2222)
@@ -1608,14 +1632,130 @@ class ComputeAgentState:
                 "stdout": subprocess.PIPE,
                 "stderr": subprocess.PIPE,
                 "env": env,
-                "timeout": timeout,
             }
             if IS_WINDOWS:
                 kwargs["creationflags"] = CREATE_NO_WINDOW
-            proc = subprocess.run(args, **kwargs)
-            return proc.returncode, decode_mixed_bytes(proc.stdout), decode_mixed_bytes(proc.stderr)
+            proc = subprocess.Popen(args, **kwargs)
+            if job_id:
+                with self._jobs_lock:
+                    self._nas_transfer_procs[job_id] = proc
+            out_chunks: List[bytes] = []
+            err_chunks: List[bytes] = []
+
+            def _drain(stream: Any, bucket: List[bytes]) -> None:
+                try:
+                    while True:
+                        blk = stream.read(65536)
+                        if not blk:
+                            break
+                        bucket.append(blk)
+                except Exception:
+                    pass
+
+            t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+            t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+            t_out.start()
+            t_err.start()
+
+            deadline = time.monotonic() + max(5.0, float(timeout))
+            cancelled = False
+            timed_out = False
+            try:
+                while proc.poll() is None:
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
+                        break
+                    if time.monotonic() > deadline:
+                        timed_out = True
+                        break
+                    time.sleep(0.25)
+                if cancelled or timed_out:
+                    try:
+                        if IS_WINDOWS:
+                            run_hidden(["taskkill", "/PID", str(proc.pid), "/T", "/F"], timeout=6.0)
+                        else:
+                            proc.terminate()
+                            proc.wait(timeout=3.0)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                proc.wait(timeout=5.0)
+            finally:
+                if job_id:
+                    with self._jobs_lock:
+                        if self._nas_transfer_procs.get(job_id) is proc:
+                            self._nas_transfer_procs.pop(job_id, None)
+                t_out.join(timeout=2.0)
+                t_err.join(timeout=2.0)
+
+            stdout_text = decode_mixed_bytes(b"".join(out_chunks))
+            stderr_text = decode_mixed_bytes(b"".join(err_chunks))
+            if cancelled:
+                return 137, stdout_text, (stderr_text + "\nNAS transfer cancelled by user").strip()
+            if timed_out:
+                return 124, stdout_text, (stderr_text + f"\nSFTP transfer timed out after {int(timeout)}s").strip()
+            return int(proc.returncode or 0), stdout_text, stderr_text
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    @staticmethod
+    def _parse_sftp_ls_sizes(raw_output: str) -> Dict[str, int]:
+        sizes: Dict[str, int] = {}
+        for line in raw_output.splitlines():
+            s = line.strip()
+            if not s or s.startswith("sftp>") or s.startswith("total "):
+                continue
+            # Supports both POSIX (`-rw-r--r-- 1 user group 1234 ...`) and Windows OpenSSH (`-rw-****** ? 1026 100 1234 ...`)
+            m = re.match(r"^([-l])[rwxstST@*-]{9}\s+\S+\s+\S+\s+\S+\s+(\d+)\s+\S+\s+\S+\s+\S+\s+(.+)$", s)
+            if not m:
+                continue
+            size_val = int(m.group(2))
+            name = m.group(3).strip()
+            if name and name not in (".", "..") and not name.endswith(".part"):
+                leaf = name.rsplit("/", 1)[-1]
+                sizes[leaf] = size_val
+                if name.startswith("/"):
+                    sizes[name] = size_val
+        return sizes
+
+    @staticmethod
+    def _per_file_sftp_timeout(size_bytes: int) -> float:
+        # Generous per-file timeout: >= 10 min, scaling with file size (256 KB/s floor -> ~11h for 10 GB)
+        return max(600.0, float(size_bytes) / (256.0 * 1024.0) + 300.0)
+
+    def _probe_nas_existing_sizes(
+        self,
+        nas_cfg: Dict[str, Any],
+        remote_dirs: List[str],
+        cancel_event: Optional[threading.Event] = None,
+        job_id: Optional[str] = None,
+    ) -> Dict[str, int]:
+        existing: Dict[str, int] = {}
+        unique_dirs = list(dict.fromkeys(d for d in remote_dirs if d))
+        if not unique_dirs:
+            return existing
+        # Probe each directory with a marker echo or individual ls so we can attribute paths cleanly
+        for rdir in unique_dirs[:80]:
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            code, out, _err = self._run_sftp_batch(
+                nas_cfg,
+                [f"-ls -l {self._sftp_quote(rdir)}"],
+                timeout=30.0,
+                cancel_event=cancel_event,
+                job_id=job_id,
+            )
+            if code != 0 and not out:
+                continue
+            parsed = self._parse_sftp_ls_sizes(out)
+            for name_or_path, sz in parsed.items():
+                if name_or_path.startswith("/"):
+                    existing[name_or_path] = sz
+                else:
+                    existing[f"{rdir.rstrip('/')}/{name_or_path}"] = sz
+        return existing
 
     def nas_test(self, nas_cfg: Dict[str, Any]) -> Dict[str, Any]:
         tmp_dir = Path(tempfile.mkdtemp(prefix="theteam-nas-bench-"))
@@ -1929,6 +2069,485 @@ class ComputeAgentState:
             "speedMBps": speed,
         }
 
+    def _collect_nas_push_candidates(
+        self,
+        payload: Dict[str, Any],
+        auth: Optional[Dict[str, str]] = None,
+    ) -> Tuple[str, Path, Optional[Dict[str, Any]], Optional[Path], List[Tuple[str, Path, int]]]:
+        remote_dir = self._sanitize_nas_path(str(payload.get("remoteDir") or ""), allow_root=False)
+        min_mb = float(payload.get("minFileSizeMb") or 0)
+        min_bytes = int(max(0.0, min_mb) * 1024 * 1024)
+        job_id = str(payload.get("jobId") or "").strip()
+        req_paths = payload.get("paths") if isinstance(payload.get("paths"), list) else []
+        subdir = str(payload.get("subdir") or "").strip()
+
+        job_meta: Optional[Dict[str, Any]] = None
+        job_log_path: Optional[Path] = None
+        base_dir: Optional[Path] = None
+
+        if job_id:
+            with self._jobs_lock:
+                meta = self._jobs.get(job_id)
+                if not meta:
+                    raise KeyError(f"Job not found: {job_id}")
+                self._assert_job_access(meta, auth)
+                job_meta = dict(meta)
+            cwd_str = str(job_meta.get("cwd") or "")
+            if cwd_str:
+                base_dir = self.safe_resolve(cwd_str)
+            lp = self.jobs_dir / job_id / "output.log"
+            if lp.is_file():
+                job_log_path = lp
+
+        if base_dir is None:
+            base_dir = self.resolve_scoped_subdir(subdir or "workspaces/default", auth)
+
+        skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache"}
+        candidates: List[Tuple[str, Path, int]] = []
+        seen_rels: set[str] = set()
+
+        def add_file(fp: Path, rel_root: Path) -> None:
+            if not fp.is_file():
+                return
+            try:
+                rel = fp.relative_to(rel_root).as_posix()
+            except ValueError:
+                rel = fp.name
+            if rel in seen_rels:
+                return
+            st = fp.stat()
+            if min_bytes > 0 and st.st_size < min_bytes:
+                return
+            seen_rels.add(rel)
+            candidates.append((rel, fp, st.st_size))
+
+        if req_paths:
+            for raw_rel in req_paths:
+                clean = str(raw_rel or "").strip()
+                if not clean:
+                    continue
+                target = self.safe_resolve(clean, must_stay_under=base_dir)
+                if target.is_file():
+                    add_file(target, base_dir)
+                elif target.is_dir():
+                    for root, dirnames, filenames in os.walk(target):
+                        dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+                        for fn in filenames:
+                            add_file(Path(root) / fn, base_dir)
+        else:
+            if base_dir.exists():
+                for root, dirnames, filenames in os.walk(base_dir):
+                    dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+                    for fn in filenames:
+                        add_file(Path(root) / fn, base_dir)
+
+        return remote_dir, base_dir, job_meta, job_log_path, candidates[:5000]
+
+    def get_nas_transfer(
+        self,
+        transfer_id: str,
+        auth: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        with self._jobs_lock:
+            meta = self._jobs.get(transfer_id)
+            rec = self._nas_transfers.get(transfer_id)
+            if not rec or not meta:
+                raise KeyError(f"NAS transfer not found: {transfer_id}")
+            self._assert_job_access(meta, auth)
+            return dict(rec)
+
+    def start_nas_transfer(
+        self,
+        nas_cfg: Dict[str, Any],
+        payload: Dict[str, Any],
+        auth: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        direction = str(payload.get("direction") or "push").strip().lower()
+        if direction not in ("push", "pull"):
+            raise ValueError(f"Unsupported NAS transfer direction: {direction}")
+        wait_seconds = float(payload.get("waitSeconds") if payload.get("waitSeconds") is not None else 55.0)
+        wait_seconds = max(0.0, min(90.0, wait_seconds))
+        skip_existing = payload.get("skipExisting", True) is not False
+
+        identity = auth or ADMIN_IDENTITY
+        transfer_id = f"nas-{uuid.uuid4().hex[:10]}"
+        job_dir = self.jobs_dir / transfer_id
+        job_dir.mkdir(parents=True, exist_ok=True)
+        log_path = job_dir / "output.log"
+        log_lock = threading.Lock()
+
+        def append_log(line: str) -> None:
+            ts_str = datetime.datetime.now().strftime("%H:%M:%S")
+            with log_lock:
+                with open(log_path, "a", encoding="utf-8") as fh:
+                    fh.write(f"[{ts_str}] {line}\n")
+
+        if direction == "push":
+            remote_dir, base_dir, job_meta, job_log_path, candidates = self._collect_nas_push_candidates(payload, auth=auth)
+            label_text = str(payload.get("label") or (job_meta.get("label") if job_meta else "") or remote_dir.rsplit("/", 1)[-1])
+            job_label = f"NAS 归档 · {label_text}"
+            job_cmd = f"[NAS push] {len(candidates)} files -> {remote_dir}"
+            cwd_str = str(base_dir)
+            total_planned_bytes = sum(sz for _, _, sz in candidates) + (
+                job_log_path.stat().st_size if job_log_path and job_log_path.is_file() else 0
+            )
+            total_files = len(candidates)
+            local_target_dir: Optional[str] = None
+        else:
+            remote_dir = self._sanitize_nas_path(str(payload.get("remotePath") or ""), allow_root=False)
+            dest_subdir = str(payload.get("destSubdir") or "datasets/from-nas").strip()
+            dest_dir = self.resolve_scoped_subdir(dest_subdir, auth, require_workspaces=False)
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            base_dir = dest_dir
+            job_meta = None
+            job_log_path = None
+            candidates = []
+            leaf = remote_dir.rsplit("/", 1)[-1] or "data"
+            job_label = f"NAS 拉取 · {leaf}"
+            job_cmd = f"[NAS pull] {remote_dir} -> {dest_subdir}"
+            cwd_str = str(dest_dir)
+            total_planned_bytes = 0
+            total_files = 1
+            local_target_dir = str(dest_dir)
+
+        started_iso = utc_now_iso()
+        job_record: Dict[str, Any] = {
+            "id": transfer_id,
+            "label": job_label,
+            "kind": "shell",
+            "command": job_cmd,
+            "cwd": cwd_str,
+            "owner": identity.get("userId", "admin"),
+            "ownerLabel": identity.get("label", "管理员"),
+            "status": "running",
+            "pid": 0,
+            "startedAt": started_iso,
+        }
+        cancel_event = threading.Event()
+        done_event = threading.Event()
+        t0_mono = time.monotonic()
+
+        transfer_state: Dict[str, Any] = {
+            "ok": True,
+            "status": "running",
+            "direction": direction,
+            "transferJobId": transfer_id,
+            "remoteNasDir": remote_dir,
+            **({"localTargetDir": local_target_dir} if local_target_dir else {}),
+            "transferredFiles": [],
+            "skippedFiles": [],
+            "failedFiles": [],
+            "totalBytes": total_planned_bytes,
+            "durationMs": 0,
+            "speedMBps": 0.0,
+            "progress": {
+                "completedFiles": 0,
+                "skippedFiles": 0,
+                "totalFiles": total_files,
+                "transferredBytes": 0,
+                "totalBytes": total_planned_bytes,
+                "currentFile": None,
+            },
+        }
+
+        with self._jobs_lock:
+            self._jobs[transfer_id] = job_record
+            self._nas_transfers[transfer_id] = transfer_state
+            self._nas_transfer_cancels[transfer_id] = cancel_event
+            self._persist_job_locked(job_record)
+
+        def finalize(
+            ok: bool,
+            status_val: str,
+            exit_code: int,
+            transferred: List[Dict[str, Any]],
+            skipped: List[Dict[str, Any]],
+            failed: List[Dict[str, Any]],
+            uploaded_bytes: int,
+            total_bytes_final: int,
+            manifest_path: Optional[str] = None,
+            err_msg: Optional[str] = None,
+        ) -> None:
+            elapsed_ms = max(1, int((time.monotonic() - t0_mono) * 1000))
+            speed = round((uploaded_bytes / (1024 * 1024)) / max(0.05, elapsed_ms / 1000.0), 2) if uploaded_bytes > 0 else 0.0
+            with self._jobs_lock:
+                job_record["status"] = status_val
+                job_record["exitCode"] = exit_code
+                job_record["finishedAt"] = utc_now_iso()
+                self._persist_job_locked(job_record)
+                self._nas_transfer_cancels.pop(transfer_id, None)
+                transfer_state.update({
+                    "ok": ok,
+                    "status": status_val,
+                    "transferredFiles": transferred[:500],
+                    "skippedFiles": skipped[:500],
+                    "failedFiles": failed[:200],
+                    "totalBytes": total_bytes_final,
+                    "durationMs": elapsed_ms,
+                    "speedMBps": speed,
+                    **({"manifestPath": manifest_path} if manifest_path else {}),
+                    **({"error": err_msg} if err_msg else {}),
+                    "progress": {
+                        "completedFiles": len(transferred),
+                        "skippedFiles": len(skipped),
+                        "totalFiles": max(total_files, len(transferred) + len(skipped)),
+                        "transferredBytes": uploaded_bytes,
+                        "totalBytes": total_bytes_final,
+                    },
+                })
+            done_event.set()
+
+        def worker() -> None:
+            try:
+                if direction == "push":
+                    append_log(
+                        f"开始 NAS 增量归档：{len(candidates)} 个文件（共 {total_planned_bytes / (1024*1024):.1f} MB）-> {remote_dir}"
+                    )
+                    if not candidates and job_log_path is None:
+                        append_log("未找到满足条件的可同步文件。")
+                        finalize(True, "completed", 0, [], [], [], 0, 0, err_msg="未找到满足条件的可同步文件")
+                        return
+
+                    mkdir_set: List[str] = []
+                    seen_dirs: set[str] = set()
+                    remote_output_dirs: List[str] = []
+
+                    def register_dir(d: str) -> None:
+                        for line in self._build_mkdir_lines(d):
+                            if line not in seen_dirs:
+                                seen_dirs.add(line)
+                                mkdir_set.append(line)
+
+                    register_dir(remote_dir)
+                    outputs_root = f"{remote_dir}/outputs"
+                    if candidates:
+                        register_dir(outputs_root)
+                    for rel, _fp, _sz in candidates:
+                        rf = f"{outputs_root}/{rel}"
+                        parent_r = rf.rsplit("/", 1)[0]
+                        register_dir(parent_r)
+                        remote_output_dirs.append(parent_r)
+
+                    if mkdir_set:
+                        mcode, mout, merr = self._run_sftp_batch(
+                            nas_cfg, mkdir_set, timeout=60.0, cancel_event=cancel_event, job_id=transfer_id
+                        )
+                        if cancel_event.is_set():
+                            append_log("传输已被用户终止。")
+                            finalize(False, "killed", 137, [], [], [{"relPath": "*", "error": "已取消"}], 0, total_planned_bytes, err_msg="已取消")
+                            return
+                        if mcode != 0:
+                            err_text = " | ".join((merr or mout or f"sftp mkdir exit {mcode}").strip().splitlines()[-3:])
+                            append_log(f"创建远端目录失败：{err_text}")
+                            finalize(False, "failed", 1, [], [], [{"relPath": "*", "error": err_text}], 0, total_planned_bytes, err_msg=err_text)
+                            return
+
+                    existing_sizes: Dict[str, int] = {}
+                    if skip_existing and remote_output_dirs:
+                        existing_sizes = self._probe_nas_existing_sizes(
+                            nas_cfg, remote_output_dirs, cancel_event=cancel_event, job_id=transfer_id
+                        )
+                        if existing_sizes:
+                            append_log(f"增量检查：目标目录已存在 {len(existing_sizes)} 个文件，大小一致将自动跳过。")
+
+                    transferred: List[Dict[str, Any]] = []
+                    skipped: List[Dict[str, Any]] = []
+                    failed: List[Dict[str, Any]] = []
+                    uploaded_bytes = 0
+                    all_manifest_files: List[Dict[str, Any]] = []
+
+                    for idx, (rel, fp, size) in enumerate(candidates, start=1):
+                        if cancel_event.is_set():
+                            append_log("传输已被用户终止。")
+                            finalize(False, "killed", 137, transferred, skipped, failed, uploaded_bytes, total_planned_bytes, err_msg="已取消")
+                            return
+
+                        remote_file = f"{outputs_root}/{rel}"
+                        with self._jobs_lock:
+                            transfer_state["progress"]["currentFile"] = rel
+
+                        if skip_existing and existing_sizes.get(remote_file) == size:
+                            rec = {"relPath": rel, "size": size}
+                            skipped.append(rec)
+                            all_manifest_files.append(rec)
+                            append_log(f"[{idx}/{len(candidates)}] SKIP (已存在同名同大小 {size / (1024*1024):.1f} MB): {rel}")
+                            with self._jobs_lock:
+                                transfer_state["skippedFiles"] = skipped[:500]
+                                transfer_state["progress"]["skippedFiles"] = len(skipped)
+                            continue
+
+                        sha: Optional[str] = None
+                        if size <= 100 * 1024 * 1024:
+                            h = hashlib.sha256()
+                            with open(fp, "rb") as fh:
+                                for blk in iter(lambda: fh.read(131072), b""):
+                                    h.update(blk)
+                            sha = h.hexdigest()
+
+                        part_remote = f"{remote_file}.part"
+                        file_batch = [
+                            f"put {self._sftp_quote(str(fp))} {self._sftp_quote(part_remote)}",
+                            f"-rm {self._sftp_quote(remote_file)}",
+                            f"rename {self._sftp_quote(part_remote)} {self._sftp_quote(remote_file)}",
+                        ]
+                        ft0 = time.monotonic()
+                        code, out, err = self._run_sftp_batch(
+                            nas_cfg,
+                            file_batch,
+                            timeout=self._per_file_sftp_timeout(size),
+                            cancel_event=cancel_event,
+                            job_id=transfer_id,
+                        )
+                        f_elapsed = max(0.05, time.monotonic() - ft0)
+                        if cancel_event.is_set() or code == 137:
+                            append_log(f"[{idx}/{len(candidates)}] CANCELLED: {rel}")
+                            finalize(False, "killed", 137, transferred, skipped, failed, uploaded_bytes, total_planned_bytes, err_msg="已取消")
+                            return
+                        if code != 0:
+                            err_msg = " | ".join((err or out or f"sftp exit {code}").strip().splitlines()[-3:])
+                            failed.append({"relPath": rel, "error": err_msg})
+                            append_log(f"[{idx}/{len(candidates)}] FAIL: {rel} -> {err_msg}")
+                            with self._jobs_lock:
+                                transfer_state["failedFiles"] = failed[:200]
+                            continue
+
+                        uploaded_bytes += size
+                        rec = {"relPath": rel, "size": size, **({"sha256": sha} if sha else {})}
+                        transferred.append(rec)
+                        all_manifest_files.append(rec)
+                        f_speed = (size / (1024 * 1024)) / f_elapsed
+                        total_elapsed = max(0.05, time.monotonic() - t0_mono)
+                        avg_speed = round((uploaded_bytes / (1024 * 1024)) / total_elapsed, 2)
+                        append_log(
+                            f"[{idx}/{len(candidates)}] OK {size / (1024*1024):.1f} MB in {f_elapsed:.1f}s ({f_speed:.1f} MB/s): {rel}"
+                        )
+                        with self._jobs_lock:
+                            transfer_state["transferredFiles"] = transferred[:500]
+                            transfer_state["durationMs"] = int(total_elapsed * 1000)
+                            transfer_state["speedMBps"] = avg_speed
+                            transfer_state["progress"]["completedFiles"] = len(transferred)
+                            transfer_state["progress"]["transferredBytes"] = uploaded_bytes
+
+                    # Upload job.log and manifest.json
+                    meta_batch: List[str] = []
+                    tmp_manifest_dir = Path(tempfile.mkdtemp(prefix="theteam-nas-manifest-"))
+                    manifest_remote = f"{remote_dir}/manifest.json"
+                    try:
+                        if job_log_path is not None and job_log_path.is_file():
+                            log_remote = f"{remote_dir}/job.log"
+                            meta_batch.extend([
+                                f"put {self._sftp_quote(str(job_log_path))} {self._sftp_quote(log_remote + '.part')}",
+                                f"-rm {self._sftp_quote(log_remote)}",
+                                f"rename {self._sftp_quote(log_remote + '.part')} {self._sftp_quote(log_remote)}",
+                            ])
+                        manifest_obj = {
+                            "schemaVersion": 1,
+                            "archivedAt": utc_now_iso(),
+                            "sourceHostname": socket.gethostname(),
+                            "sourcePlatform": platform.system(),
+                            "remoteNasDir": remote_dir,
+                            "job": (
+                                {
+                                    "id": job_meta.get("id"),
+                                    "label": job_meta.get("label"),
+                                    "kind": job_meta.get("kind"),
+                                    "command": job_meta.get("command"),
+                                    "status": job_meta.get("status"),
+                                    "exitCode": job_meta.get("exitCode"),
+                                    "startedAt": job_meta.get("startedAt"),
+                                    "finishedAt": job_meta.get("finishedAt"),
+                                }
+                                if job_meta
+                                else None
+                            ),
+                            "totalBytes": total_planned_bytes,
+                            "fileCount": len(all_manifest_files),
+                            "skippedCount": len(skipped),
+                            "files": all_manifest_files,
+                        }
+                        manifest_local = tmp_manifest_dir / "manifest.json"
+                        manifest_local.write_text(json.dumps(manifest_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+                        meta_batch.extend([
+                            f"put {self._sftp_quote(str(manifest_local))} {self._sftp_quote(manifest_remote + '.part')}",
+                            f"-rm {self._sftp_quote(manifest_remote)}",
+                            f"rename {self._sftp_quote(manifest_remote + '.part')} {self._sftp_quote(manifest_remote)}",
+                        ])
+                        self._run_sftp_batch(nas_cfg, meta_batch, timeout=120.0, cancel_event=cancel_event, job_id=transfer_id)
+                    finally:
+                        shutil.rmtree(tmp_manifest_dir, ignore_errors=True)
+
+                    ok_final = len(failed) == 0
+                    summary_err = f"{len(failed)} 个文件上传失败：{failed[0]['relPath']} ({failed[0]['error']})" if failed else None
+                    append_log(
+                        f"[NAS DONE] 新传 {len(transferred)} 个，跳过 {len(skipped)} 个，失败 {len(failed)} 个，目标：{remote_dir}"
+                    )
+                    finalize(
+                        ok_final,
+                        "completed" if ok_final else "failed",
+                        0 if ok_final else 1,
+                        transferred,
+                        skipped,
+                        failed,
+                        uploaded_bytes,
+                        total_planned_bytes,
+                        manifest_path=manifest_remote,
+                        err_msg=summary_err,
+                    )
+                else:
+                    append_log(f"开始从 NAS 拉取：{remote_dir} -> {base_dir}")
+                    batch_dir = [f"get -r {self._sftp_quote(remote_dir)} {self._sftp_quote(str(base_dir))}"]
+                    code, out, err = self._run_sftp_batch(
+                        nas_cfg, batch_dir, timeout=14400.0, cancel_event=cancel_event, job_id=transfer_id
+                    )
+                    if cancel_event.is_set() or code == 137:
+                        append_log("NAS 拉取已被用户终止。")
+                        finalize(False, "killed", 137, [], [], [{"relPath": remote_dir, "error": "已取消"}], 0, 0, err_msg="已取消")
+                        return
+                    if code != 0:
+                        batch_file = [f"get {self._sftp_quote(remote_dir)} {self._sftp_quote(str(base_dir))}"]
+                        code, out, err = self._run_sftp_batch(
+                            nas_cfg, batch_file, timeout=14400.0, cancel_event=cancel_event, job_id=transfer_id
+                        )
+                    if cancel_event.is_set() or code == 137:
+                        append_log("NAS 拉取已被用户终止。")
+                        finalize(False, "killed", 137, [], [], [{"relPath": remote_dir, "error": "已取消"}], 0, 0, err_msg="已取消")
+                        return
+                    if code != 0:
+                        msg = " | ".join((err or out or f"sftp exit {code}").strip().splitlines()[-4:])
+                        append_log(f"NAS 拉取失败：{msg}")
+                        finalize(False, "failed", 1, [], [], [{"relPath": remote_dir, "error": msg}], 0, 0, err_msg=msg)
+                        return
+
+                    leaf_name = remote_dir.rsplit("/", 1)[-1]
+                    pulled_root = base_dir / leaf_name
+                    files_out: List[Dict[str, Any]] = []
+                    pulled_bytes = 0
+                    if pulled_root.is_file():
+                        sz = pulled_root.stat().st_size
+                        pulled_bytes = sz
+                        files_out.append({"relPath": leaf_name, "size": sz})
+                    elif pulled_root.is_dir():
+                        for fp in pulled_root.rglob("*"):
+                            if fp.is_file():
+                                sz = fp.stat().st_size
+                                pulled_bytes += sz
+                                files_out.append({"relPath": fp.relative_to(base_dir).as_posix(), "size": sz})
+                    append_log(f"[NAS DONE] 拉取完成：{len(files_out)} 个文件（{pulled_bytes / (1024*1024):.1f} MB）-> {base_dir}")
+                    finalize(True, "completed", 0, files_out, [], [], pulled_bytes, pulled_bytes)
+            except Exception as exc:
+                err_text = str(exc)
+                append_log(f"[NAS ERROR] {err_text}")
+                finalize(False, "failed", 1, [], [], [{"relPath": "*", "error": err_text}], 0, total_planned_bytes, err_msg=err_text)
+
+        threading.Thread(target=worker, daemon=True).start()
+        finished_in_time = done_event.wait(timeout=wait_seconds) if wait_seconds > 0 else done_event.is_set()
+        with self._jobs_lock:
+            snap = dict(transfer_state)
+            snap["progress"] = dict(transfer_state.get("progress") or {})
+        snap["background"] = not finished_in_time
+        snap["durationMs"] = max(1, int((time.monotonic() - t0_mono) * 1000))
+        return snap
+
 
 # ---- HTTP Server ----
 
@@ -2027,6 +2646,14 @@ def make_handler(state: ComputeAgentState):
                         self._send_json(
                             HTTPStatus.OK,
                             state.read_job_logs(job_id, offset=offset, limit=limit, auth=identity),
+                        )
+                        return
+                if path.startswith("/nas/transfers/"):
+                    parts = path.split("/")
+                    if len(parts) == 4 and parts[3]:
+                        self._send_json(
+                            HTTPStatus.OK,
+                            state.get_nas_transfer(urllib.parse.unquote(parts[3]), auth=identity),
                         )
                         return
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
@@ -2190,6 +2817,11 @@ def make_handler(state: ComputeAgentState):
                 if path == "/nas/pull":
                     nas_cfg = body.get("nas") if isinstance(body.get("nas"), dict) else {}
                     res = state.nas_pull(nas_cfg, body, auth=identity)
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+                if path == "/nas/transfers/start":
+                    nas_cfg = body.get("nas") if isinstance(body.get("nas"), dict) else {}
+                    res = state.start_nas_transfer(nas_cfg, body, auth=identity)
                     self._send_json(HTTPStatus.OK, res)
                     return
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})

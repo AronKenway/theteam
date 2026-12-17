@@ -47,8 +47,8 @@ const MAX_BOOKMARKED_TASKS = 120;
 export function stripMarkdownForPreview(raw: string, maxChars = 190): string {
   if (!raw) return '';
   let text = stripHandoffForDisplay(raw);
-  // Remove fenced ```ask-user blocks entirely and collapse other code fences to a compact marker
-  text = text.replace(/```ask-user[\s\S]*?```/gi, '');
+  // Remove fenced ```ask-user / ```connector-card blocks entirely and collapse other code fences
+  text = text.replace(/```(?:ask-user|connector-card)[\s\S]*?```/gi, '');
   text = text.replace(/```[a-zA-Z0-9_-]*\n([\s\S]*?)```/g, (_m, inner: string) => {
     const firstCodeLine = inner
       .split(/\r?\n/)

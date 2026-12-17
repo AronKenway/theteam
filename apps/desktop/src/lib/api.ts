@@ -23,6 +23,12 @@ import type {
   ComputeWatchNotifyMode,
   ComputeWatchRecord,
   ComputeWatchUpdatedEvent,
+  ConnectorCallResult,
+  ConnectorId,
+  ConnectorOAuthStartResult,
+  ConnectorStatusItem,
+  ConnectorTestResult,
+  ConnectorToolSummary,
   ConsumeResetCreditOutcome,
   ContextItem,
   ContextPack,
@@ -1407,6 +1413,77 @@ export const daemonApi = {
     apiFetch<LiteratureFetchResult>('/api/literature/fetch', {
       method: 'POST',
       body: JSON.stringify(input),
+    }),
+
+  // Official Connectors Hub (GitHub / Cloudflare)
+  listConnectors: (opts?: { probeCli?: boolean }) =>
+    apiFetch<{ connectors: ConnectorStatusItem[] }>(
+      `/api/connectors${opts?.probeCli ? '?probeCli=1' : ''}`,
+    ),
+  connectConnectorCli: (id: ConnectorId) =>
+    apiFetch<{
+      result: ConnectorTestResult;
+      connector?: ConnectorStatusItem;
+      connectors: ConnectorStatusItem[];
+    }>(`/api/connectors/${encodeURIComponent(id)}/connect-cli`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  connectConnectorToken: (id: ConnectorId, token: string) =>
+    apiFetch<{
+      result: ConnectorTestResult;
+      connector?: ConnectorStatusItem;
+      connectors: ConnectorStatusItem[];
+    }>(`/api/connectors/${encodeURIComponent(id)}/connect-token`, {
+      method: 'POST',
+      body: JSON.stringify({ token }),
+    }),
+  startConnectorOAuth: (id: ConnectorId) =>
+    apiFetch<ConnectorOAuthStartResult>(`/api/connectors/${encodeURIComponent(id)}/oauth/start`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  cancelConnectorOAuth: (id: ConnectorId) =>
+    apiFetch<{ ok: boolean }>(`/api/connectors/${encodeURIComponent(id)}/oauth/cancel`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  setConnectorEnabled: (id: ConnectorId, enabled: boolean) =>
+    apiFetch<{
+      ok: boolean;
+      connector?: ConnectorStatusItem;
+      connectors: ConnectorStatusItem[];
+    }>(`/api/connectors/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled }),
+    }),
+  testConnector: (id: ConnectorId) =>
+    apiFetch<{
+      result: ConnectorTestResult;
+      connector?: ConnectorStatusItem;
+      connectors: ConnectorStatusItem[];
+    }>(`/api/connectors/${encodeURIComponent(id)}/test`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  disconnectConnector: (id: ConnectorId) =>
+    apiFetch<{ ok: boolean; connectors: ConnectorStatusItem[] }>(
+      `/api/connectors/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+  listConnectorTools: (id: ConnectorId, opts?: { query?: string; refresh?: boolean }) => {
+    const qs = new URLSearchParams();
+    if (opts?.query) qs.set('query', opts.query);
+    if (opts?.refresh) qs.set('refresh', '1');
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiFetch<{ connectorId: ConnectorId; count: number; tools: ConnectorToolSummary[] }>(
+      `/api/connectors/${encodeURIComponent(id)}/tools${suffix}`,
+    );
+  },
+  callConnectorTool: (id: ConnectorId, toolName: string, args?: Record<string, unknown>) =>
+    apiFetch<ConnectorCallResult>(`/api/connectors/${encodeURIComponent(id)}/call`, {
+      method: 'POST',
+      body: JSON.stringify({ toolName, arguments: args ?? {} }),
     }),
 };
 

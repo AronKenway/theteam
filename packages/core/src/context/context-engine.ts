@@ -730,6 +730,10 @@ export class ContextEngine {
       parts.push(request.literaturePrompt.trim());
     }
 
+    if (request.connectorPrompt?.trim()) {
+      parts.push(request.connectorPrompt.trim());
+    }
+
     if (request.questionBridgePrompt?.trim()) {
       parts.push(request.questionBridgePrompt.trim());
     }

@@ -268,6 +268,8 @@ export interface RunRequest {
   peerBridgePrompt?: string;
   /** Sanitized academic literature API guidance (active engines & endpoints, never raw API keys). */
   literaturePrompt?: string;
+  /** Sanitized official connector capabilities & inline suggestion guidance (never contains raw tokens). */
+  connectorPrompt?: string;
   /** Local mid-turn interactive question HTTP bridge instructions for Gemini/Codex runs. */
   questionBridgePrompt?: string;
   /** Optional invisible runtime instructions injected into the model prompt without appearing in chat bubbles. */
@@ -1085,6 +1087,15 @@ export interface NasTransferFileRecord {
   sha256?: string;
 }
 
+export interface NasTransferProgress {
+  completedFiles: number;
+  skippedFiles: number;
+  totalFiles: number;
+  transferredBytes: number;
+  totalBytes: number;
+  currentFile?: string;
+}
+
 export interface NasTransferResult {
   ok: boolean;
   direction: 'push' | 'pull';
@@ -1093,11 +1104,22 @@ export interface NasTransferResult {
   remoteNasDir: string;
   localTargetDir?: string;
   transferredFiles: NasTransferFileRecord[];
+  /** Files skipped because identical filename & byte size already existed on NAS. */
+  skippedFiles?: NasTransferFileRecord[];
   failedFiles: Array<{ relPath: string; error: string }>;
   totalBytes: number;
   durationMs: number;
   speedMBps: number;
   manifestPath?: string;
+  /** True when a large transfer exceeded waitSeconds and continues running in background (zero time cap). */
+  background?: boolean;
+  /** First-class background job ID (`nas-...`) tracked in ComputeWatchdog & Compute Nodes panel. */
+  transferJobId?: string;
+  /** Live progress snapshot when background is true (or final progress summary). */
+  progress?: NasTransferProgress;
+  /** Automatically attached ComputeWatchdog watch ID when handed off to background. */
+  watchId?: string;
+  message?: string;
   error?: string;
 }
 
@@ -1120,6 +1142,12 @@ export interface NasPushInput {
   minFileSizeMb?: number;
   /** Optional member slug override */
   memberSlug?: string;
+  /** Max seconds to wait synchronously before handing off seamlessly to background transfer (default 55). */
+  waitSeconds?: number;
+  /** Skip files already present at the destination with identical byte size (default true). */
+  skipExisting?: boolean;
+  /** Optional prompt to wake AI after a background transfer completes. */
+  onCompletePrompt?: string;
 }
 
 export interface NasPullInput {
@@ -1129,6 +1157,10 @@ export interface NasPullInput {
   nodeId: string;
   /** Destination local directory (when nodeId === 'local') or relative subdir under workRoot (for remote node) */
   destDir?: string;
+  /** Max seconds to wait synchronously before handing off seamlessly to background transfer (default 55). */
+  waitSeconds?: number;
+  /** Optional prompt to wake AI after a background transfer completes. */
+  onCompletePrompt?: string;
 }
 
 // ---- Daily Work Digest & Research Lab Notebook (今日工作 & 科研实验记录本) ----
@@ -1718,4 +1750,68 @@ export interface LiteratureTestProviderStatus {
   ok: boolean;
   latencyMs: number;
   detail: string;
+}
+
+// ---- Official Connectors / Plugin Hub (GitHub, Cloudflare, etc.) ----
+
+export type ConnectorId = 'github' | 'cloudflare';
+export type ConnectorAuthMode = 'oauth2' | 'local-cli' | 'token';
+
+export interface ConnectorToolSummary {
+  name: string;
+  description?: string;
+  inputSchema?: Record<string, unknown>;
+}
+
+export interface ConnectorStatusItem {
+  id: ConnectorId;
+  name: string;
+  tagline: string;
+  description: string;
+  category: 'code' | 'cloud' | 'docs' | 'productivity';
+  mcpUrl: string;
+  docsUrl: string;
+  tokenCreateUrl: string;
+  tokenPlaceholder: string;
+  accentColor: string;
+  supportedAuthModes: ConnectorAuthMode[];
+  connected: boolean;
+  enabled: boolean;
+  authMode?: ConnectorAuthMode;
+  accountLabel?: string;
+  localCliAvailable?: boolean;
+  localCliAccount?: string;
+  oauthPending?: {
+    state: string;
+    authUrl: string;
+    startedAt: string;
+  } | null;
+  toolsCount?: number;
+  lastVerifiedAt?: string;
+  lastError?: string;
+  expiresAt?: string;
+}
+
+export interface ConnectorTestResult {
+  ok: boolean;
+  accountLabel?: string;
+  tools: ConnectorToolSummary[];
+  latencyMs: number;
+  error?: string;
+}
+
+export interface ConnectorOAuthStartResult {
+  ok: boolean;
+  state?: string;
+  authUrl?: string;
+  error?: string;
+}
+
+export interface ConnectorCallResult {
+  ok: boolean;
+  connectorId: ConnectorId;
+  toolName: string;
+  content: unknown;
+  isError?: boolean;
+  error?: string;
 }

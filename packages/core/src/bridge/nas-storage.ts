@@ -21,8 +21,40 @@ import type { ComputeManager } from './compute-manager.js';
 
 const execFileAsync = promisify(execFile);
 
-const ALLOWED_NAS_ROOTS = ['/_inbox', '/projects', '/_staging'] as const;
+export const ALLOWED_NAS_ROOTS = ['/_inbox', '/projects', '/_staging'] as const;
 const SKIP_DIRS = new Set(['.git', 'node_modules', '__pycache__', '.venv', 'venv', '.mypy_cache']);
+
+/**
+ * Parses OpenSSH `sftp ls -l` output into a map of filename/path -> byte size (files only, skips dirs).
+ */
+export function parseSftpLsSizes(rawOutput: string): Map<string, number> {
+  const sizes = new Map<string, number>();
+  for (const rawLine of rawOutput.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('sftp>') || line.startsWith('total ')) continue;
+    // Supports both POSIX (`-rw-r--r-- 1 1026 100 1234 ...`) and Windows OpenSSH (`-rw-****** ? 1026 100 1234 ...`)
+    const m = /^([-l])[rwxstST@*-]{9}\s+\S+\s+\S+\s+\S+\s+(\d+)\s+\S+\s+\S+\s+\S+\s+(.+)$/.exec(line);
+    if (!m) continue;
+    const size = Number.parseInt(m[2], 10);
+    const name = m[3].trim();
+    if (!Number.isFinite(size) || !name || name === '.' || name === '..' || name.endsWith('.part')) continue;
+    const leaf = name.split('/').pop() || name;
+    sizes.set(leaf, size);
+    if (name.startsWith('/')) {
+      sizes.set(name, size);
+    }
+  }
+  return sizes;
+}
+
+/**
+ * Computes a generous per-file SFTP timeout (>= 10 min, scaling with file size at a 256 KB/s safety floor)
+ * so single multi-GB simulation outputs never hit an arbitrary fixed cutoff.
+ */
+export function computePerFileSftpTimeoutMs(sizeBytes: number): number {
+  const safeBytes = Math.max(0, Number.isFinite(sizeBytes) ? sizeBytes : 0);
+  return Math.max(600_000, Math.ceil((safeBytes / (256 * 1024)) * 1000) + 300_000);
+}
 
 export function sanitizeNasSlug(raw: string | undefined, fallback = 'default', maxLen = 40): string {
   const clean = (raw ?? '')
@@ -180,6 +212,7 @@ export class NasStorageManager {
       '    * /_staging/ : temporary cross-machine handoff',
       `  - Default member folder: ${cfg.defaultMemberSlug || 'auto'}; large-file auto-archive threshold: ${cfg.largeFileThresholdMb} MB.`,
       '  - Tools: compute_nas_list (browse NAS directories), compute_nas_push (archive local/remote job outputs directly to NAS), compute_nas_pull (download datasets/results from NAS onto local or a compute node).',
+      '  - Large NAS transfers have NO 10-minute / 30-minute time limit and require NO approval card: pass ALL files in a single call! Small batches return inline within ~55s; multi-GB batches automatically hand off to the zero-token background watchdog with per-file incremental resume (already-uploaded files of identical size are skipped automatically). You may pass `onCompletePrompt` to auto-resume after a huge background transfer finishes.',
       '  - Never pull giant raw datasets into /workspace via compute_sync_pull; keep heavy files on NAS or compute node local SSD and pull only summaries/plots or pull directly to the target node.',
     ];
     return lines.join('\n');
@@ -229,6 +262,7 @@ export class NasStorageManager {
   private async runLocalSftpBatch(
     batchLines: string[],
     timeoutMs = 180_000,
+    cancelSignal?: AbortSignal,
   ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
     const nas = this.getRequiredNasPayload();
     const sftpBin = findLocalSftpBin();
@@ -301,6 +335,10 @@ export class NasStorageManager {
       args.push('-b', batchFile, `${nas.username}@${nas.host}`);
 
       return await new Promise<{ exitCode: number; stdout: string; stderr: string }>((resolve, reject) => {
+        if (cancelSignal?.aborted) {
+          resolve({ exitCode: 137, stdout: '', stderr: 'NAS transfer cancelled by user' });
+          return;
+        }
         const child = spawn(sftpBin, args, {
           env,
           stdio: ['ignore', 'pipe', 'pipe'],
@@ -308,9 +346,23 @@ export class NasStorageManager {
         });
         let stdout = '';
         let stderr = '';
+        let settled = false;
+        const onAbort = () => {
+          killProcessTree(child, 'nas:cancel-sftp');
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve({ exitCode: 137, stdout, stderr: `${stderr}\nNAS transfer cancelled by user`.trim() });
+          }
+        };
+        cancelSignal?.addEventListener('abort', onAbort, { once: true });
         const timer = setTimeout(() => {
-          killProcessTree(child);
-          reject(new Error(`SFTP 传输超时 (${Math.round(timeoutMs / 1000)}s)`));
+          killProcessTree(child, 'nas:sftp-timeout');
+          if (!settled) {
+            settled = true;
+            cancelSignal?.removeEventListener('abort', onAbort);
+            reject(new Error(`SFTP 传输超时 (${Math.round(timeoutMs / 1000)}s)`));
+          }
         }, timeoutMs);
 
         child.stdout?.on('data', (d: Buffer) => {
@@ -320,11 +372,17 @@ export class NasStorageManager {
           stderr += d.toString('utf8');
         });
         child.on('error', (err) => {
+          if (settled) return;
+          settled = true;
           clearTimeout(timer);
+          cancelSignal?.removeEventListener('abort', onAbort);
           reject(err);
         });
         child.on('close', (code) => {
+          if (settled) return;
+          settled = true;
           clearTimeout(timer);
+          cancelSignal?.removeEventListener('abort', onAbort);
           resolve({ exitCode: code ?? 1, stdout, stderr });
         });
       });
@@ -527,10 +585,42 @@ export class NasStorageManager {
     return sanitizeNasSlug(os.userInfo().username, 'user', 24);
   }
 
+  private async probeLocalRemoteDirSizes(
+    remoteDirs: string[],
+    cancelSignal?: AbortSignal,
+  ): Promise<Map<string, number>> {
+    const existing = new Map<string, number>();
+    const uniqueDirs = Array.from(new Set(remoteDirs.filter(Boolean))).slice(0, 80);
+    for (const dir of uniqueDirs) {
+      if (cancelSignal?.aborted) break;
+      try {
+        const { stdout } = await this.runLocalSftpBatch(
+          [`-ls -l ${sftpQuote(dir)}`],
+          30_000,
+          cancelSignal,
+        );
+        if (!stdout) continue;
+        const parsed = parseSftpLsSizes(stdout);
+        for (const [nameOrPath, sz] of parsed.entries()) {
+          if (nameOrPath.startsWith('/')) {
+            existing.set(nameOrPath, sz);
+          } else {
+            existing.set(`${dir.replace(/\/+$/, '')}/${nameOrPath}`, sz);
+          }
+        }
+      } catch {
+        // best-effort: new remote directories don't exist yet
+      }
+    }
+    return existing;
+  }
+
   async pushToNas(input: NasPushInput): Promise<NasTransferResult> {
     const nodeId = (input.nodeId || 'local').trim();
     const nas = this.getRequiredNasPayload();
     const memberSlug = this.resolveDefaultMemberSlug(input.memberSlug);
+    const waitSeconds = Math.max(0, Math.min(90, Number(input.waitSeconds ?? 55)));
+    const skipExisting = input.skipExisting !== false;
 
     if (nodeId !== 'local') {
       const node = this.store.getComputeNode(nodeId);
@@ -543,26 +633,32 @@ export class NasStorageManager {
             label: input.label || (input.jobId ? `job_${input.jobId.slice(0, 8)}` : 'sync'),
             nodeName: node.name,
           });
+      const nasBody = {
+        host: nas.host,
+        port: nas.port,
+        username: nas.username,
+        authMethod: nas.authMethod,
+        privateKeyPem: nas.privateKeyPem,
+        password: nas.password,
+      };
       try {
+        // v1.6.0+ async incremental transfer endpoint (zero 10-min cap + per-file resume + background job)
         const res = await this.compute.requestNode<Omit<NasTransferResult, 'nodeId' | 'nodeName'>>(
           nodeId,
           'POST',
-          '/nas/push',
+          '/nas/transfers/start',
           {
-            nas: {
-              host: nas.host,
-              port: nas.port,
-              username: nas.username,
-              authMethod: nas.authMethod,
-              privateKeyPem: nas.privateKeyPem,
-              password: nas.password,
-            },
+            direction: 'push',
+            nas: nasBody,
             remoteDir: remoteNasDir,
             jobId: input.jobId,
+            label: input.label,
             paths: input.paths,
             minFileSizeMb: input.minFileSizeMb ?? 0,
+            waitSeconds,
+            skipExisting,
           },
-          600_000,
+          Math.max(45_000, Math.round(waitSeconds * 1000) + 35_000),
         );
         return {
           ...res.data,
@@ -571,16 +667,85 @@ export class NasStorageManager {
         };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        if (/not found|HTTP 404/i.test(msg)) {
-          throw new Error(
-            `算力机「${node.name}」的 Agent 版本较旧，请先点击「一键热升级 Agent」升至 v1.4.0 后再直推 NAS。`,
-          );
+        if (!/not found|HTTP 404/i.test(msg)) {
+          throw err;
         }
-        throw err;
+        // Seamless fallback for pre-v1.6.0 agents: auto-chunk explicit paths into <=3 files per legacy POST /nas/push
+        const explicitPaths = Array.isArray(input.paths) ? input.paths.filter((p) => p && p.trim()) : [];
+        const chunks: Array<string[] | undefined> = [];
+        if (explicitPaths.length > 3) {
+          for (let i = 0; i < explicitPaths.length; i += 3) {
+            chunks.push(explicitPaths.slice(i, i + 3));
+          }
+        } else {
+          chunks.push(explicitPaths.length > 0 ? explicitPaths : undefined);
+        }
+
+        const mergedFiles: NasTransferFileRecord[] = [];
+        const mergedFailed: Array<{ relPath: string; error: string }> = [];
+        let mergedBytes = 0;
+        let mergedDurationMs = 0;
+        let lastManifestPath: string | undefined;
+        let lastError: string | undefined;
+
+        for (const chunk of chunks) {
+          try {
+            const legacy = await this.compute.requestNode<Omit<NasTransferResult, 'nodeId' | 'nodeName'>>(
+              nodeId,
+              'POST',
+              '/nas/push',
+              {
+                nas: nasBody,
+                remoteDir: remoteNasDir,
+                jobId: input.jobId,
+                paths: chunk,
+                minFileSizeMb: input.minFileSizeMb ?? 0,
+              },
+              600_000,
+            );
+            mergedFiles.push(...(legacy.data.transferredFiles ?? []));
+            mergedFailed.push(...(legacy.data.failedFiles ?? []));
+            mergedBytes += legacy.data.totalBytes ?? 0;
+            mergedDurationMs += legacy.data.durationMs ?? 0;
+            if (legacy.data.manifestPath) lastManifestPath = legacy.data.manifestPath;
+            if (!legacy.data.ok && legacy.data.error) lastError = legacy.data.error;
+          } catch (legacyErr) {
+            const lmsg = legacyErr instanceof Error ? legacyErr.message : String(legacyErr);
+            if (/not found|HTTP 404/i.test(lmsg)) {
+              throw new Error(
+                `算力机「${node.name}」的 Agent 版本较旧，请先点击「一键热升级 Agent」升至 v1.6.0 后再直推 NAS。`,
+              );
+            }
+            mergedFailed.push({ relPath: chunk ? chunk.join(', ') : '*', error: lmsg });
+            lastError = lmsg;
+          }
+        }
+        const avgSpeed =
+          mergedBytes > 0
+            ? Math.round(((mergedBytes / (1024 * 1024)) / Math.max(0.05, mergedDurationMs / 1000)) * 100) / 100
+            : 0;
+        return {
+          ok: mergedFailed.length === 0 && !lastError,
+          direction: 'push',
+          nodeId: node.id,
+          nodeName: node.name,
+          remoteNasDir,
+          transferredFiles: mergedFiles,
+          failedFiles: mergedFailed,
+          totalBytes: mergedBytes,
+          durationMs: Math.max(1, mergedDurationMs),
+          speedMBps: avgSpeed,
+          manifestPath: lastManifestPath,
+          ...(lastError ? { error: lastError } : {}),
+          message:
+            chunks.length > 1
+              ? `节点「${node.name}」为旧版 Agent，已自动拆分为 ${chunks.length} 批完成；建议点击「一键热升级 Agent」升至 v1.6.0 启用无上限后台托管与断点跳过。`
+              : undefined,
+        };
       }
     }
 
-    // Local PC -> NAS push
+    // Local PC -> NAS incremental background-capable push
     let baseDir = input.localDir?.trim() ? path.resolve(input.localDir.trim()) : '';
     let localJobMeta: { id: string; label: string; kind: string; command: string; status: string; exitCode?: number | null; startedAt: string; finishedAt?: string } | null = null;
     let localJobLogPath: string | null = null;
@@ -667,7 +832,7 @@ export class NasStorageManager {
       walkDir(baseDir);
     }
 
-    const capped = candidates.slice(0, 500);
+    const capped = candidates.slice(0, 5000);
     if (capped.length === 0 && !localJobLogPath) {
       return {
         ok: true,
@@ -676,6 +841,7 @@ export class NasStorageManager {
         nodeName: '本机设备',
         remoteNasDir,
         transferredFiles: [],
+        skippedFiles: [],
         failedFiles: [],
         totalBytes: 0,
         durationMs: 0,
@@ -684,140 +850,413 @@ export class NasStorageManager {
       };
     }
 
-    const mkdirLines: string[] = [];
-    const seenMkdir = new Set<string>();
-    const registerDir = (d: string) => {
-      for (const line of buildSftpMkdirLines(d)) {
-        if (!seenMkdir.has(line)) {
-          seenMkdir.add(line);
-          mkdirLines.push(line);
-        }
+    const transferJobId = `nas-${randomBytes(5).toString('hex')}`;
+    const cancelCtrl = new AbortController();
+    const labelText = input.label || localJobMeta?.label || remoteNasDir.split('/').filter(Boolean).pop() || 'local';
+    const { logPath } = this.compute.createManagedLocalJob(
+      {
+        id: transferJobId,
+        label: `NAS 归档 · ${labelText}`,
+        command: `[NAS push] ${capped.length} files -> ${remoteNasDir}`,
+        cwd: baseDir,
+      },
+      () => cancelCtrl.abort(),
+    );
+
+    const appendLog = (msg: string) => {
+      const t = new Date().toTimeString().slice(0, 8);
+      try {
+        fs.appendFileSync(logPath, `[${t}] ${msg}\n`, 'utf8');
+      } catch {
+        // ignore log write failure
       }
     };
 
-    registerDir(remoteNasDir);
-    const outputsRoot = `${remoteNasDir}/outputs`;
-    if (capped.length > 0) registerDir(outputsRoot);
+    const totalPlannedBytes =
+      capped.reduce((acc, c) => acc + c.size, 0) +
+      (localJobLogPath && fs.existsSync(localJobLogPath) ? fs.statSync(localJobLogPath).size : 0);
 
+    const t0 = Date.now();
     const transferredFiles: NasTransferFileRecord[] = [];
-    const putLines: string[] = [];
-    let totalBytes = 0;
+    const skippedFiles: NasTransferFileRecord[] = [];
+    const failedFiles: Array<{ relPath: string; error: string }> = [];
+    let uploadedBytes = 0;
+    let currentFile: string | undefined;
 
-    for (const item of capped) {
-      let sha256: string | undefined;
-      if (item.size <= 100 * 1024 * 1024) {
-        sha256 = await computeFileSha256(item.abs);
-      }
-      transferredFiles.push({ relPath: item.rel, size: item.size, ...(sha256 ? { sha256 } : {}) });
-      totalBytes += item.size;
-      const remoteFile = `${outputsRoot}/${item.rel}`;
-      registerDir(remoteFile.slice(0, remoteFile.lastIndexOf('/')));
-      const partFile = `${remoteFile}.part`;
-      putLines.push(`put ${sftpQuote(item.abs)} ${sftpQuote(partFile)}`);
-      putLines.push(`-rm ${sftpQuote(remoteFile)}`);
-      putLines.push(`rename ${sftpQuote(partFile)} ${sftpQuote(remoteFile)}`);
-    }
+    const runPushPromise = (async (): Promise<NasTransferResult> => {
+      try {
+        appendLog(
+          `开始本机 NAS 增量归档：${capped.length} 个文件（共 ${(totalPlannedBytes / (1024 * 1024)).toFixed(1)} MB）-> ${remoteNasDir}`,
+        );
+        const mkdirLines: string[] = [];
+        const seenMkdir = new Set<string>();
+        const remoteOutputDirs: string[] = [];
+        const registerDir = (d: string) => {
+          for (const line of buildSftpMkdirLines(d)) {
+            if (!seenMkdir.has(line)) {
+              seenMkdir.add(line);
+              mkdirLines.push(line);
+            }
+          }
+        };
 
-    if (localJobLogPath) {
-      totalBytes += fs.statSync(localJobLogPath).size;
-      const logRemote = `${remoteNasDir}/job.log`;
-      putLines.push(`put ${sftpQuote(localJobLogPath)} ${sftpQuote(`${logRemote}.part`)}`);
-      putLines.push(`-rm ${sftpQuote(logRemote)}`);
-      putLines.push(`rename ${sftpQuote(`${logRemote}.part`)} ${sftpQuote(logRemote)}`);
-    }
+        registerDir(remoteNasDir);
+        const outputsRoot = `${remoteNasDir}/outputs`;
+        if (capped.length > 0) registerDir(outputsRoot);
+        for (const item of capped) {
+          const rf = `${outputsRoot}/${item.rel}`;
+          const parentDir = rf.slice(0, rf.lastIndexOf('/'));
+          registerDir(parentDir);
+          remoteOutputDirs.push(parentDir);
+        }
 
-    const tmpManifestDir = fs.mkdtempSync(path.join(os.tmpdir(), 'theteam-nas-manifest-'));
-    try {
-      const manifestPath = `${remoteNasDir}/manifest.json`;
-      const manifestLocal = path.join(tmpManifestDir, 'manifest.json');
-      const manifest = {
-        schemaVersion: 1,
-        archivedAt: new Date().toISOString(),
-        sourceHostname: os.hostname(),
-        sourcePlatform: process.platform,
-        remoteNasDir,
-        job: localJobMeta,
-        totalBytes,
-        fileCount: transferredFiles.length,
-        files: transferredFiles,
-      };
-      fs.writeFileSync(manifestLocal, JSON.stringify(manifest, null, 2), 'utf8');
-      putLines.push(`put ${sftpQuote(manifestLocal)} ${sftpQuote(`${manifestPath}.part`)}`);
-      putLines.push(`-rm ${sftpQuote(manifestPath)}`);
-      putLines.push(`rename ${sftpQuote(`${manifestPath}.part`)} ${sftpQuote(manifestPath)}`);
+        if (mkdirLines.length > 0) {
+          const mkRes = await this.runLocalSftpBatch(mkdirLines, 60_000, cancelCtrl.signal);
+          if (cancelCtrl.signal.aborted || mkRes.exitCode === 137) {
+            appendLog('传输已被用户终止。');
+            this.compute.finishManagedLocalJob(transferJobId, 'killed', 137);
+            return {
+              ok: false,
+              direction: 'push',
+              nodeId: 'local',
+              nodeName: '本机设备',
+              remoteNasDir,
+              transferJobId,
+              transferredFiles,
+              skippedFiles,
+              failedFiles: [{ relPath: '*', error: '已取消' }],
+              totalBytes: totalPlannedBytes,
+              durationMs: Math.max(1, Date.now() - t0),
+              speedMBps: 0,
+              error: '已取消',
+            };
+          }
+          if (mkRes.exitCode !== 0) {
+            const msg = (mkRes.stderr || mkRes.stdout || `sftp mkdir exit ${mkRes.exitCode}`)
+              .trim()
+              .split(/\r?\n/)
+              .slice(-4)
+              .join(' | ');
+            appendLog(`创建远端目录失败：${msg}`);
+            this.compute.finishManagedLocalJob(transferJobId, 'failed', 1);
+            return {
+              ok: false,
+              direction: 'push',
+              nodeId: 'local',
+              nodeName: '本机设备',
+              remoteNasDir,
+              transferJobId,
+              transferredFiles: [],
+              skippedFiles: [],
+              failedFiles: [{ relPath: '*', error: msg }],
+              totalBytes: 0,
+              durationMs: Math.max(1, Date.now() - t0),
+              speedMBps: 0,
+              error: msg,
+            };
+          }
+        }
 
-      const t0 = Date.now();
-      const { exitCode, stdout, stderr } = await this.runLocalSftpBatch(
-        [...mkdirLines, ...putLines],
-        600_000,
-      );
-      const durationMs = Math.max(1, Date.now() - t0);
-      if (exitCode !== 0) {
-        const msg = (stderr || stdout || `sftp exit ${exitCode}`).trim().split(/\r?\n/).slice(-4).join(' | ');
+        const existingSizes =
+          skipExisting && remoteOutputDirs.length > 0
+            ? await this.probeLocalRemoteDirSizes(remoteOutputDirs, cancelCtrl.signal)
+            : new Map<string, number>();
+        if (existingSizes.size > 0) {
+          appendLog(`增量检查：目标目录已存在 ${existingSizes.size} 个文件，大小一致将自动跳过。`);
+        }
+
+        const allManifestFiles: NasTransferFileRecord[] = [];
+        for (let i = 0; i < capped.length; i++) {
+          if (cancelCtrl.signal.aborted) {
+            appendLog('传输已被用户终止。');
+            this.compute.finishManagedLocalJob(transferJobId, 'killed', 137);
+            return {
+              ok: false,
+              direction: 'push',
+              nodeId: 'local',
+              nodeName: '本机设备',
+              remoteNasDir,
+              transferJobId,
+              transferredFiles: transferredFiles.slice(0, 500),
+              skippedFiles: skippedFiles.slice(0, 500),
+              failedFiles: [...failedFiles, { relPath: '*', error: '已取消' }],
+              totalBytes: totalPlannedBytes,
+              durationMs: Math.max(1, Date.now() - t0),
+              speedMBps: 0,
+              error: '已取消',
+            };
+          }
+
+          const item = capped[i];
+          currentFile = item.rel;
+          const remoteFile = `${outputsRoot}/${item.rel}`;
+
+          if (skipExisting && existingSizes.get(remoteFile) === item.size) {
+            const rec: NasTransferFileRecord = { relPath: item.rel, size: item.size };
+            skippedFiles.push(rec);
+            allManifestFiles.push(rec);
+            appendLog(`[${i + 1}/${capped.length}] SKIP (已存在同名同大小 ${(item.size / (1024 * 1024)).toFixed(1)} MB): ${item.rel}`);
+            continue;
+          }
+
+          let sha256: string | undefined;
+          if (item.size <= 100 * 1024 * 1024) {
+            sha256 = await computeFileSha256(item.abs);
+          }
+          const partFile = `${remoteFile}.part`;
+          const ft0 = Date.now();
+          try {
+            const putRes = await this.runLocalSftpBatch(
+              [
+                `put ${sftpQuote(item.abs)} ${sftpQuote(partFile)}`,
+                `-rm ${sftpQuote(remoteFile)}`,
+                `rename ${sftpQuote(partFile)} ${sftpQuote(remoteFile)}`,
+              ],
+              computePerFileSftpTimeoutMs(item.size),
+              cancelCtrl.signal,
+            );
+            if (cancelCtrl.signal.aborted || putRes.exitCode === 137) {
+              appendLog(`[${i + 1}/${capped.length}] CANCELLED: ${item.rel}`);
+              this.compute.finishManagedLocalJob(transferJobId, 'killed', 137);
+              return {
+                ok: false,
+                direction: 'push',
+                nodeId: 'local',
+                nodeName: '本机设备',
+                remoteNasDir,
+                transferJobId,
+                transferredFiles: transferredFiles.slice(0, 500),
+                skippedFiles: skippedFiles.slice(0, 500),
+                failedFiles: [...failedFiles, { relPath: item.rel, error: '已取消' }],
+                totalBytes: totalPlannedBytes,
+                durationMs: Math.max(1, Date.now() - t0),
+                speedMBps: 0,
+                error: '已取消',
+              };
+            }
+            if (putRes.exitCode !== 0) {
+              const msg = (putRes.stderr || putRes.stdout || `sftp exit ${putRes.exitCode}`)
+                .trim()
+                .split(/\r?\n/)
+                .slice(-3)
+                .join(' | ');
+              failedFiles.push({ relPath: item.rel, error: msg });
+              appendLog(`[${i + 1}/${capped.length}] FAIL: ${item.rel} -> ${msg}`);
+              continue;
+            }
+          } catch (fErr) {
+            const msg = fErr instanceof Error ? fErr.message : String(fErr);
+            failedFiles.push({ relPath: item.rel, error: msg });
+            appendLog(`[${i + 1}/${capped.length}] FAIL: ${item.rel} -> ${msg}`);
+            continue;
+          }
+
+          uploadedBytes += item.size;
+          const rec: NasTransferFileRecord = { relPath: item.rel, size: item.size, ...(sha256 ? { sha256 } : {}) };
+          transferredFiles.push(rec);
+          allManifestFiles.push(rec);
+          const fSec = Math.max(0.05, (Date.now() - ft0) / 1000);
+          const fSpeed = (item.size / (1024 * 1024)) / fSec;
+          appendLog(
+            `[${i + 1}/${capped.length}] OK ${(item.size / (1024 * 1024)).toFixed(1)} MB in ${fSec.toFixed(1)}s (${fSpeed.toFixed(1)} MB/s): ${item.rel}`,
+          );
+        }
+
+        const metaLines: string[] = [];
+        const tmpManifestDir = fs.mkdtempSync(path.join(os.tmpdir(), 'theteam-nas-manifest-'));
+        const manifestPath = `${remoteNasDir}/manifest.json`;
+        try {
+          if (localJobLogPath && fs.existsSync(localJobLogPath)) {
+            const logRemote = `${remoteNasDir}/job.log`;
+            metaLines.push(`put ${sftpQuote(localJobLogPath)} ${sftpQuote(`${logRemote}.part`)}`);
+            metaLines.push(`-rm ${sftpQuote(logRemote)}`);
+            metaLines.push(`rename ${sftpQuote(`${logRemote}.part`)} ${sftpQuote(logRemote)}`);
+          }
+          const manifestLocal = path.join(tmpManifestDir, 'manifest.json');
+          const manifest = {
+            schemaVersion: 1,
+            archivedAt: new Date().toISOString(),
+            sourceHostname: os.hostname(),
+            sourcePlatform: process.platform,
+            remoteNasDir,
+            job: localJobMeta,
+            totalBytes: totalPlannedBytes,
+            fileCount: allManifestFiles.length,
+            skippedCount: skippedFiles.length,
+            files: allManifestFiles,
+          };
+          fs.writeFileSync(manifestLocal, JSON.stringify(manifest, null, 2), 'utf8');
+          metaLines.push(`put ${sftpQuote(manifestLocal)} ${sftpQuote(`${manifestPath}.part`)}`);
+          metaLines.push(`-rm ${sftpQuote(manifestPath)}`);
+          metaLines.push(`rename ${sftpQuote(`${manifestPath}.part`)} ${sftpQuote(manifestPath)}`);
+          await this.runLocalSftpBatch(metaLines, 120_000, cancelCtrl.signal);
+        } finally {
+          try {
+            fs.rmSync(tmpManifestDir, { recursive: true, force: true });
+          } catch {
+            // ignore
+          }
+        }
+
+        const durationMs = Math.max(1, Date.now() - t0);
+        const speedMBps =
+          uploadedBytes > 0
+            ? Math.round(((uploadedBytes / (1024 * 1024)) / Math.max(0.05, durationMs / 1000)) * 100) / 100
+            : 0;
+        const okFinal = failedFiles.length === 0;
+        const errSummary = failedFiles.length > 0 ? `${failedFiles.length} 个文件上传失败：${failedFiles[0].relPath} (${failedFiles[0].error})` : undefined;
+        appendLog(
+          `[NAS DONE] 新传 ${transferredFiles.length} 个，跳过 ${skippedFiles.length} 个，失败 ${failedFiles.length} 个，目标：${remoteNasDir}`,
+        );
+        this.compute.finishManagedLocalJob(transferJobId, okFinal ? 'completed' : 'failed', okFinal ? 0 : 1);
+        return {
+          ok: okFinal,
+          direction: 'push',
+          nodeId: 'local',
+          nodeName: '本机设备',
+          remoteNasDir,
+          transferJobId,
+          background: false,
+          transferredFiles: transferredFiles.slice(0, 500),
+          skippedFiles: skippedFiles.slice(0, 500),
+          failedFiles: failedFiles.slice(0, 200),
+          totalBytes: totalPlannedBytes,
+          durationMs,
+          speedMBps,
+          manifestPath,
+          progress: {
+            completedFiles: transferredFiles.length,
+            skippedFiles: skippedFiles.length,
+            totalFiles: capped.length,
+            transferredBytes: uploadedBytes,
+            totalBytes: totalPlannedBytes,
+          },
+          ...(errSummary ? { error: errSummary } : {}),
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        appendLog(`[NAS ERROR] ${msg}`);
+        this.compute.finishManagedLocalJob(transferJobId, 'failed', 1);
         return {
           ok: false,
           direction: 'push',
           nodeId: 'local',
           nodeName: '本机设备',
           remoteNasDir,
-          transferredFiles: [],
-          failedFiles: [{ relPath: '*', error: msg }],
-          totalBytes: 0,
-          durationMs,
+          transferJobId,
+          transferredFiles: transferredFiles.slice(0, 500),
+          skippedFiles: skippedFiles.slice(0, 500),
+          failedFiles: [...failedFiles, { relPath: '*', error: msg }],
+          totalBytes: totalPlannedBytes,
+          durationMs: Math.max(1, Date.now() - t0),
           speedMBps: 0,
           error: msg,
         };
       }
+    })();
 
-      const speedMBps = Math.round(((totalBytes / (1024 * 1024)) / Math.max(0.05, durationMs / 1000)) * 100) / 100;
+    // Prevent unhandled rejection if caller already returned in background mode
+    runPushPromise.catch(() => {});
+
+    if (waitSeconds <= 0) {
       return {
         ok: true,
         direction: 'push',
         nodeId: 'local',
         nodeName: '本机设备',
         remoteNasDir,
-        transferredFiles,
+        transferJobId,
+        background: true,
+        transferredFiles: [],
+        skippedFiles: [],
         failedFiles: [],
-        totalBytes,
-        durationMs,
-        speedMBps,
-        manifestPath,
+        totalBytes: totalPlannedBytes,
+        durationMs: Math.max(1, Date.now() - t0),
+        speedMBps: 0,
+        progress: {
+          completedFiles: 0,
+          skippedFiles: 0,
+          totalFiles: capped.length,
+          transferredBytes: 0,
+          totalBytes: totalPlannedBytes,
+          currentFile,
+        },
       };
-    } finally {
-      try {
-        fs.rmSync(tmpManifestDir, { recursive: true, force: true });
-      } catch {
-        // ignore
-      }
     }
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const raced = await Promise.race([
+      runPushPromise.then((res) => ({ done: true as const, res })),
+      new Promise<{ done: false }>((resolve) => {
+        timer = setTimeout(() => resolve({ done: false }), Math.round(waitSeconds * 1000));
+        timer.unref?.();
+      }),
+    ]);
+    if (timer) clearTimeout(timer);
+    if (raced.done) {
+      return raced.res;
+    }
+
+    const elapsedMs = Math.max(1, Date.now() - t0);
+    const curSpeed =
+      uploadedBytes > 0
+        ? Math.round(((uploadedBytes / (1024 * 1024)) / Math.max(0.05, elapsedMs / 1000)) * 100) / 100
+        : 0;
+    return {
+      ok: true,
+      direction: 'push',
+      nodeId: 'local',
+      nodeName: '本机设备',
+      remoteNasDir,
+      transferJobId,
+      background: true,
+      transferredFiles: transferredFiles.slice(0, 500),
+      skippedFiles: skippedFiles.slice(0, 500),
+      failedFiles: failedFiles.slice(0, 200),
+      totalBytes: totalPlannedBytes,
+      durationMs: elapsedMs,
+      speedMBps: curSpeed,
+      progress: {
+        completedFiles: transferredFiles.length,
+        skippedFiles: skippedFiles.length,
+        totalFiles: capped.length,
+        transferredBytes: uploadedBytes,
+        totalBytes: totalPlannedBytes,
+        currentFile,
+      },
+    };
   }
 
   async pullFromNas(input: NasPullInput): Promise<NasTransferResult> {
     const safeRemote = normalizeNasPath(input.remotePath, false);
     const nodeId = (input.nodeId || 'local').trim();
     const nas = this.getRequiredNasPayload();
+    const waitSeconds = Math.max(0, Math.min(90, Number(input.waitSeconds ?? 55)));
 
     if (nodeId !== 'local') {
       const node = this.store.getComputeNode(nodeId);
       if (!node) throw new Error('算力节点不存在');
+      const nasBody = {
+        host: nas.host,
+        port: nas.port,
+        username: nas.username,
+        authMethod: nas.authMethod,
+        privateKeyPem: nas.privateKeyPem,
+        password: nas.password,
+      };
       try {
         const res = await this.compute.requestNode<Omit<NasTransferResult, 'nodeId' | 'nodeName'>>(
           nodeId,
           'POST',
-          '/nas/pull',
+          '/nas/transfers/start',
           {
-            nas: {
-              host: nas.host,
-              port: nas.port,
-              username: nas.username,
-              authMethod: nas.authMethod,
-              privateKeyPem: nas.privateKeyPem,
-              password: nas.password,
-            },
+            direction: 'pull',
+            nas: nasBody,
             remotePath: safeRemote,
             destSubdir: input.destDir?.trim() || 'datasets/from-nas',
+            waitSeconds,
           },
-          600_000,
+          Math.max(45_000, Math.round(waitSeconds * 1000) + 35_000),
         );
         return {
           ...res.data,
@@ -826,74 +1265,236 @@ export class NasStorageManager {
         };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        if (/not found|HTTP 404/i.test(msg)) {
-          throw new Error(
-            `算力机「${node.name}」的 Agent 版本较旧，请先点击「一键热升级 Agent」升至 v1.4.0 后再从 NAS 拉取。`,
-          );
+        if (!/not found|HTTP 404/i.test(msg)) {
+          throw err;
         }
-        throw err;
+        try {
+          const legacy = await this.compute.requestNode<Omit<NasTransferResult, 'nodeId' | 'nodeName'>>(
+            nodeId,
+            'POST',
+            '/nas/pull',
+            {
+              nas: nasBody,
+              remotePath: safeRemote,
+              destSubdir: input.destDir?.trim() || 'datasets/from-nas',
+            },
+            600_000,
+          );
+          return {
+            ...legacy.data,
+            nodeId: node.id,
+            nodeName: node.name,
+          };
+        } catch (legacyErr) {
+          const lmsg = legacyErr instanceof Error ? legacyErr.message : String(legacyErr);
+          if (/not found|HTTP 404/i.test(lmsg)) {
+            throw new Error(
+              `算力机「${node.name}」的 Agent 版本较旧，请先点击「一键热升级 Agent」升至 v1.6.0 后再从 NAS 拉取。`,
+            );
+          }
+          throw legacyErr;
+        }
       }
     }
 
-    // Local PC pull from NAS
+    // Local PC background-capable pull from NAS
     const destDir = input.destDir?.trim()
       ? path.resolve(input.destDir.trim())
       : path.join(os.homedir(), 'Downloads', 'TheTeam-NAS');
     fs.mkdirSync(destDir, { recursive: true });
 
-    const t0 = Date.now();
-    let res = await this.runLocalSftpBatch(
-      [`get -r ${sftpQuote(safeRemote)} ${sftpQuote(destDir)}`],
-      600_000,
+    const transferJobId = `nas-${randomBytes(5).toString('hex')}`;
+    const cancelCtrl = new AbortController();
+    const leaf = safeRemote.split('/').filter(Boolean).pop() || 'data';
+    const { logPath } = this.compute.createManagedLocalJob(
+      {
+        id: transferJobId,
+        label: `NAS 拉取 · ${leaf}`,
+        command: `[NAS pull] ${safeRemote} -> ${destDir}`,
+        cwd: destDir,
+      },
+      () => cancelCtrl.abort(),
     );
-    if (res.exitCode !== 0) {
-      res = await this.runLocalSftpBatch(
-        [`get ${sftpQuote(safeRemote)} ${sftpQuote(destDir)}`],
-        600_000,
-      );
-    }
-    const durationMs = Math.max(1, Date.now() - t0);
-    if (res.exitCode !== 0) {
-      const msg = (res.stderr || res.stdout || `sftp exit ${res.exitCode}`).trim().split(/\r?\n/).slice(-4).join(' | ');
+
+    const appendLog = (msg: string) => {
+      const t = new Date().toTimeString().slice(0, 8);
+      try {
+        fs.appendFileSync(logPath, `[${t}] ${msg}\n`, 'utf8');
+      } catch {
+        // ignore
+      }
+    };
+
+    const t0 = Date.now();
+    const runPullPromise = (async (): Promise<NasTransferResult> => {
+      try {
+        appendLog(`开始从 NAS 拉取：${safeRemote} -> ${destDir}`);
+        let res = await this.runLocalSftpBatch(
+          [`get -r ${sftpQuote(safeRemote)} ${sftpQuote(destDir)}`],
+          14_400_000,
+          cancelCtrl.signal,
+        );
+        if (cancelCtrl.signal.aborted || res.exitCode === 137) {
+          appendLog('NAS 拉取已被用户终止。');
+          this.compute.finishManagedLocalJob(transferJobId, 'killed', 137);
+          return {
+            ok: false,
+            direction: 'pull',
+            nodeId: 'local',
+            nodeName: '本机设备',
+            remoteNasDir: safeRemote,
+            localTargetDir: destDir,
+            transferJobId,
+            transferredFiles: [],
+            failedFiles: [{ relPath: safeRemote, error: '已取消' }],
+            totalBytes: 0,
+            durationMs: Math.max(1, Date.now() - t0),
+            speedMBps: 0,
+            error: '已取消',
+          };
+        }
+        if (res.exitCode !== 0) {
+          res = await this.runLocalSftpBatch(
+            [`get ${sftpQuote(safeRemote)} ${sftpQuote(destDir)}`],
+            14_400_000,
+            cancelCtrl.signal,
+          );
+        }
+        if (cancelCtrl.signal.aborted || res.exitCode === 137) {
+          appendLog('NAS 拉取已被用户终止。');
+          this.compute.finishManagedLocalJob(transferJobId, 'killed', 137);
+          return {
+            ok: false,
+            direction: 'pull',
+            nodeId: 'local',
+            nodeName: '本机设备',
+            remoteNasDir: safeRemote,
+            localTargetDir: destDir,
+            transferJobId,
+            transferredFiles: [],
+            failedFiles: [{ relPath: safeRemote, error: '已取消' }],
+            totalBytes: 0,
+            durationMs: Math.max(1, Date.now() - t0),
+            speedMBps: 0,
+            error: '已取消',
+          };
+        }
+        const durationMs = Math.max(1, Date.now() - t0);
+        if (res.exitCode !== 0) {
+          const msg = (res.stderr || res.stdout || `sftp exit ${res.exitCode}`).trim().split(/\r?\n/).slice(-4).join(' | ');
+          appendLog(`NAS 拉取失败：${msg}`);
+          this.compute.finishManagedLocalJob(transferJobId, 'failed', 1);
+          return {
+            ok: false,
+            direction: 'pull',
+            nodeId: 'local',
+            nodeName: '本机设备',
+            remoteNasDir: safeRemote,
+            localTargetDir: destDir,
+            transferJobId,
+            transferredFiles: [],
+            failedFiles: [{ relPath: safeRemote, error: msg }],
+            totalBytes: 0,
+            durationMs,
+            speedMBps: 0,
+            error: msg,
+          };
+        }
+
+        const pulledRoot = path.join(destDir, leaf);
+        const transferredFiles: NasTransferFileRecord[] = [];
+        let totalBytes = 0;
+
+        const scanPulled = (p: string) => {
+          if (!fs.existsSync(p)) return;
+          const st = fs.statSync(p);
+          if (st.isFile()) {
+            totalBytes += st.size;
+            transferredFiles.push({
+              relPath: path.relative(destDir, p).replace(/\\/g, '/'),
+              size: st.size,
+            });
+          } else if (st.isDirectory()) {
+            for (const ent of fs.readdirSync(p, { withFileTypes: true })) {
+              scanPulled(path.join(p, ent.name));
+            }
+          }
+        };
+        scanPulled(pulledRoot);
+
+        const speedMBps = Math.round(((totalBytes / (1024 * 1024)) / Math.max(0.05, durationMs / 1000)) * 100) / 100;
+        appendLog(`[NAS DONE] 拉取完成：${transferredFiles.length} 个文件（${(totalBytes / (1024 * 1024)).toFixed(1)} MB，${speedMBps} MB/s）-> ${destDir}`);
+        this.compute.finishManagedLocalJob(transferJobId, 'completed', 0);
+        return {
+          ok: true,
+          direction: 'pull',
+          nodeId: 'local',
+          nodeName: '本机设备',
+          remoteNasDir: safeRemote,
+          localTargetDir: destDir,
+          transferJobId,
+          background: false,
+          transferredFiles: transferredFiles.slice(0, 500),
+          failedFiles: [],
+          totalBytes,
+          durationMs,
+          speedMBps,
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        appendLog(`[NAS ERROR] ${msg}`);
+        this.compute.finishManagedLocalJob(transferJobId, 'failed', 1);
+        return {
+          ok: false,
+          direction: 'pull',
+          nodeId: 'local',
+          nodeName: '本机设备',
+          remoteNasDir: safeRemote,
+          localTargetDir: destDir,
+          transferJobId,
+          transferredFiles: [],
+          failedFiles: [{ relPath: safeRemote, error: msg }],
+          totalBytes: 0,
+          durationMs: Math.max(1, Date.now() - t0),
+          speedMBps: 0,
+          error: msg,
+        };
+      }
+    })();
+
+    runPullPromise.catch(() => {});
+
+    if (waitSeconds <= 0) {
       return {
-        ok: false,
+        ok: true,
         direction: 'pull',
         nodeId: 'local',
         nodeName: '本机设备',
         remoteNasDir: safeRemote,
         localTargetDir: destDir,
+        transferJobId,
+        background: true,
         transferredFiles: [],
-        failedFiles: [{ relPath: safeRemote, error: msg }],
+        failedFiles: [],
         totalBytes: 0,
-        durationMs,
+        durationMs: Math.max(1, Date.now() - t0),
         speedMBps: 0,
-        error: msg,
       };
     }
 
-    const leaf = safeRemote.split('/').filter(Boolean).pop() || '';
-    const pulledRoot = path.join(destDir, leaf);
-    const transferredFiles: NasTransferFileRecord[] = [];
-    let totalBytes = 0;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const raced = await Promise.race([
+      runPullPromise.then((res) => ({ done: true as const, res })),
+      new Promise<{ done: false }>((resolve) => {
+        timer = setTimeout(() => resolve({ done: false }), Math.round(waitSeconds * 1000));
+        timer.unref?.();
+      }),
+    ]);
+    if (timer) clearTimeout(timer);
+    if (raced.done) {
+      return raced.res;
+    }
 
-    const scanPulled = (p: string) => {
-      if (!fs.existsSync(p)) return;
-      const st = fs.statSync(p);
-      if (st.isFile()) {
-        totalBytes += st.size;
-        transferredFiles.push({
-          relPath: path.relative(destDir, p).replace(/\\/g, '/'),
-          size: st.size,
-        });
-      } else if (st.isDirectory()) {
-        for (const ent of fs.readdirSync(p, { withFileTypes: true })) {
-          scanPulled(path.join(p, ent.name));
-        }
-      }
-    };
-    scanPulled(pulledRoot);
-
-    const speedMBps = Math.round(((totalBytes / (1024 * 1024)) / Math.max(0.05, durationMs / 1000)) * 100) / 100;
     return {
       ok: true,
       direction: 'pull',
@@ -901,11 +1502,13 @@ export class NasStorageManager {
       nodeName: '本机设备',
       remoteNasDir: safeRemote,
       localTargetDir: destDir,
-      transferredFiles: transferredFiles.slice(0, 500),
+      transferJobId,
+      background: true,
+      transferredFiles: [],
       failedFiles: [],
-      totalBytes,
-      durationMs,
-      speedMBps,
+      totalBytes: 0,
+      durationMs: Math.max(1, Date.now() - t0),
+      speedMBps: 0,
     };
   }
 }

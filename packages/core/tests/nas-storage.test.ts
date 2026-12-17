@@ -8,9 +8,11 @@ import { startComputeClientServer } from '../src/bridge/compute-client-server.js
 import { ComputeWatchdog } from '../src/bridge/compute-watchdog.js';
 import {
   buildNasArchiveDir,
+  computePerFileSftpTimeoutMs,
   NasStorageManager,
   normalizeNasPath,
   parseSftpLsLongOutput,
+  parseSftpLsSizes,
   sanitizeNasSlug,
 } from '../src/bridge/nas-storage.js';
 import { HarnessStore } from '../src/storage/workspace-store.js';
@@ -244,5 +246,186 @@ describe('NAS Shared Transfer & Archive Storage Hub (SFTP datatransfer)', () => 
     } finally {
       await handle.close();
     }
+  });
+
+  it('parses POSIX & Windows sftp ls -l sizes (skipping dirs and .part files) and scales per-file timeouts beyond 10 min', () => {
+    const sample = [
+      'sftp> ls -l "/projects/demo/outputs"',
+      'drwxr-xr-x    2 1026     100          4096 Dec 17 09:00 subdir',
+      '-rw-rw-r--    1 1026     100    1073741824 Dec 17 09:10 big_case.mat',
+      '-rw-******    ? 1026     100          2048 Dec 17 09:12 /projects/demo/outputs/summary.csv',
+      '-rw-******    ? 1026     100        512000 Dec 17 09:13 /projects/demo/outputs/incomplete.mat.part',
+    ].join('\n');
+
+    const sizes = parseSftpLsSizes(sample);
+    expect(sizes.get('big_case.mat')).toBe(1073741824);
+    expect(sizes.get('summary.csv')).toBe(2048);
+    expect(sizes.get('/projects/demo/outputs/summary.csv')).toBe(2048);
+    expect(sizes.has('subdir')).toBe(false);
+    expect(sizes.has('incomplete.mat.part')).toBe(false);
+
+    // Small file gets >= 10 minutes floor; 10 GB single file scales to > 11 hours
+    expect(computePerFileSftpTimeoutMs(1024)).toBe(600_000);
+    expect(computePerFileSftpTimeoutMs(10 * 1024 * 1024 * 1024)).toBeGreaterThan(10 * 3600 * 1000);
+  });
+
+  it('uses v1.6.0 /nas/transfers/start for unlimited remote background transfer and auto-chunks legacy 404 agents', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'theteam-nas-async-'));
+    tempDirs.push(dataDir);
+    const store = new HarnessStore(dataDir);
+    const node = store.saveComputeNode({
+      name: '实验室算力机',
+      connectionMode: 'direct',
+      host: '10.101.8.88',
+      agentPort: 47921,
+      workRoot: 'C:\\TheTeamCompute',
+      authToken: 'test-tok',
+    });
+
+    // 1. Upgraded v1.6.0 agent returns background handoff snapshot
+    const mockComputeV16 = {
+      requestNode: vi.fn(async (_nodeId: string, _method: string, route: string, body: Record<string, unknown>) => {
+        expect(route).toBe('/nas/transfers/start');
+        expect(body.direction).toBe('push');
+        expect(body.skipExisting).toBe(true);
+        expect(body.waitSeconds).toBe(55);
+        return {
+          status: 200,
+          data: {
+            ok: true,
+            direction: 'push',
+            remoteNasDir: String(body.remoteDir),
+            background: true,
+            transferJobId: 'nas-abc1234567',
+            transferredFiles: [{ relPath: 'a.mat', size: 1024 }],
+            skippedFiles: [{ relPath: 'b.mat', size: 2048 }],
+            failedFiles: [],
+            totalBytes: 50_000_000_000,
+            durationMs: 55_010,
+            speedMBps: 28.4,
+            progress: {
+              completedFiles: 1,
+              skippedFiles: 1,
+              totalFiles: 10,
+              transferredBytes: 1024,
+              totalBytes: 50_000_000_000,
+              currentFile: 'c.mat',
+            },
+          },
+        };
+      }),
+    } as unknown as ComputeManager;
+
+    const nasV16 = new NasStorageManager(store, mockComputeV16);
+    nasV16.saveConfig({
+      enabled: true,
+      host: '10.101.8.6',
+      port: 2222,
+      username: 'datatransfer',
+      authMethod: 'password',
+      password: 'demo-password',
+    });
+
+    const bgRes = await nasV16.pushToNas({
+      nodeId: node.id,
+      jobId: 'job-999',
+      remoteDir: '/projects/demo/aron/run_big',
+      paths: ['a.mat', 'b.mat', 'c.mat'],
+    });
+    expect(bgRes.ok).toBe(true);
+    expect(bgRes.background).toBe(true);
+    expect(bgRes.transferJobId).toBe('nas-abc1234567');
+    expect(bgRes.skippedFiles).toHaveLength(1);
+    expect(bgRes.progress?.totalFiles).toBe(10);
+
+    // 2. Legacy agent returns 404 on /nas/transfers/start -> automatically chunks 7 files into 3 + 3 + 1 legacy calls
+    const legacyBatches: string[][] = [];
+    const mockComputeLegacy = {
+      requestNode: vi.fn(async (_nodeId: string, _method: string, route: string, body: Record<string, unknown>) => {
+        if (route === '/nas/transfers/start') {
+          throw new Error('HTTP 404: Not found');
+        }
+        expect(route).toBe('/nas/push');
+        const paths = (body.paths as string[]) ?? [];
+        legacyBatches.push(paths);
+        return {
+          status: 200,
+          data: {
+            ok: true,
+            direction: 'push',
+            remoteNasDir: String(body.remoteDir),
+            transferredFiles: paths.map((p) => ({ relPath: p, size: 1000 })),
+            failedFiles: [],
+            totalBytes: paths.length * 1000,
+            durationMs: 120,
+            speedMBps: 25,
+          },
+        };
+      }),
+    } as unknown as ComputeManager;
+
+    const nasLegacy = new NasStorageManager(store, mockComputeLegacy);
+    const legacyRes = await nasLegacy.pushToNas({
+      nodeId: node.id,
+      jobId: 'job-999',
+      remoteDir: '/projects/demo/aron/run_legacy',
+      paths: ['f1.mat', 'f2.mat', 'f3.mat', 'f4.mat', 'f5.mat', 'f6.mat', 'f7.mat'],
+    });
+    expect(legacyRes.ok).toBe(true);
+    expect(legacyBatches.map((b) => b.length)).toEqual([3, 3, 1]);
+    expect(legacyRes.transferredFiles).toHaveLength(7);
+    expect(legacyRes.message).toContain('3 批');
+
+    store.close();
+  });
+
+  it('tracks managed local NAS jobs natively in ComputeManager with live logs, kill hook, and exit wake', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'theteam-nas-localjob-'));
+    tempDirs.push(dataDir);
+    const store = new HarnessStore(dataDir);
+    const compute = new ComputeManager(store);
+
+    const exitedIds: string[] = [];
+    const unsub = compute.onLocalJobExit((id) => exitedIds.push(id));
+
+    let killCalled = false;
+    const { job, logPath } = compute.createManagedLocalJob(
+      {
+        id: 'nas-testjob01',
+        label: 'NAS 归档 · test',
+        command: '[NAS push] 2 files -> /projects/demo',
+        cwd: dataDir,
+      },
+      () => {
+        killCalled = true;
+      },
+    );
+    expect(job.status).toBe('running');
+    fs.appendFileSync(logPath, '[10:00:00] [1/2] OK 512.0 MB: f1.mat\n', 'utf8');
+
+    // While active in memory, listNodeJobs & getNodeJobLogs report running (not prematurely marked dead!)
+    const logs = await compute.getNodeJobLogs('local', 'nas-testjob01', 0);
+    expect(logs.job.status).toBe('running');
+    expect(logs.content).toContain('OK 512.0 MB');
+
+    // Killing triggers the cancel callback and marks job killed
+    const killed = await compute.killNodeJob('local', 'nas-testjob01');
+    expect(killCalled).toBe(true);
+    expect(killed.status).toBe('killed');
+    expect(exitedIds).toContain('nas-testjob01');
+
+    // Normal completion marks completed and fires exit listener
+    compute.createManagedLocalJob({
+      id: 'nas-testjob02',
+      label: 'NAS 归档 · ok',
+      command: '[NAS push] 1 file -> /projects/demo',
+      cwd: dataDir,
+    });
+    const done = compute.finishManagedLocalJob('nas-testjob02', 'completed', 0);
+    expect(done?.status).toBe('completed');
+    expect(exitedIds).toContain('nas-testjob02');
+
+    unsub();
+    store.close();
   });
 });

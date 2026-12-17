@@ -664,6 +664,8 @@ export class ComputeManager {
   private readonly tunnelOpenLocks = new Map<string, Promise<ActiveForwardTunnel>>();
   private readonly metricsCache = new Map<string, { ts: number; metrics: ComputeNodeMetrics }>();
   private readonly localJobProcs = new Map<string, ChildProcess>();
+  private readonly localManagedActiveJobs = new Set<string>();
+  private readonly localManagedKillHandlers = new Map<string, () => void>();
   private readonly localJobExitListeners = new Set<(jobId: string) => void>();
   private readonly staleLocalJobIds = new Set<string>();
   private detachedJobTimer: ReturnType<typeof setInterval> | null = null;
@@ -686,6 +688,64 @@ export class ComputeManager {
     return () => {
       this.localJobExitListeners.delete(listener);
     };
+  }
+
+  /**
+   * Registers a daemon-managed background local job (e.g. unlimited background NAS transfer)
+   * so ComputeWatchdog, compute_job_logs, compute_kill_job, and the Compute Nodes panel track it natively.
+   */
+  createManagedLocalJob(
+    input: { id: string; label: string; command: string; cwd: string },
+    onKill?: () => void,
+  ): { job: ComputeJobRecord; logPath: string } {
+    const jobDir = this.getLocalJobDir(input.id);
+    fs.mkdirSync(jobDir, { recursive: true });
+    const logPath = path.join(jobDir, 'output.log');
+    if (!fs.existsSync(logPath)) {
+      fs.writeFileSync(logPath, '', 'utf8');
+    }
+    const job: ComputeJobRecord = {
+      id: input.id,
+      nodeId: 'local',
+      label: input.label,
+      kind: 'shell',
+      command: input.command,
+      cwd: input.cwd,
+      status: 'running',
+      startedAt: new Date().toISOString(),
+    };
+    this.localManagedActiveJobs.add(input.id);
+    if (onKill) {
+      this.localManagedKillHandlers.set(input.id, onKill);
+    }
+    this.writeLocalJobMeta(job);
+    return { job, logPath };
+  }
+
+  finishManagedLocalJob(
+    jobId: string,
+    status: 'completed' | 'failed' | 'killed',
+    exitCode: number,
+  ): ComputeJobRecord | null {
+    this.localManagedActiveJobs.delete(jobId);
+    this.localManagedKillHandlers.delete(jobId);
+    const existing = this.readLocalJobMeta(jobId);
+    if (!existing) return null;
+    const finalized: ComputeJobRecord = {
+      ...existing,
+      status: existing.status === 'killed' ? 'killed' : status,
+      exitCode: existing.status === 'killed' ? (existing.exitCode ?? 137) : exitCode,
+      finishedAt: existing.finishedAt ?? new Date().toISOString(),
+    };
+    this.writeLocalJobMeta(finalized);
+    for (const listener of this.localJobExitListeners) {
+      try {
+        listener(jobId);
+      } catch {
+        // ignore
+      }
+    }
+    return finalized;
   }
 
   private getLocalJobsDir(): string {
@@ -851,7 +911,7 @@ export class ComputeManager {
       for (const entry of entries) {
         if (!entry.isDirectory()) continue;
         const jobId = entry.name;
-        if (this.localJobProcs.has(jobId)) continue;
+        if (this.localJobProcs.has(jobId) || this.localManagedActiveJobs.has(jobId)) continue;
         const metaPath = path.join(dir, jobId, 'meta.json');
         if (!fs.existsSync(metaPath)) continue;
         let prevStatus: ComputeJobRecord['status'] | null = null;
@@ -947,7 +1007,7 @@ export class ComputeManager {
           // ignore best-effort hydration write
         }
       }
-      if (job.status === 'running' && !this.localJobProcs.has(job.id)) {
+      if (job.status === 'running' && !this.localJobProcs.has(job.id) && !this.localManagedActiveJobs.has(job.id)) {
         const exitFile = path.join(jobDir, 'exit.code');
         const tryReadExitFile = (): { code: number; finishedAt: string } | null => {
           try {
@@ -1411,6 +1471,17 @@ export class ComputeManager {
       finishedAt: job.finishedAt ?? nowIso,
     };
     this.writeLocalJobMeta(killed);
+
+    const managedKill = this.localManagedKillHandlers.get(jobId);
+    if (managedKill) {
+      this.localManagedKillHandlers.delete(jobId);
+      this.localManagedActiveJobs.delete(jobId);
+      try {
+        managedKill();
+      } catch {
+        // ignore
+      }
+    }
 
     const child = this.localJobProcs.get(jobId);
     const pidsToKill = Array.from(

@@ -42,6 +42,8 @@ import type {
   ApprovalRequest,
   ArtifactItem,
   AttachmentItem,
+  ConnectorId,
+  ConnectorStatusItem,
   ContextPack,
   GoalSession,
   InteractiveQuestionRequest,
@@ -71,6 +73,11 @@ import {
 import { ImageLightbox } from './ImageLightbox';
 import { ArtifactContextMenu, type ArtifactMenuState } from './ArtifactContextMenu';
 import { ComputeRoutingApprovalCard } from './ComputeRoutingApprovalCard';
+import {
+  CONNECTORS_CHANGED_EVENT,
+  ConnectorBrandIcon,
+  emitConnectorsChanged,
+} from './ConnectorCard';
 import { ContextVialPopover } from './ContextVialPopover';
 import { ConversationTurnRail } from './ConversationTurnRail';
 import { LiveWorkProcess } from './LiveWorkProcess';
@@ -554,6 +561,7 @@ const RunBubbleRow = memo(function RunBubbleRow({
   onAbort,
   onResolveApproval,
   onSubmitAskUserBlock,
+  onConnectorContinue,
   onLaunchGoalFromGrillMe,
   onOpenArtifact,
   onArtifactContextMenu,
@@ -573,6 +581,7 @@ const RunBubbleRow = memo(function RunBubbleRow({
   onAbort: (runId: string) => Promise<void>;
   onResolveApproval: (approvalId: string, decision: ApprovalDecision) => Promise<void>;
   onSubmitAskUserBlock: (provider: ProviderId, resolution: InteractiveQuestionResolution) => Promise<void>;
+  onConnectorContinue: (provider: ProviderId, connectorId: ConnectorId, connectorName: string) => Promise<void>;
   onLaunchGoalFromGrillMe?: (provider: ProviderId, conclusionText: string) => Promise<void>;
   onOpenArtifact: (artifact: ArtifactItem) => void;
   onArtifactContextMenu?: (e: React.MouseEvent, artifact: ArtifactItem) => void;
@@ -1076,6 +1085,7 @@ const RunBubbleRow = memo(function RunBubbleRow({
                   workspaceId={run.record.workspaceId}
                   suppressAskUserBlocks
                   onSubmitAskUser={(res) => onSubmitAskUserBlock(run.record.provider, res)}
+                  onConnectorContinue={(cid, cname) => onConnectorContinue(run.record.provider, cid, cname)}
                 />
               </div>
             ) : null}
@@ -1454,7 +1464,44 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   const [freshDismissMap, setFreshDismissMap] = useState<Record<string, FreshDismissStage>>(() =>
     readFreshDismissMap(),
   );
+  const [connectors, setConnectors] = useState<ConnectorStatusItem[]>([]);
   const enabledMcpCount = mcpServers.filter((m) => m.enabled).length;
+  const enabledConnectorCount = connectors.filter((c) => c.connected && c.enabled).length;
+  const totalEnabledExtensions = enabledMcpCount + enabledConnectorCount;
+
+  const refreshConnectors = useCallback(async () => {
+    try {
+      const res = await daemonApi.listConnectors();
+      setConnectors(res.connectors);
+    } catch {
+      // ignore offline daemon
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshConnectors();
+    const onChanged = () => {
+      void refreshConnectors();
+    };
+    window.addEventListener(CONNECTORS_CHANGED_EVENT, onChanged);
+    return () => window.removeEventListener(CONNECTORS_CHANGED_EVENT, onChanged);
+  }, [refreshConnectors]);
+
+  useEffect(() => {
+    if (mcpOpen) {
+      void refreshConnectors();
+    }
+  }, [mcpOpen, refreshConnectors]);
+
+  const handleToggleConnector = useCallback(async (item: ConnectorStatusItem) => {
+    try {
+      const res = await daemonApi.setConnectorEnabled(item.id, !item.enabled);
+      setConnectors(res.connectors);
+      emitConnectorsChanged();
+    } catch {
+      // ignore
+    }
+  }, []);
 
   useEffect(() => {
     void getDaemonUrl().then(setDaemonBase);
@@ -2298,6 +2345,12 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                   onSubmitAskUserBlock={async (targetProvider, res) => {
                     await onSend(formatSilentAskUserReplyText(res), [targetProvider]);
                   }}
+                  onConnectorContinue={async (targetProvider, _connectorId, connectorName) => {
+                    await onSend(
+                      `我已完成 ${connectorName} 官方连接器授权并启用，请继续刚才的任务。`,
+                      [targetProvider],
+                    );
+                  }}
                   onLaunchGoalFromGrillMe={
                     onStartGoal
                       ? async (targetProvider, conclusionText) => {
@@ -2507,7 +2560,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             </>
           )}
 
-          {/* Quick On-Demand MCP Toggle Popover */}
+          {/* Quick On-Demand MCP & Official Connectors Toggle Popover */}
           {mcpOpen && (
             <>
               <div className="fixed inset-0 z-30" onClick={() => setMcpOpen(false)} />
@@ -2515,13 +2568,79 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                 <div className="mb-2 flex items-center justify-between">
                   <div className="flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
                     <Plug className="h-3.5 w-3.5 text-[#5CC6FC]" />
-                    <span>MCP 按需开关</span>
+                    <span>连接器与 MCP 按需开关</span>
                   </div>
                   <span className="font-mono text-[10px] text-[var(--text-muted)]">
-                    已启用 {enabledMcpCount}/{mcpServers.length}
+                    已启用 {totalEnabledExtensions}/{connectors.length + mcpServers.length}
                   </span>
                 </div>
-                <p className="mb-2.5 text-[10px] leading-relaxed text-[var(--text-muted)]">
+
+                {/* Official Connectors Section */}
+                {connectors.length > 0 && (
+                  <div className="mb-2.5 space-y-1.5 border-b border-[var(--border-subtle)] pb-2.5">
+                    <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                      <span>官方连接器（三模型共享）</span>
+                      <span className="font-mono">{enabledConnectorCount}/{connectors.length}</span>
+                    </div>
+                    {connectors.map((conn) =>
+                      conn.connected ? (
+                        <label
+                          key={conn.id}
+                          className={`flex cursor-pointer items-center justify-between gap-2 rounded-xl border px-2.5 py-1.5 transition ${
+                            conn.enabled
+                              ? 'border-emerald-500/40 bg-emerald-500/10'
+                              : 'border-[var(--border-subtle)] bg-[var(--bg-hover)] hover:border-[var(--border-strong)]'
+                          }`}
+                        >
+                          <div className="flex min-w-0 flex-1 items-center gap-2">
+                            <ConnectorBrandIcon id={conn.id} className="h-3.5 w-3.5 shrink-0 text-[var(--text-primary)]" />
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5">
+                                <span className="truncate font-semibold text-[var(--text-primary)]">
+                                  {conn.name}
+                                </span>
+                                {typeof conn.toolsCount === 'number' && conn.toolsCount > 0 && (
+                                  <span className="rounded bg-[var(--bg-card)] px-1 py-0.2 font-mono text-[9px] text-emerald-400">
+                                    {conn.toolsCount} 工具
+                                  </span>
+                                )}
+                              </div>
+                              {conn.accountLabel && (
+                                <div className="truncate font-mono text-[10px] text-[var(--text-muted)]">
+                                  {conn.accountLabel}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                          <input
+                            type="checkbox"
+                            checked={conn.enabled}
+                            onChange={() => void handleToggleConnector(conn)}
+                            className="h-3.5 w-3.5 shrink-0 accent-emerald-400"
+                          />
+                        </label>
+                      ) : (
+                        <button
+                          key={conn.id}
+                          type="button"
+                          onClick={() => {
+                            setMcpOpen(false);
+                            onOpenMcpSettings();
+                          }}
+                          className="flex w-full items-center justify-between gap-2 rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-card)]/60 px-2.5 py-1.5 text-left transition hover:border-[var(--accent)]"
+                        >
+                          <div className="flex min-w-0 items-center gap-2">
+                            <ConnectorBrandIcon id={conn.id} className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                            <span className="font-medium text-[var(--text-secondary)]">{conn.name}</span>
+                          </div>
+                          <span className="text-[10px] font-medium text-[var(--accent)]">去一键授权 →</span>
+                        </button>
+                      ),
+                    )}
+                  </div>
+                )}
+
+                <p className="mb-2 text-[10px] leading-relaxed text-[var(--text-muted)]">
                   本地重型 MCP（如 MATLAB / SolidWorks）默认不启动；需要用到时勾选即可，不改写原始 config.toml。
                 </p>
                 {mcpServers.length === 0 ? (
@@ -3402,15 +3521,15 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                     setGoalConfigOpen(false);
                     setMcpOpen((v) => !v);
                   }}
-                  title="按需启停外部 MCP 服务（默认关闭重型 MCP 加速启动）"
+                  title="按需启停官方连接器（GitHub / Cloudflare）与外部 MCP 服务"
                   className={`inline-flex h-7 items-center gap-1 rounded-full border px-2.5 font-mono text-[10px] font-medium transition ${
-                    enabledMcpCount > 0
+                    totalEnabledExtensions > 0
                       ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-400'
                       : 'border-[var(--border-subtle)] text-[var(--text-muted)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
                   }`}
                 >
                   <Plug className="h-3 w-3" />
-                  <span>{enabledMcpCount > 0 ? `MCP · ${enabledMcpCount}` : 'MCP'}</span>
+                  <span>{totalEnabledExtensions > 0 ? `MCP · ${totalEnabledExtensions}` : 'MCP'}</span>
                 </button>
               </div>
 
