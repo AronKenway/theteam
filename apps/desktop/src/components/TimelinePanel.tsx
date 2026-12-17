@@ -56,6 +56,7 @@ import type {
   ResearchNode,
   RunRecord,
   SessionStrategy,
+  SideAskNoteRecord,
   SkillItem,
   UserProfile,
 } from '@theteam/shared';
@@ -63,6 +64,7 @@ import { dispatchNeedsConfirmation } from '@theteam/shared';
 import { daemonApi, getDaemonUrl } from '../lib/api';
 import { getProviderContextSpec } from '../lib/modelCatalog';
 import { parseTimelineMessage, stripHandoffForDisplay } from '../lib/timelineMessage';
+import { applyInlineNoteHighlights, groupNotesByRunId } from '../lib/sideAskNotes';
 import { useCompactViewport } from '../lib/useCompactViewport';
 import { AmbientAuraCanvas } from './AmbientAuraCanvas';
 import {
@@ -87,6 +89,7 @@ import { PixelMascots, type MascotEveningNudge, type MascotFreshHint } from './P
 import { RichMarkdown } from './RichMarkdown';
 import type { PrismThemeId } from './SettingsModal';
 import { SideAskFloat, type SideAskTarget } from './SideAskFloat';
+import { SideAskMarginTips } from './SideAskMarginTips';
 import { SmoothCaretTextarea } from './SmoothCaretTextarea';
 import { StudioHomeCard } from './StudioHomeCard';
 
@@ -571,6 +574,10 @@ const RunBubbleRow = memo(function RunBubbleRow({
   onDeleteSingleRun,
   onBranchFromRun,
   onRetryRun,
+  pinnedNotes,
+  floatingRightGutter,
+  onOpenPinnedNote,
+  onDeletePinnedNote,
 }: {
   run: LiveRunView;
   daemonBase: string;
@@ -610,12 +617,24 @@ const RunBubbleRow = memo(function RunBubbleRow({
     targetProvider: ProviderId,
     attachments?: AttachmentItem[],
   ) => Promise<void>;
+  pinnedNotes?: SideAskNoteRecord[];
+  floatingRightGutter?: boolean;
+  onOpenPinnedNote?: (note: SideAskNoteRecord) => void;
+  onDeletePinnedNote?: (noteId: string) => void;
 }) {
   const [editing, setEditing] = useState(false);
   const [editDraft, setEditDraft] = useState('');
   const [busyAction, setBusyAction] = useState(false);
   const [copied, setCopied] = useState(false);
   const [dispatchExpanded, setDispatchExpanded] = useState(false);
+  const bubbleBodyRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const el = bubbleBodyRef.current;
+    if (!el || !pinnedNotes || pinnedNotes.length === 0 || !onOpenPinnedNote) return;
+    if (run.record.status === 'running' || run.record.status === 'queued') return;
+    return applyInlineNoteHighlights(el, pinnedNotes, onOpenPinnedNote);
+  }, [pinnedNotes, run.text, run.record.status, onOpenPinnedNote]);
 
   const member = GROUP_MEMBERS[run.record.provider];
   const mentionProviders = (
@@ -1079,7 +1098,11 @@ const RunBubbleRow = memo(function RunBubbleRow({
 
             {/* Bubble Text Content (Markdown + KaTeX + Mermaid + Inline Images + Interactive Widgets) */}
             {run.text ? (
-              <div data-side-ask-provider={run.record.provider} data-side-ask-run-id={run.record.id}>
+              <div
+                ref={bubbleBodyRef}
+                data-side-ask-provider={run.record.provider}
+                data-side-ask-run-id={run.record.id}
+              >
                 <RichMarkdown
                   content={run.text}
                   workspaceId={run.record.workspaceId}
@@ -1154,6 +1177,20 @@ const RunBubbleRow = memo(function RunBubbleRow({
                 ))}
               </div>
             )}
+
+            {/* Compact inline Pinned Side-Ask Tips when viewport is narrow / right panel is open */}
+            {!floatingRightGutter &&
+              pinnedNotes &&
+              pinnedNotes.length > 0 &&
+              onOpenPinnedNote &&
+              onDeletePinnedNote && (
+                <SideAskMarginTips
+                  notes={pinnedNotes}
+                  floatingRightGutter={false}
+                  onOpenNote={onOpenPinnedNote}
+                  onDeleteNote={onDeletePinnedNote}
+                />
+              )}
           </div>
 
           {/* Claude Desktop-style hover action bar under assistant reply */}
@@ -1226,6 +1263,20 @@ const RunBubbleRow = memo(function RunBubbleRow({
             </div>
           )}
         </div>
+
+        {/* Wide-viewport floating right-margin comment cards (Google Docs / Feishu style, zero overlap) */}
+        {floatingRightGutter &&
+          pinnedNotes &&
+          pinnedNotes.length > 0 &&
+          onOpenPinnedNote &&
+          onDeletePinnedNote && (
+            <SideAskMarginTips
+              notes={pinnedNotes}
+              floatingRightGutter
+              onOpenNote={onOpenPinnedNote}
+              onDeleteNote={onDeletePinnedNote}
+            />
+          )}
       </div>
     </div>
   );
@@ -1451,8 +1502,11 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   const [goalStepsExpanded, setGoalStepsExpanded] = useState(false);
   const [dismissedGoalId, setDismissedGoalId] = useState<string | null>(null);
 
-  // Ephemeral Side-Ask micro-thread target
+  // Ephemeral Side-Ask micro-thread target & persisted pinned margin notes
   const [sideAskTarget, setSideAskTarget] = useState<SideAskTarget | null>(null);
+  const [pinnedNotes, setPinnedNotes] = useState<SideAskNoteRecord[]>([]);
+  const [floatingRightGutter, setFloatingRightGutter] = useState(false);
+  const pinnedNotesByRunId = useMemo(() => groupNotesByRunId(pinnedNotes), [pinnedNotes]);
   const [daemonBase, setDaemonBase] = useState('http://127.0.0.1:47821');
   const [lightboxImg, setLightboxImg] = useState<{ url: string; name: string } | null>(null);
   const { isCompact: isCompactViewport, isShortLandscape } = useCompactViewport();
@@ -1505,6 +1559,68 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
 
   useEffect(() => {
     void getDaemonUrl().then(setDaemonBase);
+  }, []);
+
+  // Load persisted pinned side-ask notes for the active conversation (rendered strictly lazily on visibleRuns)
+  useEffect(() => {
+    if (!taskId) {
+      setPinnedNotes([]);
+      return;
+    }
+    let active = true;
+    void daemonApi
+      .listSideAskNotes(taskId)
+      .then((res) => {
+        if (active) setPinnedNotes(res.notes);
+      })
+      .catch(() => {
+        if (active) setPinnedNotes([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [taskId]);
+
+  // Measure actual chat viewport width so right-margin comment cards auto-fold into inline pills when squeezed
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const update = () => {
+      setFloatingRightGutter(el.clientWidth >= 960);
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const handleOpenPinnedNote = useCallback((note: SideAskNoteRecord) => {
+    setSideAskTarget({
+      selectedText: note.selectedText,
+      sourceProvider: note.sourceProvider,
+      sourceRunId: note.runId,
+      note,
+    });
+  }, []);
+
+  const handleNoteSaved = useCallback((saved: SideAskNoteRecord) => {
+    setPinnedNotes((prev) => {
+      const idx = prev.findIndex((n) => n.id === saved.id);
+      if (idx === -1) return [...prev, saved];
+      const next = [...prev];
+      next[idx] = saved;
+      return next;
+    });
+  }, []);
+
+  const handleDeletePinnedNote = useCallback(async (noteId: string) => {
+    setPinnedNotes((prev) => prev.filter((n) => n.id !== noteId));
+    setSideAskTarget((cur) => (cur?.note?.id === noteId ? null : cur));
+    try {
+      await daemonApi.deleteSideAskNote(noteId);
+    } catch {
+      // ignore delete error if already gone
+    }
   }, []);
 
   const handlePreviewImage = useCallback((url: string, name: string) => {
@@ -2226,6 +2342,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             visibleRuns={visibleRuns}
             runBubbleMeta={runBubbleMeta}
             scrollContainerRef={scrollContainerRef}
+            pinnedNotes={pinnedNotes}
+            onOpenPinnedNote={handleOpenPinnedNote}
             hasMoreRuns={hasMoreRuns}
             loadingMoreRuns={loadingMoreRuns}
             remainingEarlierCount={remainingEarlierCount}
@@ -2376,6 +2494,10 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                   onDeleteSingleRun={onDeleteSingleRun}
                   onBranchFromRun={handleBranchAction}
                   onRetryRun={onRetryRun}
+                  pinnedNotes={pinnedNotesByRunId.get(run.record.id)}
+                  floatingRightGutter={floatingRightGutter}
+                  onOpenPinnedNote={handleOpenPinnedNote}
+                  onDeletePinnedNote={handleDeletePinnedNote}
                 />
               ))}
             </>
@@ -3616,7 +3738,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       {/* Isolated Floating Selection Toolbar (Copy + Side-Ask) */}
       <SelectionSideAskTrigger containerRef={scrollContainerRef} onAsk={setSideAskTarget} />
 
-      {/* Ephemeral Side-Ask Floating Micro-Thread */}
+      {/* Ephemeral / Pinned Side-Ask Floating Micro-Thread */}
       <SideAskFloat
         workspaceId={workspaceId}
         taskId={taskId}
@@ -3624,6 +3746,10 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
         defaultProvider="gemini-local"
         memberConfigs={memberConfigs}
         includeCodex
+        onNoteSaved={handleNoteSaved}
+        onNoteDeleted={(noteId) => {
+          setPinnedNotes((prev) => prev.filter((n) => n.id !== noteId));
+        }}
         onClose={() => setSideAskTarget(null)}
       />
 

@@ -2,8 +2,11 @@ import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   BookOpen,
+  Check,
   Loader2,
   MessageCircleQuestion,
+  Pin,
+  PinOff,
   Quote,
   RotateCcw,
   Send,
@@ -12,7 +15,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { ProviderId } from '@theteam/shared';
+import type { ProviderId, SideAskNoteRecord } from '@theteam/shared';
 import { daemonApi } from '../lib/api';
 import { GROUP_MEMBERS, type MemberConfig } from './MemberAvatars';
 import { RichMarkdown } from './RichMarkdown';
@@ -21,6 +24,8 @@ export interface SideAskTarget {
   selectedText: string;
   sourceProvider?: ProviderId;
   sourceRunId?: string;
+  /** Present when opening an already-pinned margin tip for viewing or follow-up. */
+  note?: SideAskNoteRecord;
 }
 
 interface SideAskTurn {
@@ -39,6 +44,8 @@ interface SideAskFloatProps {
   defaultProvider: ProviderId;
   memberConfigs: Record<ProviderId, MemberConfig>;
   includeCodex: boolean;
+  onNoteSaved?: (note: SideAskNoteRecord) => void;
+  onNoteDeleted?: (noteId: string) => void;
   onClose: () => void;
 }
 
@@ -51,6 +58,8 @@ export const SideAskFloat: React.FC<SideAskFloatProps> = ({
   defaultProvider,
   memberConfigs,
   includeCodex,
+  onNoteSaved,
+  onNoteDeleted,
   onClose,
 }) => {
   const [provider, setProvider] = useState<ProviderId>(defaultProvider);
@@ -61,6 +70,9 @@ export const SideAskFloat: React.FC<SideAskFloatProps> = ({
   const [streamingTurnId, setStreamingTurnId] = useState<string | null>(null);
   const [liveStatus, setLiveStatus] = useState<string>('');
   const [quoteExpanded, setQuoteExpanded] = useState(false);
+  const [pinnedNoteId, setPinnedNoteId] = useState<string | null>(null);
+  const [pinBusy, setPinBusy] = useState(false);
+  const [pinNotice, setPinNotice] = useState<string | null>(null);
   const [viewport, setViewport] = useState(() => ({
     w: typeof window !== 'undefined' ? window.innerWidth : 1280,
     h: typeof window !== 'undefined' ? window.innerHeight : 800,
@@ -71,6 +83,10 @@ export const SideAskFloat: React.FC<SideAskFloatProps> = ({
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const prevTargetRef = useRef<SideAskTarget | null>(null);
   const prevTaskIdRef = useRef<string | undefined>(taskId);
+  const pinnedNoteIdRef = useRef<string | null>(null);
+  pinnedNoteIdRef.current = pinnedNoteId;
+  const turnsRef = useRef<SideAskTurn[]>(turns);
+  turnsRef.current = turns;
 
   // Draggable position (starts docked cleanly on the right)
   const [pos, setPos] = useState(() => ({
@@ -115,11 +131,15 @@ export const SideAskFloat: React.FC<SideAskFloatProps> = ({
     };
   }, []);
 
-  // Reset micro-thread ONLY when freshly opened from closed state or switching main conversation;
-  // selecting another snippet while already open updates the quote without wiping ongoing follow-ups.
+  // Reset or hydrate micro-thread when freshly opened, switching pinned note, or switching main conversation;
+  // selecting another snippet while an unpinned thread is already open updates the quote without wiping ongoing follow-ups.
   useEffect(() => {
-    const wasClosed = prevTargetRef.current === null;
+    const prevTarget = prevTargetRef.current;
+    const wasClosed = prevTarget === null;
     const taskChanged = prevTaskIdRef.current !== taskId;
+    const incomingNote = target?.note ?? null;
+    const prevNoteId = prevTarget?.note?.id ?? null;
+    const switchedNote = incomingNote?.id !== prevNoteId;
     prevTargetRef.current = target;
     prevTaskIdRef.current = taskId;
 
@@ -128,10 +148,30 @@ export const SideAskFloat: React.FC<SideAskFloatProps> = ({
       setStreaming(false);
       setStreamingTurnId(null);
       setLiveStatus('');
+      setPinnedNoteId(null);
+      setPinNotice(null);
       return;
     }
 
-    if (wasClosed || taskChanged) {
+    if (incomingNote) {
+      abortRef.current?.abort();
+      setTurns(
+        incomingNote.turns.map((t) => ({
+          id: t.id,
+          role: t.role,
+          content: t.content,
+          provider: t.provider,
+        })),
+      );
+      setInput('');
+      setStreaming(false);
+      setStreamingTurnId(null);
+      setLiveStatus('');
+      setQuoteExpanded(false);
+      setProvider(incomingNote.provider || defaultProvider);
+      setPinnedNoteId(incomingNote.id);
+      setPinNotice(null);
+    } else if (wasClosed || taskChanged || switchedNote) {
       abortRef.current?.abort();
       setTurns([]);
       setInput('');
@@ -140,6 +180,8 @@ export const SideAskFloat: React.FC<SideAskFloatProps> = ({
       setLiveStatus('');
       setQuoteExpanded(false);
       setProvider(defaultProvider);
+      setPinnedNoteId(null);
+      setPinNotice(null);
     } else {
       setQuoteExpanded(false);
     }
@@ -163,6 +205,61 @@ export const SideAskFloat: React.FC<SideAskFloatProps> = ({
   const selectableProviders: ProviderId[] = includeCodex
     ? ['gemini-local', 'claude-vps', 'codex-local']
     : ['gemini-local', 'claude-vps'];
+
+  const persistPinnedNote = async (nextTurns: SideAskTurn[], explicitPin = false) => {
+    if (!taskId || !target.sourceRunId) return;
+    const cleanTurns = nextTurns
+      .filter((t) => !t.error && t.content.trim())
+      .map((t) => ({
+        id: t.id,
+        role: t.role,
+        content: t.content,
+        ...(t.provider ? { provider: t.provider } : {}),
+      }));
+    if (cleanTurns.length === 0) return;
+    if (!explicitPin && !pinnedNoteIdRef.current) return;
+
+    setPinBusy(true);
+    try {
+      const res = await daemonApi.saveSideAskNote({
+        id: pinnedNoteIdRef.current ?? undefined,
+        workspaceId,
+        taskId,
+        runId: target.sourceRunId,
+        selectedText: target.selectedText,
+        sourceProvider: target.sourceProvider,
+        provider,
+        turns: cleanTurns,
+      });
+      setPinnedNoteId(res.note.id);
+      onNoteSaved?.(res.note);
+      if (explicitPin) {
+        setPinNotice('已钉为原文批注，后续追问将自动同步保存');
+        window.setTimeout(() => setPinNotice((cur) => (cur?.startsWith('已钉为') ? null : cur)), 2600);
+      }
+    } catch (err) {
+      if (explicitPin) {
+        setPinNotice(`保存失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    } finally {
+      setPinBusy(false);
+    }
+  };
+
+  const handleUnpinNote = async () => {
+    const idToDelete = pinnedNoteIdRef.current;
+    if (!idToDelete) return;
+    setPinBusy(true);
+    try {
+      await daemonApi.deleteSideAskNote(idToDelete);
+      setPinnedNoteId(null);
+      onNoteDeleted?.(idToDelete);
+      setPinNotice('已取消钉选并从原文移除');
+      window.setTimeout(() => setPinNotice((cur) => (cur?.startsWith('已取消') ? null : cur)), 2200);
+    } finally {
+      setPinBusy(false);
+    }
+  };
 
   const handleClearThread = () => {
     abortRef.current?.abort();
@@ -258,6 +355,14 @@ export const SideAskFloat: React.FC<SideAskFloatProps> = ({
               : t,
           ),
         );
+      } else if (receivedAny && pinnedNoteIdRef.current) {
+        // Already pinned to original message: seamlessly auto-save follow-up answers!
+        const finalAnswerText =
+          turnsRef.current.find((t) => t.id === assistantId)?.content || fullText.trim();
+        const syncedTurns = turnsRef.current.map((t) =>
+          t.id === assistantId ? { ...t, content: finalAnswerText } : t,
+        );
+        void persistPinnedNote(syncedTurns, false);
       }
     } catch (err) {
       if (!ac.signal.aborted) {
@@ -311,13 +416,45 @@ export const SideAskFloat: React.FC<SideAskFloatProps> = ({
       >
         <div className="flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
           <MessageCircleQuestion className="h-4 w-4 text-[var(--accent)]" />
-          <span>侧边问 · 无痕追问</span>
-          <span className="rounded-full bg-[var(--bg-card)] px-1.5 py-0.2 font-mono text-[9px] text-[var(--text-muted)]">
-            不污染主对话
-          </span>
+          <span>{pinnedNoteId ? '原文批注 · 侧边问' : '侧边问 · 无痕追问'}</span>
+          {pinnedNoteId ? (
+            <span className="inline-flex items-center gap-0.5 rounded-full border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.2 font-mono text-[9px] text-amber-400">
+              <Pin className="h-2.5 w-2.5" />
+              已钉在原文
+            </span>
+          ) : (
+            <span className="rounded-full bg-[var(--bg-card)] px-1.5 py-0.2 font-mono text-[9px] text-[var(--text-muted)]">
+              不污染主对话
+            </span>
+          )}
         </div>
         <div className="flex items-center gap-1">
-          {turns.length > 0 && (
+          {taskId && target.sourceRunId && turns.some((t) => t.role === 'assistant' && !t.error && t.content.trim()) && (
+            pinnedNoteId ? (
+              <button
+                type="button"
+                disabled={pinBusy || streaming}
+                onClick={() => void handleUnpinNote()}
+                title="取消钉选并从原文批注中移除"
+                className="inline-flex items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/12 px-2 py-1 text-[10px] font-medium text-amber-300 transition hover:border-rose-500/40 hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-50"
+              >
+                <PinOff className="h-3 w-3" />
+                <span>取消钉选</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={pinBusy || streaming}
+                onClick={() => void persistPinnedNote(turns, true)}
+                title="把这条侧边问钉成原文常驻批注（关闭不丢失，左侧导航可快跳）"
+                className="inline-flex items-center gap-1 rounded-lg border border-amber-500/45 bg-amber-500/15 px-2 py-1 text-[10px] font-semibold text-amber-300 transition hover:bg-amber-500/25 disabled:opacity-50"
+              >
+                {pinBusy ? <Loader2 className="h-3 w-3 animate-spin" /> : <Pin className="h-3 w-3" />}
+                <span>钉为原文批注</span>
+              </button>
+            )
+          )}
+          {turns.length > 0 && !pinnedNoteId && (
             <button
               type="button"
               onClick={handleClearThread}
@@ -390,6 +527,13 @@ export const SideAskFloat: React.FC<SideAskFloatProps> = ({
             {target.selectedText}
           </span>
         </button>
+
+        {pinNotice && (
+          <div className="flex items-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1 text-[10.5px] text-amber-300">
+            <Check className="h-3 w-3 shrink-0" />
+            <span>{pinNotice}</span>
+          </div>
+        )}
       </div>
 
       {/* Micro-Thread Conversation Body */}

@@ -45,7 +45,10 @@ import type {
   SaveComputeNodeInput,
   SaveLiteratureConfigInput,
   SaveNasStorageInput,
+  SaveSideAskNoteInput,
   SaveVpsProfileInput,
+  SideAskNoteRecord,
+  SideAskNoteTurn,
   StorageMode,
   TaskState,
   UpdateResearchNodeInput,
@@ -352,6 +355,21 @@ export class HarnessStore {
         finished_at TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_goal_sessions_task ON goal_sessions(task_id, updated_at);
+
+      CREATE TABLE IF NOT EXISTS side_ask_notes (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        selected_text TEXT NOT NULL,
+        source_provider TEXT,
+        provider TEXT NOT NULL,
+        turns_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_side_ask_notes_task ON side_ask_notes(task_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_side_ask_notes_run ON side_ask_notes(run_id, created_at);
     `);
 
     // Safe migrations for existing databases
@@ -4123,6 +4141,88 @@ export class HarnessStore {
       )
       .run(now);
   }
+
+  // ---- Pinned Side-Ask Margin Notes (侧边提问原文常驻批注) ----
+
+  listSideAskNotes(taskId: string): SideAskNoteRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM side_ask_notes
+         WHERE task_id = ?
+         ORDER BY created_at ASC`,
+      )
+      .all(taskId) as Array<Record<string, unknown>>;
+    return rows.map(rowToSideAskNote);
+  }
+
+  getSideAskNote(noteId: string): SideAskNoteRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM side_ask_notes WHERE id = ?')
+      .get(noteId) as Record<string, unknown> | undefined;
+    return row ? rowToSideAskNote(row) : null;
+  }
+
+  saveSideAskNote(input: SaveSideAskNoteInput): SideAskNoteRecord {
+    const now = new Date().toISOString();
+    const cleanTurns: SideAskNoteTurn[] = (Array.isArray(input.turns) ? input.turns : [])
+      .filter((t) => t && (t.role === 'user' || t.role === 'assistant') && typeof t.content === 'string' && t.content.trim())
+      .map((t) => ({
+        id: String(t.id || randomUUID().slice(0, 10)),
+        role: t.role,
+        content: t.content,
+        ...(t.provider ? { provider: t.provider } : {}),
+        ...(t.createdAt ? { createdAt: t.createdAt } : {}),
+      }));
+    const existing = input.id ? this.getSideAskNote(input.id) : null;
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE side_ask_notes
+           SET selected_text = ?,
+               source_provider = ?,
+               provider = ?,
+               turns_json = ?,
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          input.selectedText.trim() || existing.selectedText,
+          input.sourceProvider ?? existing.sourceProvider ?? null,
+          input.provider || existing.provider,
+          JSON.stringify(cleanTurns),
+          now,
+          existing.id,
+        );
+      return this.getSideAskNote(existing.id)!;
+    }
+
+    const id = `note-${randomUUID().slice(0, 12)}`;
+    this.db
+      .prepare(
+        `INSERT INTO side_ask_notes (
+           id, workspace_id, task_id, run_id, selected_text,
+           source_provider, provider, turns_json, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.workspaceId,
+        input.taskId,
+        input.runId,
+        input.selectedText.trim(),
+        input.sourceProvider ?? null,
+        input.provider,
+        JSON.stringify(cleanTurns),
+        now,
+        now,
+      );
+    return this.getSideAskNote(id)!;
+  }
+
+  deleteSideAskNote(noteId: string): boolean {
+    const res = this.db.prepare('DELETE FROM side_ask_notes WHERE id = ?').run(noteId);
+    return Number(res.changes ?? 0) > 0;
+  }
 }
 
 function safeReadFile(p: string): string {
@@ -4507,5 +4607,48 @@ function rowToGoalSession(row: Record<string, unknown>): GoalSession {
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
     finishedAt: row.finished_at ? String(row.finished_at) : undefined,
+  };
+}
+
+function rowToSideAskNote(row: Record<string, unknown>): SideAskNoteRecord {
+  let turns: SideAskNoteTurn[] = [];
+  if (typeof row.turns_json === 'string' && row.turns_json.trim()) {
+    try {
+      const parsed = JSON.parse(row.turns_json);
+      if (Array.isArray(parsed)) {
+        turns = parsed
+          .filter(
+            (x) =>
+              x &&
+              typeof x === 'object' &&
+              ((x as Record<string, unknown>).role === 'user' || (x as Record<string, unknown>).role === 'assistant') &&
+              typeof (x as Record<string, unknown>).content === 'string',
+          )
+          .map((x) => {
+            const o = x as Record<string, unknown>;
+            return {
+              id: String(o.id ?? ''),
+              role: o.role as 'user' | 'assistant',
+              content: String(o.content),
+              provider: typeof o.provider === 'string' ? (o.provider as ProviderId) : undefined,
+              createdAt: typeof o.createdAt === 'string' ? o.createdAt : undefined,
+            };
+          });
+      }
+    } catch {
+      turns = [];
+    }
+  }
+  return {
+    id: String(row.id),
+    workspaceId: String(row.workspace_id),
+    taskId: String(row.task_id),
+    runId: String(row.run_id),
+    selectedText: String(row.selected_text ?? ''),
+    sourceProvider: row.source_provider ? (String(row.source_provider) as ProviderId) : undefined,
+    provider: String(row.provider) as ProviderId,
+    turns,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
   };
 }

@@ -425,6 +425,21 @@ html[data-prism-theme="alabaster"] .prism-composer::before {
   animation: prism-turn-jump-flash 1.2s var(--prism-ease-out) both;
 }
 
+/* Inline highlight for pinned Side-Ask quotes inside AI bubbles */
+mark.prism-side-ask-mark {
+  background: rgba(245, 158, 11, 0.16);
+  color: inherit;
+  border-bottom: 1.5px dashed rgba(245, 158, 11, 0.72);
+  border-radius: 3px;
+  padding: 0 2px;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+mark.prism-side-ask-mark:hover {
+  background: rgba(245, 158, 11, 0.28);
+  border-bottom-color: rgba(251, 191, 36, 0.95);
+}
+
 .no-scrollbar {
   scrollbar-width: none;
   -ms-overflow-style: none;

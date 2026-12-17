@@ -1815,3 +1815,37 @@ export interface ConnectorCallResult {
   isError?: boolean;
   error?: string;
 }
+
+// ---- Pinned Side-Ask Margin Notes (侧边提问原文常驻批注) ----
+
+export interface SideAskNoteTurn {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  provider?: ProviderId;
+  createdAt?: string;
+}
+
+export interface SideAskNoteRecord {
+  id: string;
+  workspaceId: string;
+  taskId: string;
+  runId: string;
+  selectedText: string;
+  sourceProvider?: ProviderId;
+  provider: ProviderId;
+  turns: SideAskNoteTurn[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SaveSideAskNoteInput {
+  id?: string;
+  workspaceId: string;
+  taskId: string;
+  runId: string;
+  selectedText: string;
+  sourceProvider?: ProviderId;
+  provider: ProviderId;
+  turns: SideAskNoteTurn[];
+}

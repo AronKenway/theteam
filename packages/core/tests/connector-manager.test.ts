@@ -7,6 +7,11 @@ import {
   generatePkcePair,
   parseMcpHttpPayload,
 } from '../src/bridge/connector-manager.js';
+import {
+  formatNetworkError,
+  parseHttpProxyString,
+  shouldBypassProxy,
+} from '../src/net/proxy-fetch.js';
 import { LocalMcpBridgeHandler } from '../src/bridge/local-mcp-server.js';
 import { HarnessStore } from '../src/storage/workspace-store.js';
 import { startDaemonServer } from '../src/server/index.js';
@@ -235,6 +240,88 @@ describe('ConnectorManager OAuth 2.1 PKCE, token refresh, encrypted storage & pr
     expect(geminiPrompt).toContain('http://127.0.0.1:47821/api/connectors/<id>/tools');
     expect(geminiPrompt).toContain('http://127.0.0.1:47821/api/connectors/<id>/call');
 
+    // 6. Disconnect clears tokens but preserves RFC 7591 client_id so immediate reconnect skips /register
+    manager.disconnect('cloudflare');
+    const afterDisc = (await manager.listConnectors()).find((c) => c.id === 'cloudflare');
+    expect(afterDisc?.connected).toBe(false);
+    expect(store.getConnectorRecord('cloudflare')?.accessToken).toBeUndefined();
+    expect(store.getConnectorRecord('cloudflare')?.oauthClientId).toBe('dyn_cf_client_123');
+
+    store.close();
+  });
+
+  it('retries transient socket fetch failures during OAuth token exchange and parses Windows proxy formats', async () => {
+    expect(parseHttpProxyString('127.0.0.1:12000')).toEqual({ host: '127.0.0.1', port: 12000, authHeader: undefined });
+    expect(parseHttpProxyString('http=127.0.0.1:7890;https=127.0.0.1:7891')).toEqual({
+      host: '127.0.0.1',
+      port: 7891,
+      authHeader: undefined,
+    });
+    expect(parseHttpProxyString('socks5://127.0.0.1:1080')).toBeNull();
+    expect(shouldBypassProxy('127.0.0.1')).toBe(true);
+    expect(shouldBypassProxy('mcp.cloudflare.com')).toBe(false);
+
+    const errWithCause = Object.assign(new TypeError('fetch failed'), {
+      cause: { code: 'ECONNRESET', message: 'socket hang up' },
+    });
+    expect(formatNetworkError(errWithCause)).toContain('ECONNRESET');
+
+    const dataDir = makeTempDir('theteam-conn-retry-');
+    const store = new HarnessStore(dataDir);
+    let tokenAttempts = 0;
+
+    const flakyFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/.well-known/oauth-authorization-server')) {
+        return new Response(
+          JSON.stringify({
+            authorization_endpoint: 'https://mcp.cloudflare.com/authorize',
+            token_endpoint: 'https://mcp.cloudflare.com/token',
+            registration_endpoint: 'https://mcp.cloudflare.com/register',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === 'https://mcp.cloudflare.com/register') {
+        return new Response(JSON.stringify({ client_id: 'retry_client_1' }), {
+          status: 201,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url === 'https://mcp.cloudflare.com/token') {
+        tokenAttempts += 1;
+        if (tokenAttempts === 1) {
+          throw errWithCause;
+        }
+        return new Response(
+          JSON.stringify({ access_token: 'tok_after_retry', refresh_token: 'ref_1', expires_in: 3600 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === 'https://mcp.cloudflare.com/mcp') {
+        const rpc = JSON.parse(String(init?.body ?? '{}')) as { id?: number; method: string };
+        if (rpc.method === 'initialize') {
+          return new Response(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: {} }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json', 'mcp-session-id': 's-retry' },
+          });
+        }
+        if (rpc.method === 'notifications/initialized') return new Response('', { status: 202 });
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { tools: [] } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('Not Found', { status: 404 });
+    };
+
+    const mgr = new ConnectorManager(store, { fetchImpl: flakyFetch });
+    const started = await mgr.startOAuthFlow('cloudflare', 'http://127.0.0.1:47821');
+    expect(started.ok).toBe(true);
+    const state = new URL(started.authUrl!).searchParams.get('state');
+    const cb = await mgr.handleOAuthCallback({ code: 'one_time_code', state });
+    expect(cb.ok).toBe(true);
+    expect(tokenAttempts).toBe(2);
     store.close();
   });
 

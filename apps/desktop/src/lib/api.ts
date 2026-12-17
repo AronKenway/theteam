@@ -64,6 +64,8 @@ import type {
   RewindTaskResult,
   SaveLabEntryInput,
   SaveLiteratureConfigInput,
+  SaveSideAskNoteInput,
+  SideAskNoteRecord,
   UpdateResearchNodeInput,
   ImportVpsSessionInput,
   ImportVpsSessionResult,
@@ -1484,6 +1486,24 @@ export const daemonApi = {
     apiFetch<ConnectorCallResult>(`/api/connectors/${encodeURIComponent(id)}/call`, {
       method: 'POST',
       body: JSON.stringify({ toolName, arguments: args ?? {} }),
+    }),
+
+  // Pinned Side-Ask Margin Notes (侧边提问原文常驻批注)
+  listSideAskNotes: (taskId: string) =>
+    apiFetch<{ notes: SideAskNoteRecord[] }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/side-ask-notes`,
+    ),
+  saveSideAskNote: (input: SaveSideAskNoteInput) =>
+    apiFetch<{ note: SideAskNoteRecord }>(
+      `/api/tasks/${encodeURIComponent(input.taskId)}/side-ask-notes`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    ),
+  deleteSideAskNote: (noteId: string) =>
+    apiFetch<{ ok: boolean }>(`/api/side-ask-notes/${encodeURIComponent(noteId)}`, {
+      method: 'DELETE',
     }),
 };
 

@@ -11,6 +11,7 @@ import type {
   ConnectorToolSummary,
   ProviderId,
 } from '@theteam/shared';
+import { formatNetworkError, proxyAwareFetch } from '../net/proxy-fetch.js';
 import type { HarnessStore } from '../storage/workspace-store.js';
 
 const execFileAsync = promisify(execFile);
@@ -192,8 +193,32 @@ export class ConnectorManager {
     private readonly store: HarnessStore,
     opts?: ConnectorManagerOptions,
   ) {
-    this.fetchFn = opts?.fetchImpl ?? fetch;
+    this.fetchFn = opts?.fetchImpl ?? proxyAwareFetch;
     this.specOverrides = opts?.specOverrides ?? {};
+  }
+
+  /**
+   * Executes a fetch with automatic retry on transient socket/TLS resets (e.g. VPN flicker
+   * or campus firewall RST) so one-time OAuth codes & MCP requests don't fail on a single hiccup.
+   */
+  private async fetchWithRetry(
+    url: string,
+    init?: RequestInit,
+    maxAttempts = 3,
+  ): Promise<Response> {
+    let lastErr: unknown;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        return await this.fetchFn(url, init);
+      } catch (err) {
+        lastErr = err;
+        if (init?.signal?.aborted || attempt >= maxAttempts) {
+          throw err;
+        }
+        await new Promise((r) => setTimeout(r, 350 * attempt));
+      }
+    }
+    throw lastErr;
   }
 
   private getSpec(id: ConnectorId): ConnectorCatalogSpec {
@@ -320,7 +345,24 @@ export class ConnectorManager {
     this.getSpec(id);
     this.cancelOAuthFlow(id);
     this.mcpSessions.delete(id);
-    this.store.deleteConnectorRecord(id);
+    const existing = this.store.getConnectorRecord(id);
+    if (existing?.oauthClientId) {
+      // Wipe all access/refresh credentials cleanly while preserving the non-secret RFC 7591 client_id
+      // so re-connecting immediately doesn't hit upstream dynamic registration rate limits.
+      this.store.saveConnectorRecord(id, {
+        connected: false,
+        enabled: false,
+        accountLabel: null,
+        accessToken: null,
+        refreshToken: null,
+        expiresAt: null,
+        toolsCount: null,
+        lastVerifiedAt: null,
+        lastError: null,
+      });
+    } else {
+      this.store.deleteConnectorRecord(id);
+    }
   }
 
   cancelOAuthFlow(id: ConnectorId): void {
@@ -448,7 +490,7 @@ export class ConnectorManager {
     const redirectUri = `${cleanBase}/api/connectors/oauth/callback`;
 
     try {
-      const metaResp = await this.fetchFn(spec.oauthMetadataUrl, {
+      const metaResp = await this.fetchWithRetry(spec.oauthMetadataUrl, {
         headers: { Accept: 'application/json' },
       });
       if (!metaResp.ok) {
@@ -472,7 +514,7 @@ export class ConnectorManager {
         if (!meta.registration_endpoint) {
           return { ok: false, error: `${spec.name} 不支持动态客户端注册` };
         }
-        const regResp = await this.fetchFn(meta.registration_endpoint, {
+        const regResp = await this.fetchWithRetry(meta.registration_endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
           body: JSON.stringify({
@@ -541,7 +583,7 @@ export class ConnectorManager {
     } catch (err) {
       return {
         ok: false,
-        error: `启动 ${spec.name} OAuth 授权失败：${err instanceof Error ? err.message : String(err)}`,
+        error: `启动 ${spec.name} OAuth 授权失败：${formatNetworkError(err)}`,
       };
     }
   }
@@ -600,7 +642,7 @@ export class ConnectorManager {
         form.set('client_secret', session.clientSecret);
       }
 
-      const tokenResp = await this.fetchFn(session.tokenEndpoint, {
+      const tokenResp = await this.fetchWithRetry(session.tokenEndpoint, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
@@ -610,6 +652,14 @@ export class ConnectorManager {
       });
       if (!tokenResp.ok) {
         const errBody = (await tokenResp.text().catch(() => '')).slice(0, 240);
+        if (/invalid_client/i.test(errBody)) {
+          // Cached dynamic client expired upstream -> clear it so next attempt re-registers cleanly
+          this.store.saveConnectorRecord(session.connectorId, {
+            oauthClientId: null,
+            oauthClientSecret: null,
+            oauthRedirectUri: null,
+          });
+        }
         this.store.saveConnectorRecord(session.connectorId, {
           lastError: `换取访问令牌失败 (HTTP ${tokenResp.status})`,
         });
@@ -665,7 +715,7 @@ export class ConnectorManager {
           : `${spec.name} 授权成功，但连通性测试遇到提示：${test.error ?? '请稍后重试'}`,
       };
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = formatNetworkError(err);
       this.store.saveConnectorRecord(session.connectorId, { lastError: msg });
       return {
         ok: false,
@@ -712,7 +762,7 @@ export class ConnectorManager {
       const spec = this.getSpec(id);
       if (spec.oauthMetadataUrl && rec.oauthClientId) {
         try {
-          const metaResp = await this.fetchFn(spec.oauthMetadataUrl, {
+          const metaResp = await this.fetchWithRetry(spec.oauthMetadataUrl, {
             headers: { Accept: 'application/json' },
           });
           if (metaResp.ok) {
@@ -723,7 +773,7 @@ export class ConnectorManager {
               client_id: rec.oauthClientId,
             });
             if (rec.oauthClientSecret) form.set('client_secret', rec.oauthClientSecret);
-            const resp = await this.fetchFn(meta.token_endpoint, {
+            const resp = await this.fetchWithRetry(meta.token_endpoint, {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/x-www-form-urlencoded',
@@ -766,7 +816,7 @@ export class ConnectorManager {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 18_000);
     try {
-      const resp = await this.fetchFn(spec.mcpUrl, {
+      const resp = await this.fetchWithRetry(spec.mcpUrl, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

@@ -244,6 +244,11 @@ export function detectWidgetSurfaceTheme(
   return appIsDark ? 'dark' : 'light';
 }
 
+export function clampCanvasZoom(scale: number): number {
+  if (!Number.isFinite(scale)) return 1;
+  return Math.max(0.25, Math.min(4, Math.round(scale * 100) / 100));
+}
+
 export function resolveWidgetPalette(
   prismTheme: PrismThemeKey,
   effectiveSurface: WidgetSurfaceTheme,
@@ -280,12 +285,37 @@ export function buildInteractiveWidgetSrcDoc(
   const resizeScript = `<script>
 (function(){
   var id=${JSON.stringify(widgetId)};
+  var scale=1;
+  function clamp(v){return Math.max(0.25,Math.min(4,Math.round(v*100)/100));}
   function report(){
     try{
       var h=Math.max(document.documentElement?document.documentElement.scrollHeight:0, document.body?document.body.scrollHeight:0);
-      if(h>0){parent.postMessage({type:'theteam-widget-height',widgetId:id,height:h},'*');}
+      if(h>0){parent.postMessage({type:'theteam-widget-height',widgetId:id,height:Math.ceil(h*scale)},'*');}
     }catch(e){}
   }
+  function applyZoom(next){
+    scale=clamp(next);
+    try{document.documentElement.style.zoom=String(scale);}catch(e){}
+    try{parent.postMessage({type:'theteam-widget-zoom',widgetId:id,scale:scale},'*');}catch(e){}
+    setTimeout(report,40);
+  }
+  window.addEventListener('wheel',function(e){
+    if(!e.ctrlKey&&!e.metaKey)return;
+    e.preventDefault();
+    var factor=e.deltaY<0?1.12:1/1.12;
+    applyZoom(scale*factor);
+  },{passive:false,capture:true});
+  window.addEventListener('keydown',function(e){
+    if(!e.ctrlKey&&!e.metaKey)return;
+    if(e.key==='0'){e.preventDefault();applyZoom(1);}
+    else if(e.key==='='||e.key==='+'){e.preventDefault();applyZoom(scale*1.15);}
+    else if(e.key==='-'){e.preventDefault();applyZoom(scale/1.15);}
+  });
+  window.addEventListener('message',function(e){
+    var d=e.data;
+    if(!d||d.type!=='theteam-widget-set-zoom'||d.widgetId!==id)return;
+    if(typeof d.scale==='number'&&isFinite(d.scale))applyZoom(d.scale);
+  });
   window.addEventListener('load',report);
   window.addEventListener('resize',report);
   if(typeof ResizeObserver!=='undefined'){

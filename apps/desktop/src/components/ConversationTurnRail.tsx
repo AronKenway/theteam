@@ -1,6 +1,12 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Bookmark, ChevronUp, Loader2 } from 'lucide-react';
+import { Bookmark, ChevronUp, Loader2, Pin } from 'lucide-react';
+import type { SideAskNoteRecord } from '@theteam/shared';
+import {
+  countUnloadedPinnedNotes,
+  extractSideAskNoteSummary,
+  groupNotesByRunId,
+} from '../lib/sideAskNotes';
 import {
   buildTurnNavItems,
   clampPopoverTop,
@@ -17,6 +23,8 @@ interface ConversationTurnRailProps {
   visibleRuns: TurnNavSourceRun[];
   runBubbleMeta: TurnNavBubbleMeta[];
   scrollContainerRef: React.RefObject<HTMLDivElement | null>;
+  pinnedNotes?: SideAskNoteRecord[];
+  onOpenPinnedNote?: (note: SideAskNoteRecord) => void;
   hasMoreRuns?: boolean;
   loadingMoreRuns?: boolean;
   remainingEarlierCount?: number;
@@ -56,6 +64,8 @@ export const ConversationTurnRail = memo(function ConversationTurnRail({
   visibleRuns,
   runBubbleMeta,
   scrollContainerRef,
+  pinnedNotes = [],
+  onOpenPinnedNote,
   hasMoreRuns = false,
   loadingMoreRuns = false,
   remainingEarlierCount = 0,
@@ -64,6 +74,15 @@ export const ConversationTurnRail = memo(function ConversationTurnRail({
   const items = useMemo(
     () => buildTurnNavItems(visibleRuns, runBubbleMeta),
     [visibleRuns, runBubbleMeta],
+  );
+  const notesByRunId = useMemo(() => groupNotesByRunId(pinnedNotes), [pinnedNotes]);
+  const visibleRunIdSet = useMemo(
+    () => new Set(visibleRuns.map((r) => r.record.id)),
+    [visibleRuns],
+  );
+  const unloadedNotesCount = useMemo(
+    () => countUnloadedPinnedNotes(pinnedNotes, visibleRunIdSet),
+    [pinnedNotes, visibleRunIdSet],
   );
 
   const [activeRunId, setActiveRunId] = useState<string | null>(() =>
@@ -255,13 +274,23 @@ export const ConversationTurnRail = memo(function ConversationTurnRail({
     [taskKey],
   );
 
-  // Only show once there are at least 2 turns (or older paginated turns available)
-  if (items.length < 2 && !hasMoreRuns) {
+  // Only show once there are at least 2 turns (or older paginated turns / pinned notes available)
+  if (items.length < 2 && !hasMoreRuns && pinnedNotes.length === 0) {
     return null;
   }
 
+  const getTurnNotes = (item: TurnNavItem): SideAskNoteRecord[] => {
+    const out: SideAskNoteRecord[] = [];
+    for (const rid of item.runIds) {
+      const list = notesByRunId.get(rid);
+      if (list) out.push(...list);
+    }
+    return out;
+  };
+
   const hoveredItem = hovered !== null ? items[hovered.index] ?? null : null;
   const hoveredBookmarked = hoveredItem ? bookmarkedSet.has(hoveredItem.runId) : false;
+  const hoveredNotes = hoveredItem ? getTurnNotes(hoveredItem) : [];
 
   return (
     <>
@@ -278,16 +307,21 @@ export const ConversationTurnRail = memo(function ConversationTurnRail({
             disabled={loadingMoreRuns}
             onClick={onLoadEarlierRuns}
             title={
-              remainingEarlierCount > 0
-                ? `加载更早的对话（还有 ${remainingEarlierCount} 轮未加载）`
-                : '加载更早的对话'
+              unloadedNotesCount > 0
+                ? `加载更早的对话（含 ${unloadedNotesCount} 条已钉批注${remainingEarlierCount > 0 ? ` · 还有 ${remainingEarlierCount} 轮` : ''}）`
+                : remainingEarlierCount > 0
+                  ? `加载更早的对话（还有 ${remainingEarlierCount} 轮未加载）`
+                  : '加载更早的对话'
             }
-            className="mb-1 flex h-5 w-6 items-center justify-start pl-0.5 text-[var(--text-muted)] transition hover:text-[var(--accent)] disabled:opacity-50"
+            className="relative mb-1 flex h-5 w-6 items-center justify-start pl-0.5 text-[var(--text-muted)] transition hover:text-[var(--accent)] disabled:opacity-50"
           >
             {loadingMoreRuns ? (
               <Loader2 className="h-3 w-3 animate-spin" />
             ) : (
               <ChevronUp className="h-3.5 w-3.5" />
+            )}
+            {unloadedNotesCount > 0 && !loadingMoreRuns && (
+              <span className="absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-full bg-amber-400" />
             )}
           </button>
         )}
@@ -298,11 +332,13 @@ export const ConversationTurnRail = memo(function ConversationTurnRail({
             const isHovered = hovered?.index === idx;
             const dist = hovered !== null ? Math.abs(hovered.index - idx) : 99;
             const isBookmarked = bookmarkedSet.has(item.runId);
+            const turnNotesCount = getTurnNotes(item).length;
+            const hasNotes = turnNotesCount > 0;
 
             // Compute silky magnetic tick width & color (matches Codex left rail aesthetic)
             let widthPx = item.isSystemTurn ? 5 : 8;
             let heightPx = 2;
-            if (isBookmarked) widthPx = Math.max(widthPx, 11);
+            if (isBookmarked || hasNotes) widthPx = Math.max(widthPx, 11);
             if (isActive) widthPx = Math.max(widthPx, 13);
             if (dist === 2) widthPx = Math.max(widthPx, 10);
             if (dist === 1) widthPx = Math.max(widthPx, 13);
@@ -313,9 +349,11 @@ export const ConversationTurnRail = memo(function ConversationTurnRail({
 
             let barColorClass = 'bg-[var(--text-muted)]/38';
             if (isHovered) {
-              barColorClass = isBookmarked ? 'bg-amber-400' : 'bg-[var(--text-primary)]';
+              barColorClass = isBookmarked || hasNotes ? 'bg-amber-400' : 'bg-[var(--text-primary)]';
             } else if (isBookmarked) {
               barColorClass = isActive ? 'bg-amber-400' : 'bg-amber-400/80';
+            } else if (hasNotes) {
+              barColorClass = isActive ? 'bg-amber-400' : 'bg-amber-400/75';
             } else if (item.isRunning) {
               barColorClass = 'bg-[var(--accent)]';
             } else if (isActive) {
@@ -335,7 +373,7 @@ export const ConversationTurnRail = memo(function ConversationTurnRail({
                 onFocus={(e) => handleTickEnter(idx, e.currentTarget)}
                 onBlur={scheduleClose}
                 onClick={() => jumpToTurn(item)}
-                className="group/tick flex h-[11px] w-[26px] shrink-0 cursor-pointer items-center justify-start pl-0.5 focus:outline-none"
+                className="group/tick flex h-[11px] w-[28px] shrink-0 cursor-pointer items-center justify-start gap-1 pl-0.5 focus:outline-none"
               >
                 <span
                   style={{ width: `${widthPx}px`, height: `${heightPx}px` }}
@@ -343,6 +381,9 @@ export const ConversationTurnRail = memo(function ConversationTurnRail({
                     item.isRunning ? 'animate-pulse' : ''
                   }`}
                 />
+                {hasNotes && (
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.75)]" />
+                )}
               </button>
             );
           })}
@@ -391,6 +432,34 @@ export const ConversationTurnRail = memo(function ConversationTurnRail({
               <p className="mt-1.5 line-clamp-3 text-[11.5px] leading-[1.52] text-[var(--text-muted)] break-words">
                 {hoveredItem.snippet}
               </p>
+            )}
+
+            {/* Pinned Side-Ask Margin Tips Preview (click to jump + open) */}
+            {hoveredNotes.length > 0 && (
+              <div className="mt-2 space-y-1 rounded-lg border border-amber-500/30 bg-amber-500/8 p-1.5">
+                <div className="flex items-center gap-1 text-[10px] font-semibold text-amber-400">
+                  <Pin className="h-2.5 w-2.5" />
+                  <span>{hoveredNotes.length} 条侧边批注（点击直达）</span>
+                </div>
+                {hoveredNotes.slice(0, 3).map((note) => {
+                  const s = extractSideAskNoteSummary(note);
+                  return (
+                    <button
+                      key={note.id}
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        jumpToTurn(hoveredItem);
+                        setHovered(null);
+                        onOpenPinnedNote?.(note);
+                      }}
+                      className="block w-full truncate rounded px-1.5 py-0.5 text-left text-[10.5px] text-[var(--text-secondary)] transition hover:bg-amber-500/15 hover:text-[var(--text-primary)]"
+                    >
+                      “{s.quotePreview}”{s.answerPreview ? ` · ${s.answerPreview}` : ''}
+                    </button>
+                  );
+                })}
+              </div>
             )}
 
             {/* Compact footer: turn number + model badges + timestamp */}

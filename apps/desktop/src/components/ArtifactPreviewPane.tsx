@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Check,
@@ -11,12 +11,14 @@ import {
   FolderOpen,
   Globe,
   Image as ImageIcon,
+  Minus,
   Plus,
   Presentation,
   RefreshCw,
 } from 'lucide-react';
 import type { ArtifactItem, WorkspaceConfig } from '@theteam/shared';
 import { copyFileToClipboard, copyTextToClipboard, daemonApi, openExternalPath, revealInExplorer } from '../lib/api';
+import { clampCanvasZoom } from '../lib/markdownHelpers';
 import { ArtifactContextMenu, type ArtifactMenuState } from './ArtifactContextMenu';
 import { ImageLightbox } from './ImageLightbox';
 import { RichMarkdown } from './RichMarkdown';
@@ -46,6 +48,38 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
   const [contextMenu, setContextMenu] = useState<ArtifactMenuState | null>(null);
   const [copyToast, setCopyToast] = useState<string | null>(null);
   const [imageLightboxOpen, setImageLightboxOpen] = useState(false);
+  const [htmlZoom, setHtmlZoom] = useState(1);
+  const htmlIframeRef = useRef<HTMLIFrameElement>(null);
+
+  const sendHtmlArtifactZoom = (nextScale: number) => {
+    const clamped = clampCanvasZoom(nextScale);
+    setHtmlZoom(clamped);
+    try {
+      htmlIframeRef.current?.contentWindow?.postMessage(
+        { type: 'theteam-artifact-set-zoom', artifactId: selectedArtifact?.id, scale: clamped },
+        '*',
+      );
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    setHtmlZoom(1);
+  }, [selectedArtifact?.id, frameKey]);
+
+  useEffect(() => {
+    const onMsg = (ev: MessageEvent) => {
+      const data = ev.data as { type?: string; artifactId?: string; scale?: number } | null;
+      if (!data || data.type !== 'theteam-artifact-zoom') return;
+      if (data.artifactId && selectedArtifact && data.artifactId !== selectedArtifact.id) return;
+      if (typeof data.scale === 'number' && Number.isFinite(data.scale)) {
+        setHtmlZoom(clampCanvasZoom(data.scale));
+      }
+    };
+    window.addEventListener('message', onMsg);
+    return () => window.removeEventListener('message', onMsg);
+  }, [selectedArtifact]);
 
   const showCopyToast = (msg: string) => {
     setCopyToast(msg);
@@ -244,6 +278,34 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
                 </span>
               </div>
               <div className="flex shrink-0 items-center gap-1">
+                {selectedArtifact.kind === 'html' && (
+                  <div
+                    title="按住 Ctrl + 鼠标滚轮可自由缩放画布（25%~400%），点击百分比复位 100%"
+                    className="mr-0.5 inline-flex items-center overflow-hidden rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)]"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => sendHtmlArtifactZoom(htmlZoom / 1.15)}
+                      className="px-1.5 py-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      <Minus className="h-3 w-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => sendHtmlArtifactZoom(1)}
+                      className="min-w-[42px] px-1 py-1 font-mono text-[10.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      {Math.round(htmlZoom * 100)}%
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => sendHtmlArtifactZoom(htmlZoom * 1.15)}
+                      className="px-1.5 py-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      <Plus className="h-3 w-3" />
+                    </button>
+                  </div>
+                )}
                 <button
                   type="button"
                   onClick={async () => {
@@ -302,8 +364,13 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
             >
               {(selectedArtifact.kind === 'html' || selectedArtifact.kind === 'pdf') && rawUrl && (
                 <iframe
+                  ref={selectedArtifact.kind === 'html' ? htmlIframeRef : undefined}
                   key={`${selectedArtifact.id}-${frameKey}`}
-                  src={rawUrl}
+                  src={
+                    selectedArtifact.kind === 'html'
+                      ? `${rawUrl}${rawUrl.includes('?') ? '&' : '?'}previewZoom=1`
+                      : rawUrl
+                  }
                   title={selectedArtifact.title}
                   className="h-full w-full border-0 bg-white"
                   sandbox={

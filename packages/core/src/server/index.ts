@@ -35,6 +35,7 @@ import type {
   SaveLabEntryInput,
   SaveLiteratureConfigInput,
   SaveNasStorageInput,
+  SaveSideAskNoteInput,
   SaveVpsProfileInput,
   RemoteAccessConfig,
   SideAskInput,
@@ -135,6 +136,44 @@ function renderOAuthCallbackHtml(params: { ok: boolean; connectorName?: string; 
   ${params.ok ? '<script>setTimeout(function(){try{window.close();}catch(e){}}, 1600);</script>' : ''}
 </body>
 </html>`;
+}
+
+function injectHtmlPreviewZoomBridge(html: string, artifactId: string): string {
+  const zoomScript = `<script data-theteam-preview-zoom="1">(function(){
+var aid=${JSON.stringify(artifactId)};
+var scale=1;
+function clamp(v){return Math.max(0.25,Math.min(4,Math.round(v*100)/100));}
+function apply(next){
+  scale=clamp(next);
+  try{document.documentElement.style.zoom=String(scale);}catch(e){}
+  try{window.parent.postMessage({type:'theteam-artifact-zoom',artifactId:aid,scale:scale},'*');}catch(e){}
+}
+window.addEventListener('wheel',function(e){
+  if(!e.ctrlKey&&!e.metaKey)return;
+  e.preventDefault();
+  var factor=e.deltaY<0?1.12:1/1.12;
+  apply(scale*factor);
+},{passive:false,capture:true});
+window.addEventListener('keydown',function(e){
+  if(!e.ctrlKey&&!e.metaKey)return;
+  if(e.key==='0'){e.preventDefault();apply(1);}
+  else if(e.key==='='||e.key==='+'){e.preventDefault();apply(scale*1.15);}
+  else if(e.key==='-'){e.preventDefault();apply(scale/1.15);}
+});
+window.addEventListener('message',function(e){
+  var d=e.data;
+  if(!d||d.type!=='theteam-artifact-set-zoom')return;
+  if(d.artifactId&&d.artifactId!==aid)return;
+  if(typeof d.scale==='number'&&isFinite(d.scale))apply(d.scale);
+});
+})();</script>`;
+  if (/<\/body>/i.test(html)) {
+    return html.replace(/<\/body>/i, `${zoomScript}</body>`);
+  }
+  if (/<\/html>/i.test(html)) {
+    return html.replace(/<\/html>/i, `${zoomScript}</html>`);
+  }
+  return `${html}\n${zoomScript}`;
 }
 
 export interface DaemonServerOptions {
@@ -1629,7 +1668,54 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         if (!item || !fs.existsSync(item.localPath)) {
           return sendJson(res, 404, { error: 'Artifact not found' });
         }
+        if (url.searchParams.get('previewZoom') === '1' && item.kind === 'html') {
+          try {
+            const st = fs.statSync(item.localPath);
+            if (st.size <= 10 * 1024 * 1024) {
+              const rawHtml = fs.readFileSync(item.localPath, 'utf8');
+              const withZoom = injectHtmlPreviewZoomBridge(rawHtml, item.id);
+              const buf = Buffer.from(withZoom, 'utf8');
+              res.writeHead(200, {
+                'Content-Type': 'text/html; charset=utf-8',
+                'Content-Length': buf.length,
+                'Cache-Control': 'no-cache',
+              });
+              res.end(buf);
+              return;
+            }
+          } catch {
+            // fall through to standard streaming
+          }
+        }
         return streamFileWithRange(req, res, item.localPath, item.mimeType);
+      }
+
+      // ---- Pinned Side-Ask Margin Notes (侧边提问原文常驻批注) ----
+      const taskNotesMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/side-ask-notes$/);
+      if (taskNotesMatch) {
+        const taskId = decodeURIComponent(taskNotesMatch[1]);
+        if (method === 'GET') {
+          const notes = orchestrator.store.listSideAskNotes(taskId);
+          return sendJson(res, 200, { notes });
+        }
+        if (method === 'POST') {
+          const body = await readJsonBody<SaveSideAskNoteInput>(req);
+          if (!body.runId?.trim() || !body.selectedText?.trim()) {
+            return sendJson(res, 400, { error: 'runId and selectedText are required' });
+          }
+          const note = orchestrator.store.saveSideAskNote({
+            ...body,
+            taskId,
+          });
+          return sendJson(res, 200, { note });
+        }
+      }
+
+      const singleNoteMatch = pathname.match(/^\/api\/side-ask-notes\/([^/]+)$/);
+      if (method === 'DELETE' && singleNoteMatch) {
+        const noteId = decodeURIComponent(singleNoteMatch[1]);
+        const ok = orchestrator.store.deleteSideAskNote(noteId);
+        return sendJson(res, 200, { ok });
       }
 
       // ---- Compute Nodes (Local + Remote GPU / Lab Workstations) ----
