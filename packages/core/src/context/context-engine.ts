@@ -213,12 +213,26 @@ export class ContextEngine {
       ? [memoryItem, ...research.prefixItems, specItem]
       : [specItem, memoryItem];
 
+    // Fetch recent completed runs ONCE via bounded SQL instead of loading full task history twice.
+    const excludeCount = options?.excludeRecentTurnRunIds?.length ?? 0;
+    const recentCompleted = this.store.listRecentCompletedRuns(
+      taskId,
+      Math.max(12, RECENT_TURNS_MAX_COUNT + excludeCount + 4),
+    );
+    const excludeSet = excludeCount > 0 ? new Set(options!.excludeRecentTurnRunIds!) : null;
+    const filteredCompleted = excludeSet
+      ? recentCompleted.runs.filter((r) => !excludeSet.has(r.id))
+      : recentCompleted.runs;
+    const effectiveCompletedCount = Math.max(
+      filteredCompleted.length,
+      recentCompleted.totalCompletedCount - (recentCompleted.runs.length - filteredCompleted.length),
+    );
+
     if (imported.recent.trim()) {
       const isRewindOrBranchSnapshot = /^#\s*(撤回|分支)/.test(imported.recent.trim());
       const staleSnapshot = this.isImportedRecentSuperseded(
-        taskId,
+        filteredCompleted,
         imported.recent,
-        options?.excludeRecentTurnRunIds,
       );
       const baseLabel = isRewindOrBranchSnapshot
         ? '撤回/分支快照 · 历史原话'
@@ -281,9 +295,9 @@ export class ContextEngine {
     });
 
     const recentTurns = this.buildRecentTurnsDigest(
-      taskId,
+      filteredCompleted,
+      effectiveCompletedCount,
       imported.recent,
-      options?.excludeRecentTurnRunIds,
     );
     if (recentTurns) {
       items.push({
@@ -297,7 +311,11 @@ export class ContextEngine {
       });
     }
 
-    const diffText = await readGitDiffSafe(ws.rootPath);
+    // Only spawn `git diff` when the caller actually requests it (avoids 4-16s SMB/NAS hangs on every chat switch).
+    const wantsGitDiff =
+      Boolean(options?.includeGitDiff) ||
+      Boolean(options?.overrides?.some((o) => o.id === 'git-diff' && o.enabled === true));
+    const diffText = wantsGitDiff ? await readGitDiffSafe(ws.rootPath) : '';
     if (diffText) {
       const sanitizedDiff = mapper.sanitizeOutput(diffText);
       items.push({
@@ -358,20 +376,10 @@ export class ContextEngine {
    * `recent-turns` hot window already covers live context and the stale snapshot should default off.
    */
   private isImportedRecentSuperseded(
-    taskId: string,
+    completed: Array<{ userMessage: string; finalText: string }>,
     importedRecent: string,
-    excludeRunIds?: string[],
   ): boolean {
     if (!importedRecent.trim()) return false;
-    const excludeSet = excludeRunIds?.length ? new Set(excludeRunIds) : null;
-    const completed = this.store
-      .listRuns(taskId)
-      .filter(
-        (r) =>
-          r.status === 'completed' &&
-          !(excludeSet && excludeSet.has(r.id)) &&
-          (r.userMessage.trim() || r.finalText.trim()),
-      );
     if (completed.length < 4) return false;
     const newestFour = completed.slice(-4);
     for (const run of newestFour) {
@@ -390,19 +398,10 @@ export class ContextEngine {
    * Skips automatically when `importedRecent` already captures the latest completed turn (e.g. right after branching).
    */
   private buildRecentTurnsDigest(
-    taskId: string,
+    completed: Array<{ provider: string; startedAt?: string; userMessage: string; finalText: string }>,
+    totalCompletedCount: number,
     importedRecent: string,
-    excludeRunIds?: string[],
   ): { content: string; turnCount: number } | null {
-    const excludeSet = excludeRunIds?.length ? new Set(excludeRunIds) : null;
-    const completed = this.store
-      .listRuns(taskId)
-      .filter(
-        (r) =>
-          r.status === 'completed' &&
-          !(excludeSet && excludeSet.has(r.id)) &&
-          (r.userMessage.trim() || r.finalText.trim()),
-      );
     if (completed.length === 0) return null;
 
     // Avoid duplicating turns right after branchTaskFromRun / rewindTaskFromRun snapshotted imported-recent.md
@@ -435,7 +434,7 @@ export class ContextEngine {
 
       const speaker = PROVIDER_SHORT_LABEL[run.provider] ?? run.provider;
       const ts = run.startedAt ? run.startedAt.replace('T', ' ').slice(0, 16) : '';
-      const turnNumber = completed.length - rankFromEnd;
+      const turnNumber = Math.max(1, totalCompletedCount - rankFromEnd);
 
       const block = [
         `#### [第 ${turnNumber} 轮${ts ? ` · ${ts}` : ''} · @${speaker}]`,

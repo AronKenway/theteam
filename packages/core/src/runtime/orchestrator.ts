@@ -75,6 +75,7 @@ import { ComputeWatchdog } from '../bridge/compute-watchdog.js';
 import { LiteratureService } from '../bridge/literature-service.js';
 import { ConnectorManager } from '../bridge/connector-manager.js';
 import { NasStorageManager } from '../bridge/nas-storage.js';
+import { GDriveStorageManager } from '../bridge/gdrive-storage.js';
 import {
   extractReferencedPs1Paths,
   lintPowerShellScript,
@@ -515,6 +516,7 @@ export class HarnessOrchestrator extends EventEmitter {
   readonly literature: LiteratureService;
   readonly connectors: ConnectorManager;
   readonly nasStorage: NasStorageManager;
+  readonly gdriveStorage: GDriveStorageManager;
   readonly computeWatchdog: ComputeWatchdog;
   readonly fileCheckpoints: FileCheckpointManager;
   readonly concurrency = new ConcurrencyController();
@@ -522,6 +524,10 @@ export class HarnessOrchestrator extends EventEmitter {
   readonly questions = new QuestionGate();
   private readonly adapters: Map<ProviderId, WorkerAdapter>;
   private readonly activeControllers = new Map<string, AbortController>();
+  private readonly activeRunStreams = new Map<
+    string,
+    { text: string; thinking: string; liveStatus?: string; updatedAt: number }
+  >();
   private readonly activeComputeBridges = new Map<string, ComputeToolBridge>();
   private readonly activePeerBridges = new Map<
     string,
@@ -623,6 +629,7 @@ export class HarnessOrchestrator extends EventEmitter {
     this.literature = new LiteratureService(this.store);
     this.connectors = new ConnectorManager(this.store);
     this.nasStorage = new NasStorageManager(this.store, this.compute);
+    this.gdriveStorage = new GDriveStorageManager(this.store, this.compute);
     this.fileCheckpoints = new FileCheckpointManager(this.store.dataDir);
     this.computeWatchdog = new ComputeWatchdog(this.store, this.compute, {
       onWatchUpdated: (ev) => {
@@ -638,12 +645,40 @@ export class HarnessOrchestrator extends EventEmitter {
         }
       },
       onJobCompleted: async (watch) => {
-        // Never recursively auto-archive a finished NAS transfer watch job!
-        if (watch.jobId.startsWith('nas-')) return null;
+        // Never recursively auto-archive a finished NAS/GDrive transfer watch job!
+        if (watch.jobId.startsWith('nas-') || watch.jobId.startsWith('gdrive-')) return null;
+        const backend = this.gdriveStorage.resolveBackendForNode(watch.nodeId, 'auto');
+        if (!backend) return null;
+        const ws = this.store.getWorkspace(watch.workspaceId);
+        if (backend === 'gdrive') {
+          const mode = this.gdriveStorage.getEffectiveNodeSyncMode(watch.nodeId);
+          if (mode === 'off') return null;
+          const cfg = this.gdriveStorage.getConfig();
+          try {
+            const res = await this.gdriveStorage.pushToGDrive({
+              nodeId: watch.nodeId,
+              jobId: watch.jobId,
+              projectName: ws?.name,
+              label: watch.label,
+              localDir: watch.nodeId === 'local' ? ws?.rootPath : undefined,
+              minFileSizeMb: mode === 'large-only' ? cfg.largeFileThresholdMb : 0,
+              waitSeconds: 30,
+            });
+            if (res.ok && res.background && res.transferJobId) {
+              return `[Google Drive 后台自动归档已启动] ${res.remoteNasDir}（后台传输任务 ${res.transferJobId}，无时间上限）`;
+            }
+            if (res.ok) {
+              return `[Google Drive 已自动归档] ${res.remoteNasDir}（${res.transferredFiles.length} 个文件，${res.speedMBps} MB/s）`;
+            }
+            return `[Google Drive 自动归档未执行] ${res.error ?? '未连通'}（计算结果已安全保留在节点本地盘）`;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            return `[Google Drive 自动归档跳过] ${msg}（计算结果已安全保留在节点本地盘）`;
+          }
+        }
         const mode = this.nasStorage.getEffectiveNodeSyncMode(watch.nodeId);
         if (mode === 'off') return null;
         const cfg = this.nasStorage.getConfig();
-        const ws = this.store.getWorkspace(watch.workspaceId);
         try {
           const res = await this.nasStorage.pushToNas({
             nodeId: watch.nodeId,
@@ -3277,14 +3312,100 @@ export class HarnessOrchestrator extends EventEmitter {
     };
   }
 
+  /**
+   * Returns persisted run events plus an in-memory snapshot of already-streamed `thinking` and `text`
+   * for runs that are still in flight. This keeps SQLite free of per-token delta bloat while ensuring
+   * switching chats, refreshing, or WS reconnecting mid-stream never truncates the opening of a reply
+   * (e.g. losing the opening ```html-widget fence or live thought stream).
+   */
+  private appendLiveSnapshotEvents(runId: string, persisted: NormalizedEvent[]): NormalizedEvent[] {
+    const live = this.activeRunStreams.get(runId);
+    if (!live || (!live.thinking && !live.text && !live.liveStatus)) {
+      return persisted;
+    }
+    const out: NormalizedEvent[] = [...persisted];
+    if (live.liveStatus) {
+      out.push({
+        type: 'status.updated',
+        runId,
+        status: live.liveStatus,
+        ts: live.updatedAt,
+      });
+    }
+    if (live.thinking) {
+      out.push({
+        type: 'thinking.delta',
+        runId,
+        delta: live.thinking,
+        ts: live.updatedAt,
+      });
+    }
+    if (live.text) {
+      out.push({
+        type: 'text.delta',
+        runId,
+        delta: live.text,
+        ts: live.updatedAt,
+      });
+    }
+    return out;
+  }
+
+  getRunEventsWithLiveSnapshot(runId: string): NormalizedEvent[] {
+    const persisted = this.store.listRunEvents(runId);
+    return this.appendLiveSnapshotEvents(runId, persisted);
+  }
+
+  getRunEventsBatchWithLiveSnapshots(runIds: string[]): Record<string, NormalizedEvent[]> {
+    const batch = this.store.listRunEventsBatch(runIds);
+    for (const rid of Object.keys(batch)) {
+      batch[rid] = this.appendLiveSnapshotEvents(rid, batch[rid]);
+    }
+    return batch;
+  }
+
   private emitEvent(event: NormalizedEvent): void {
     if (event.type === 'quota.updated') {
       this.store.saveProviderQuota(event.quota);
+      this.emit('event', event);
+      return;
     }
-    // High-frequency streaming token deltas are broadcast live over WS and finalized into runs.final_text;
-    // skipping per-token SQLite inserts prevents 300k+ row DB bloat and keeps daemon I/O snappy.
-    if (event.type !== 'text.delta' && event.type !== 'thinking.delta') {
-      this.store.appendRunEvent(event);
+    // High-frequency streaming token deltas and ephemeral status/usage ticks are kept in memory / WS only;
+    // final text & token totals live on `runs`, preventing tens of thousands of noise rows in `run_events`.
+    if (event.type === 'text.delta' || event.type === 'thinking.delta' || event.type === 'status.updated') {
+      let buf = this.activeRunStreams.get(event.runId);
+      if (!buf) {
+        buf = { text: '', thinking: '', updatedAt: event.ts };
+        this.activeRunStreams.set(event.runId, buf);
+      }
+      if (event.type === 'text.delta' && event.delta) {
+        buf.text += event.delta;
+        buf.updatedAt = event.ts;
+      } else if (event.type === 'thinking.delta' && event.delta) {
+        buf.thinking += event.delta;
+        buf.updatedAt = event.ts;
+      } else if (event.type === 'status.updated') {
+        buf.liveStatus = event.status;
+        buf.updatedAt = event.ts;
+      }
+    } else if (event.type === 'usage.updated') {
+      // Broadcast live only; final usage numbers are persisted on `runs` when the run finishes.
+    } else {
+      if (event.type === 'run.completed' || event.type === 'run.cancelled') {
+        this.activeRunStreams.delete(event.runId);
+      }
+      // Keep run_events lean: runs.final_text already persists full finalText on completion.
+      const eventToPersist =
+        event.type === 'run.completed' && event.finalText !== undefined
+          ? {
+              type: event.type,
+              runId: event.runId,
+              sessionId: event.sessionId,
+              exitCode: event.exitCode,
+              ts: event.ts,
+            }
+          : event;
+      this.store.appendRunEvent(eventToPersist);
     }
     this.emit('event', event);
   }
@@ -4096,12 +4217,16 @@ export class HarnessOrchestrator extends EventEmitter {
               workspaceId: request.workspaceId,
             })) ?? undefined;
           const nasSummary = this.nasStorage.buildSanitizedPromptSummary();
-          if (computeSummary && nasSummary) {
-            request.computeContextSummary = `${computeSummary}\n\n<nas_storage>\n${nasSummary}\n</nas_storage>`;
-          } else if (computeSummary) {
-            request.computeContextSummary = computeSummary;
-          } else if (nasSummary) {
-            request.computeContextSummary = `<nas_storage>\n${nasSummary}\n</nas_storage>`;
+          const gdriveSummary = this.gdriveStorage.buildSanitizedPromptSummary(
+            this.store.listComputeNodes(),
+            Boolean(nasSummary),
+          );
+          const summaryParts: string[] = [];
+          if (computeSummary) summaryParts.push(computeSummary);
+          if (nasSummary) summaryParts.push(`<nas_storage>\n${nasSummary}\n</nas_storage>`);
+          if (gdriveSummary) summaryParts.push(`<gdrive_storage>\n${gdriveSummary}\n</gdrive_storage>`);
+          if (summaryParts.length > 0) {
+            request.computeContextSummary = summaryParts.join('\n\n');
           }
         } catch {
           // non-fatal if telemetry probe fails
@@ -4371,6 +4496,7 @@ export class HarnessOrchestrator extends EventEmitter {
         runId: request.runId,
         sessionId: result.sessionId,
         exitCode: result.exitCode,
+        finalText: result.finalText,
         ts: Date.now(),
       });
 
@@ -4437,6 +4563,7 @@ export class HarnessOrchestrator extends EventEmitter {
       return { ok: false, finalText: '', errorMessage: wasAborted ? undefined : message };
     } finally {
       this.activeControllers.delete(request.runId);
+      this.activeRunStreams.delete(request.runId);
       this.activeComputeBridges.delete(request.runId);
       this.activePeerBridges.delete(request.runId);
       this.activeQuestionBridges.delete(request.runId);
@@ -5204,15 +5331,22 @@ export class HarnessOrchestrator extends EventEmitter {
         );
       },
 
-      ...(this.nasStorage.getConfig().enabled && this.nasStorage.getConfig().host
+      ...((this.nasStorage.getConfig().enabled && this.nasStorage.getConfig().host) ||
+      (this.gdriveStorage.getConfig().enabled && this.gdriveStorage.getConfig().authenticated)
         ? {
-            nasList: async (req: { path?: string }) => {
-              const listing = await this.nasStorage.listEntries(req.path || '/');
-              return JSON.stringify(listing, null, 2);
+            nasList: async (req: { path?: string; storage?: 'auto' | 'nas' | 'gdrive' }) => {
+              const backend = this.gdriveStorage.resolveBackendForNode('local', req.storage);
+              if (!backend) throw new Error('尚未启用 NAS 或 Google Drive 共享存储中转。');
+              const listing =
+                backend === 'gdrive'
+                  ? await this.gdriveStorage.listEntries(req.path || '/')
+                  : await this.nasStorage.listEntries(req.path || '/');
+              return JSON.stringify({ ...listing, storageBackend: backend }, null, 2);
             },
             nasPush: async (req: {
               nodeId?: string;
               jobId?: string;
+              storage?: 'auto' | 'nas' | 'gdrive';
               paths?: string[];
               label?: string;
               remoteDir?: string;
@@ -5226,9 +5360,12 @@ export class HarnessOrchestrator extends EventEmitter {
                 : req.jobId && !req.jobId.startsWith('loc-')
                   ? resolveNode(undefined, req.jobId).id
                   : 'local';
-              const res = await this.nasStorage.pushToNas({
+              const backend = this.gdriveStorage.resolveBackendForNode(targetNodeId, req.storage);
+              if (!backend) throw new Error('目标节点没有可用的共享存储中转（请启用 NAS 或 Google Drive 中转）。');
+              const pushPayload = {
                 nodeId: targetNodeId,
                 jobId: req.jobId,
+                storage: backend,
                 paths: req.paths,
                 label: req.label,
                 remoteDir: req.remoteDir,
@@ -5238,7 +5375,12 @@ export class HarnessOrchestrator extends EventEmitter {
                 waitSeconds: req.waitSeconds ?? 55,
                 skipExisting: req.skipExisting,
                 onCompletePrompt: req.onCompletePrompt,
-              });
+              };
+              const res =
+                backend === 'gdrive'
+                  ? await this.gdriveStorage.pushToGDrive(pushPayload)
+                  : await this.nasStorage.pushToNas(pushPayload);
+              const tag = backend === 'gdrive' ? 'Google Drive' : 'NAS';
               if (res.ok && res.background && res.transferJobId) {
                 const watch = this.store.createComputeWatch({
                   nodeId: res.nodeId,
@@ -5247,7 +5389,7 @@ export class HarnessOrchestrator extends EventEmitter {
                   workspaceId: workspace.id,
                   taskId: request.taskId,
                   provider: request.provider,
-                  label: `NAS 归档 · ${req.label || res.remoteNasDir.split('/').filter(Boolean).pop() || 'push'}`,
+                  label: `${tag} 归档 · ${req.label || res.remoteNasDir.split('/').filter(Boolean).pop() || 'push'}`,
                   kind: 'shell',
                   remoteSubdir: '',
                   pullPaths: [],
@@ -5262,45 +5404,56 @@ export class HarnessOrchestrator extends EventEmitter {
                 return JSON.stringify(
                   {
                     ...res,
+                    storageBackend: backend,
                     watchId: watch.id,
                     message:
                       res.message ||
-                      `大批量 NAS 归档已自动转入后台持续传输（无时间上限，自动跳过同名同大小已传文件），已静默挂载零 Token 守望 #${watch.id.slice(0, 8)}（任务 ${res.transferJobId}）。你无需继续等待，可直接汇报当前进度并结束本轮；全部传完后将自动通知${req.onCompletePrompt?.trim() ? '并唤醒你继续后续分析' : '用户'}。`,
+                      `大批量 ${tag} 归档已自动转入后台持续传输（无时间上限，自动跳过同名同大小已传文件），已静默挂载零 Token 守望 #${watch.id.slice(0, 8)}（任务 ${res.transferJobId}）。你无需继续等待，可直接汇报当前进度并结束本轮；全部传完后将自动通知${req.onCompletePrompt?.trim() ? '并唤醒你继续后续分析' : '用户'}。`,
                   },
                   null,
                   2,
                 );
               }
-              return JSON.stringify(res, null, 2);
+              return JSON.stringify({ ...res, storageBackend: backend }, null, 2);
             },
             nasPull: async (req: {
               remotePath: string;
               nodeId?: string;
+              storage?: 'auto' | 'nas' | 'gdrive';
               destDir?: string;
               waitSeconds?: number;
               onCompletePrompt?: string;
             }) => {
               const targetNodeId = req.nodeId ? resolveNode(req.nodeId).id : 'local';
+              const backend = this.gdriveStorage.resolveBackendForNode(targetNodeId, req.storage);
+              if (!backend) throw new Error('目标节点没有可用的共享存储中转（请启用 NAS 或 Google Drive 中转）。');
               let resolvedDestDir = req.destDir?.trim();
               if (targetNodeId === 'local') {
                 const wsRoot = path.resolve(workspace.rootPath);
-                const cleanSub = (resolvedDestDir || 'nas_downloads')
+                const defaultSub = backend === 'gdrive' ? 'gdrive_downloads' : 'nas_downloads';
+                const cleanSub = (resolvedDestDir || defaultSub)
                   .replace(/\\/g, '/')
                   .replace(/^\/+/, '')
                   .replace(/^workspace\//, '');
-                const abs = path.resolve(wsRoot, cleanSub || 'nas_downloads');
+                const abs = path.resolve(wsRoot, cleanSub || defaultSub);
                 if (!abs.startsWith(wsRoot)) {
-                  throw new Error('Local NAS pull destination must stay inside /workspace.');
+                  throw new Error('Local storage pull destination must stay inside /workspace.');
                 }
                 resolvedDestDir = abs;
               }
-              const res = await this.nasStorage.pullFromNas({
+              const pullPayload = {
                 remotePath: req.remotePath,
                 nodeId: targetNodeId,
+                storage: backend,
                 destDir: resolvedDestDir,
                 waitSeconds: req.waitSeconds ?? 55,
                 onCompletePrompt: req.onCompletePrompt,
-              });
+              };
+              const res =
+                backend === 'gdrive'
+                  ? await this.gdriveStorage.pullFromGDrive(pullPayload)
+                  : await this.nasStorage.pullFromNas(pullPayload);
+              const tag = backend === 'gdrive' ? 'Google Drive' : 'NAS';
               if (res.ok && res.background && res.transferJobId) {
                 const leaf = req.remotePath.split('/').filter(Boolean).pop() || 'data';
                 const watch = this.store.createComputeWatch({
@@ -5310,7 +5463,7 @@ export class HarnessOrchestrator extends EventEmitter {
                   workspaceId: workspace.id,
                   taskId: request.taskId,
                   provider: request.provider,
-                  label: `NAS 拉取 · ${leaf}`,
+                  label: `${tag} 拉取 · ${leaf}`,
                   kind: 'shell',
                   remoteSubdir: '',
                   pullPaths: [],
@@ -5325,16 +5478,17 @@ export class HarnessOrchestrator extends EventEmitter {
                 return JSON.stringify(
                   {
                     ...res,
+                    storageBackend: backend,
                     watchId: watch.id,
                     message:
                       res.message ||
-                      `大批量 NAS 拉取已自动转入后台持续下载（无时间上限），已静默挂载零 Token 守望 #${watch.id.slice(0, 8)}（任务 ${res.transferJobId}）。你无需继续等待，可直接汇报并结束本轮；下载完成后将自动通知${req.onCompletePrompt?.trim() ? '并唤醒你继续' : '用户'}。`,
+                      `大批量 ${tag} 拉取已自动转入后台持续下载（无时间上限），已静默挂载零 Token 守望 #${watch.id.slice(0, 8)}（任务 ${res.transferJobId}）。你无需继续等待，可直接汇报并结束本轮；下载完成后将自动通知${req.onCompletePrompt?.trim() ? '并唤醒你继续' : '用户'}。`,
                   },
                   null,
                   2,
                 );
               }
-              return JSON.stringify(res, null, 2);
+              return JSON.stringify({ ...res, storageBackend: backend }, null, 2);
             },
           }
         : {}),

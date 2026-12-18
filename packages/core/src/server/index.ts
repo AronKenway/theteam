@@ -32,6 +32,7 @@ import type {
   RoundtableInput,
   RunComputeJobInput,
   SaveComputeNodeInput,
+  SaveGDriveStorageInput,
   SaveLabEntryInput,
   SaveLiteratureConfigInput,
   SaveNasStorageInput,
@@ -1291,6 +1292,7 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         const body = await readJsonBody<{ enabled?: boolean }>(req);
         if (body.enabled !== undefined) {
           orchestrator.store.setSkillEnabled(id, Boolean(body.enabled));
+          orchestrator.skills.invalidateCache();
         }
         return sendJson(res, 200, { ok: true });
       }
@@ -1528,9 +1530,16 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         return sendJson(res, 200, { runs: orchestrator.listActiveRuns() });
       }
 
+      if (method === 'POST' && pathname === '/api/runs/events-batch') {
+        const body = await readJsonBody<{ runIds?: string[] }>(req);
+        const runIds = Array.isArray(body.runIds) ? body.runIds.map(String) : [];
+        const eventsByRunId = orchestrator.getRunEventsBatchWithLiveSnapshots(runIds);
+        return sendJson(res, 200, { eventsByRunId });
+      }
+
       const runEventsMatch = pathname.match(/^\/api\/runs\/([^/]+)\/events$/);
       if (method === 'GET' && runEventsMatch) {
-        const events = orchestrator.store.listRunEvents(decodeURIComponent(runEventsMatch[1]));
+        const events = orchestrator.getRunEventsWithLiveSnapshot(decodeURIComponent(runEventsMatch[1]));
         return sendJson(res, 200, { events });
       }
 
@@ -2016,12 +2025,81 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
       }
       if (method === 'POST' && pathname === '/api/nas/push') {
         const body = await readJsonBody<NasPushInput>(req);
-        const result = await orchestrator.nasStorage.pushToNas(body);
+        const backend =
+          body.storage === 'gdrive' ||
+          (body.storage === 'auto' &&
+            orchestrator.gdriveStorage.resolveBackendForNode(body.nodeId || 'local', 'auto') === 'gdrive')
+            ? 'gdrive'
+            : 'nas';
+        const result =
+          backend === 'gdrive'
+            ? await orchestrator.gdriveStorage.pushToGDrive(body)
+            : await orchestrator.nasStorage.pushToNas(body);
         return sendJson(res, result.ok ? 200 : 500, { result });
       }
       if (method === 'POST' && pathname === '/api/nas/pull') {
         const body = await readJsonBody<NasPullInput>(req);
-        const result = await orchestrator.nasStorage.pullFromNas(body);
+        const backend =
+          body.storage === 'gdrive' ||
+          (body.storage === 'auto' &&
+            orchestrator.gdriveStorage.resolveBackendForNode(body.nodeId || 'local', 'auto') === 'gdrive')
+            ? 'gdrive'
+            : 'nas';
+        const result =
+          backend === 'gdrive'
+            ? await orchestrator.gdriveStorage.pullFromGDrive(body)
+            : await orchestrator.nasStorage.pullFromNas(body);
+        return sendJson(res, result.ok ? 200 : 500, { result });
+      }
+
+      // ---- Google Drive Shared Transfer & Archive Storage Hub ----
+      if (method === 'GET' && pathname === '/api/gdrive') {
+        return sendJson(res, 200, { config: orchestrator.gdriveStorage.getConfig() });
+      }
+      if (method === 'POST' && pathname === '/api/gdrive') {
+        const body = await readJsonBody<SaveGDriveStorageInput>(req);
+        const config = orchestrator.gdriveStorage.saveConfig(body);
+        return sendJson(res, 200, { config });
+      }
+      if (method === 'POST' && pathname === '/api/gdrive/auth/start') {
+        const body = await readJsonBody<{ customClientId?: string; customClientSecret?: string }>(req).catch(() => ({}));
+        const auth = await orchestrator.gdriveStorage.startAuth(body);
+        return sendJson(res, auth.ok ? 200 : 500, { auth });
+      }
+      if (method === 'GET' && pathname === '/api/gdrive/auth/status') {
+        return sendJson(res, 200, { auth: orchestrator.gdriveStorage.getAuthState() });
+      }
+      if (method === 'POST' && pathname === '/api/gdrive/auth/cancel') {
+        return sendJson(res, 200, { auth: orchestrator.gdriveStorage.cancelAuth() });
+      }
+      if (method === 'POST' && pathname === '/api/gdrive/auth/disconnect') {
+        return sendJson(res, 200, { config: orchestrator.gdriveStorage.disconnect() });
+      }
+      if (method === 'POST' && pathname === '/api/gdrive/test') {
+        const body = await readJsonBody<{ nodeId?: string }>(req).catch(() => ({}));
+        const result = await orchestrator.gdriveStorage.testConnection(
+          (body as { nodeId?: string }).nodeId?.trim() || 'local',
+        );
+        return sendJson(res, 200, { result });
+      }
+      if (method === 'GET' && pathname === '/api/gdrive/list') {
+        const remotePath = url.searchParams.get('path') || '/';
+        const listing = await orchestrator.gdriveStorage.listEntries(remotePath);
+        return sendJson(res, 200, listing);
+      }
+      if (method === 'GET' && pathname === '/api/gdrive/manifest') {
+        const remotePath = url.searchParams.get('path') || '';
+        const manifest = await orchestrator.gdriveStorage.readManifest(remotePath);
+        return sendJson(res, 200, { manifest });
+      }
+      if (method === 'POST' && pathname === '/api/gdrive/push') {
+        const body = await readJsonBody<NasPushInput>(req);
+        const result = await orchestrator.gdriveStorage.pushToGDrive(body);
+        return sendJson(res, result.ok ? 200 : 500, { result });
+      }
+      if (method === 'POST' && pathname === '/api/gdrive/pull') {
+        const body = await readJsonBody<NasPullInput>(req);
+        const result = await orchestrator.gdriveStorage.pullFromGDrive(body);
         return sendJson(res, result.ok ? 200 : 500, { result });
       }
 
@@ -2876,23 +2954,55 @@ function guessMimeFromExt(ext: string): string {
 
 async function pickNativeFolder(): Promise<string | null> {
   if (process.platform !== 'win32') return null;
-  const script = [
-    'Add-Type -AssemblyName System.Windows.Forms',
-    '[System.Windows.Forms.Application]::EnableVisualStyles()',
-    '$dlg = New-Object System.Windows.Forms.FolderBrowserDialog',
-    "$dlg.Description = '选择本地 Windows 项目文件夹'",
-    '$dlg.UseDescriptionForTitle = $true',
-    '$dlg.ShowNewFolderButton = $true',
-    '$owner = New-Object System.Windows.Forms.Form',
-    '$owner.TopMost = $true',
-    "$owner.StartPosition = 'CenterScreen'",
-    '$res = $dlg.ShowDialog($owner)',
-    '$owner.Dispose()',
-    'if ($res -eq [System.Windows.Forms.DialogResult]::OK -and $dlg.SelectedPath) {',
-    '  [Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
-    '  Write-Output $dlg.SelectedPath',
-    '}',
-  ].join('\n');
+  const script = `
+$code = @'
+using System;
+using System.Runtime.InteropServices;
+public static class TheTeamFolderPicker {
+  [ComImport, Guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")]
+  private class FileOpenDialog {}
+  [ComImport, Guid("42f85136-db7e-439c-85f1-e4075d135fc8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  private interface IFileDialog {
+    [PreserveSig] int Show(IntPtr parent);
+    void SetFileTypes(); void SetFileTypeIndex(); void GetFileTypeIndex();
+    void Advise(); void Unadvise();
+    void SetOptions(uint fos);
+    void GetOptions(out uint pfos);
+    void SetDefaultFolder(); void SetFolder(); void GetFolder();
+    void GetCurrentSelection(); void SetFileName(); void GetFileName();
+    void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string pszTitle);
+    void SetOkButtonLabel(); void SetFileNameLabel();
+    void GetResult(out IShellItem ppsi);
+  }
+  [ComImport, Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  private interface IShellItem {
+    void BindToHandler(); void GetParent();
+    void GetDisplayName(uint sigdnName, [MarshalAs(UnmanagedType.LPWStr)] out string ppszName);
+  }
+  [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+  public static string Pick(string title) {
+    var dlg = (IFileDialog)new FileOpenDialog();
+    try {
+      uint opts; dlg.GetOptions(out opts);
+      dlg.SetOptions(opts | 0x20u | 0x40u | 0x800u);
+      dlg.SetTitle(title);
+      int hr = dlg.Show(GetForegroundWindow());
+      if (hr != 0) return "";
+      IShellItem item; dlg.GetResult(out item);
+      string path; item.GetDisplayName(0x80058000u, out path);
+      Marshal.ReleaseComObject(item);
+      return path ?? "";
+    } finally {
+      Marshal.ReleaseComObject(dlg);
+    }
+  }
+}
+'@
+Add-Type -TypeDefinition $code -Language CSharp
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$p = [TheTeamFolderPicker]::Pick('选择本地或 NAS 项目文件夹')
+if ($p) { Write-Output $p }
+`;
   try {
     const { stdout } = await execFileAsync(
       'powershell.exe',

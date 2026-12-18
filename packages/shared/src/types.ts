@@ -454,7 +454,7 @@ export type NormalizedEvent =
   | { type: 'handoff.extracted'; runId: string; markdown: string; ts: number }
   | { type: 'usage.updated'; runId: string; inputTokens?: number; outputTokens?: number; cachedTokens?: number; contextTokens?: number; ts: number }
   | { type: 'quota.updated'; runId: string; quota: ProviderQuota; ts: number }
-  | { type: 'run.completed'; runId: string; sessionId?: string; exitCode: number; ts: number }
+  | { type: 'run.completed'; runId: string; sessionId?: string; exitCode: number; finalText?: string; ts: number }
   | { type: 'run.error'; runId: string; code: string; message: string; recoverable: boolean; ts: number };
 
 /**
@@ -1023,6 +1023,8 @@ export interface ComputeDeployBundle {
 
 export type NasAuthMethod = 'key' | 'password';
 export type NasAutoSyncMode = 'off' | 'large-only' | 'all';
+export type SharedStorageBackend = 'nas' | 'gdrive';
+export type SharedStorageSelector = 'auto' | SharedStorageBackend;
 
 export interface NasStorageConfig {
   enabled: boolean;
@@ -1123,6 +1125,8 @@ export interface NasTransferResult {
   progress?: NasTransferProgress;
   /** Automatically attached ComputeWatchdog watch ID when handed off to background. */
   watchId?: string;
+  /** Which shared storage backend executed this transfer ('nas' or 'gdrive'). */
+  storageBackend?: SharedStorageBackend;
   message?: string;
   error?: string;
 }
@@ -1130,6 +1134,8 @@ export interface NasTransferResult {
 export interface NasPushInput {
   /** 'local' or a compute node id */
   nodeId: string;
+  /** Optional shared storage backend override ('auto' | 'nas' | 'gdrive'). */
+  storage?: SharedStorageSelector;
   /** Optional job id (reads job cwd + log on the node) */
   jobId?: string;
   /** Workspace / project name used to construct /projects/<project>/<member>/<run>/ */
@@ -1155,16 +1161,84 @@ export interface NasPushInput {
 }
 
 export interface NasPullInput {
-  /** Source file or directory path on NAS (must start with /_inbox, /projects, or /_staging) */
+  /** Source file or directory path on NAS/Drive (must start with /_inbox, /projects, or /_staging) */
   remotePath: string;
   /** Destination node ('local' or a compute node id) */
   nodeId: string;
+  /** Optional shared storage backend override ('auto' | 'nas' | 'gdrive'). */
+  storage?: SharedStorageSelector;
   /** Destination local directory (when nodeId === 'local') or relative subdir under workRoot (for remote node) */
   destDir?: string;
   /** Max seconds to wait synchronously before handing off seamlessly to background transfer (default 55). */
   waitSeconds?: number;
   /** Optional prompt to wake AI after a background transfer completes. */
   onCompletePrompt?: string;
+}
+
+// ---- Google Drive Shared Transfer & Archive Storage ----
+
+export interface GDriveStorageConfig {
+  enabled: boolean;
+  name: string;
+  authenticated: boolean;
+  accountEmail?: string;
+  accountName?: string;
+  /** Isolated folder created under Google Drive My Drive (default 'TheTeamTransfer'). */
+  rootFolderName: string;
+  rootFolderId?: string;
+  /** Direct web link to the sandbox folder in Google Drive. */
+  webUrl?: string;
+  storageTotalBytes?: number;
+  storageUsedBytes?: number;
+  defaultMemberSlug?: string;
+  largeFileThresholdMb: number;
+  autoSyncMode: NasAutoSyncMode;
+  nodeSyncModes: Record<string, NasAutoSyncMode>;
+  /** Per-node preferred shared storage relay ('auto' | 'nas' | 'gdrive'), keyed by 'local' or nodeId. */
+  nodePreferredStorage: Record<string, SharedStorageSelector>;
+  /** Optional HTTP proxy override for local Google Drive requests (e.g. http://127.0.0.1:7897). */
+  proxyUrl?: string;
+  /** Optional per-node HTTP proxy override for remote compute machines (keyed by nodeId). */
+  nodeProxyUrls: Record<string, string>;
+  /** Optional custom Google Cloud OAuth Client ID (blank = managed rclone OAuth). */
+  customClientId?: string;
+  hasCustomClientSecret?: boolean;
+  rcloneInstalled?: boolean;
+  rclonePath?: string;
+  tokenUpdatedAt?: string;
+  updatedAt?: string;
+}
+
+export interface SaveGDriveStorageInput {
+  enabled?: boolean;
+  name?: string;
+  rootFolderName?: string;
+  defaultMemberSlug?: string;
+  largeFileThresholdMb?: number;
+  autoSyncMode?: NasAutoSyncMode;
+  nodeSyncModes?: Record<string, NasAutoSyncMode>;
+  nodePreferredStorage?: Record<string, SharedStorageSelector>;
+  proxyUrl?: string;
+  nodeProxyUrls?: Record<string, string>;
+  customClientId?: string;
+  customClientSecret?: string;
+}
+
+export interface GDriveAuthStartResult {
+  ok: boolean;
+  status: 'installing_rclone' | 'waiting_browser' | 'completed' | 'error';
+  authUrl?: string;
+  rclonePath?: string;
+  message: string;
+  error?: string;
+}
+
+export interface GDriveAuthState {
+  status: 'idle' | 'installing_rclone' | 'waiting_browser' | 'completed' | 'error';
+  authUrl?: string;
+  message?: string;
+  error?: string;
+  config?: GDriveStorageConfig;
 }
 
 // ---- Daily Work Digest & Research Lab Notebook (今日工作 & 科研实验记录本) ----

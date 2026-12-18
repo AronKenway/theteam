@@ -576,7 +576,7 @@ const ALL_TOOLS: McpToolDef[] = [
   {
     name: 'compute_nas_list',
     description:
-      'List files and directories inside the configured lab NAS SFTP transfer hub (chroot roots: /_inbox, /projects, /_staging).',
+      'List files and directories inside the configured shared storage transfer hub (Lab NAS SFTP or Google Drive sandbox, roots: /_inbox, /projects, /_staging).',
     readOnly: true,
     inputSchema: {
       type: 'object',
@@ -584,7 +584,12 @@ const ALL_TOOLS: McpToolDef[] = [
         path: {
           type: 'string',
           default: '/',
-          description: 'Remote NAS path to browse (e.g. "/", "/projects", "/_inbox").',
+          description: 'Remote shared storage path to browse (e.g. "/", "/projects", "/_inbox").',
+        },
+        storage: {
+          type: 'string',
+          enum: ['auto', 'nas', 'gdrive'],
+          description: 'Optional storage backend ("auto", "nas", or "gdrive"). Defaults to "auto".',
         },
       },
     },
@@ -592,7 +597,7 @@ const ALL_TOOLS: McpToolDef[] = [
   {
     name: 'compute_nas_push',
     description:
-      'Archive/upload compute job outputs or local/remote workspace files directly to the lab NAS SFTP transfer hub (/projects/... or /_inbox/... or /_staging/...) with atomic upload and manifest.json.',
+      'Archive/upload compute job outputs or local/remote workspace files directly to the configured shared storage hub (Lab NAS or Google Drive, under /projects/..., /_inbox/..., or /_staging/...) with resumable upload and manifest.json.',
     readOnly: false,
     inputSchema: {
       type: 'object',
@@ -600,6 +605,11 @@ const ALL_TOOLS: McpToolDef[] = [
         nodeId: {
           type: 'string',
           description: 'Source node ("local" for local workspace, or remote compute nodeId). Defaults to "local".',
+        },
+        storage: {
+          type: 'string',
+          enum: ['auto', 'nas', 'gdrive'],
+          description: 'Optional target storage relay ("auto" follows the node\'s preferred route, or explicitly "nas" / "gdrive").',
         },
         jobId: {
           type: 'string',
@@ -645,18 +655,23 @@ const ALL_TOOLS: McpToolDef[] = [
   {
     name: 'compute_nas_pull',
     description:
-      'Download a file or directory from the lab NAS SFTP transfer hub directly onto the local workspace (/workspace/nas_downloads or custom subdir) or directly onto a remote compute node (datasets/from-nas). Large pulls automatically hand off to background tracking with zero time cap.',
+      'Download a file or directory from the configured shared storage hub (Lab NAS or Google Drive) directly onto the local workspace or directly onto a remote compute node. Large pulls automatically hand off to background tracking with zero time cap.',
     readOnly: false,
     inputSchema: {
       type: 'object',
       properties: {
         remotePath: {
           type: 'string',
-          description: 'Remote NAS file or directory path (e.g. "/_inbox/mesh_v2" or "/projects/non-vision/aron/...").',
+          description: 'Remote shared storage file or directory path (e.g. "/_inbox/mesh_v2" or "/projects/non-vision/aron/...").',
         },
         nodeId: {
           type: 'string',
           description: 'Target node ("local" or remote compute nodeId). Defaults to "local".',
+        },
+        storage: {
+          type: 'string',
+          enum: ['auto', 'nas', 'gdrive'],
+          description: 'Optional source storage relay ("auto" follows node preference, or explicitly "nas" / "gdrive").',
         },
         destDir: {
           type: 'string',
@@ -1141,16 +1156,24 @@ export class LocalMcpBridgeHandler {
           });
           break;
         case 'compute_nas_list':
-          if (!this.ctx.computeBridge?.nasList) throw new Error('NAS shared storage is not enabled.');
+          if (!this.ctx.computeBridge?.nasList) throw new Error('Shared storage (NAS / Google Drive) is not enabled.');
           result = await this.ctx.computeBridge.nasList({
             path: typeof args.path === 'string' && args.path.trim() ? args.path.trim() : '/',
+            storage:
+              args.storage === 'auto' || args.storage === 'nas' || args.storage === 'gdrive'
+                ? args.storage
+                : undefined,
           });
           break;
         case 'compute_nas_push':
-          if (!this.ctx.computeBridge?.nasPush) throw new Error('NAS shared storage is not enabled.');
+          if (!this.ctx.computeBridge?.nasPush) throw new Error('Shared storage (NAS / Google Drive) is not enabled.');
           result = await this.ctx.computeBridge.nasPush({
             nodeId: typeof args.nodeId === 'string' && args.nodeId.trim() ? args.nodeId.trim() : undefined,
             jobId: typeof args.jobId === 'string' && args.jobId.trim() ? args.jobId.trim() : undefined,
+            storage:
+              args.storage === 'auto' || args.storage === 'nas' || args.storage === 'gdrive'
+                ? args.storage
+                : undefined,
             paths: Array.isArray(args.paths) ? args.paths.map((x) => String(x)) : undefined,
             label: typeof args.label === 'string' && args.label.trim() ? args.label.trim() : undefined,
             remoteDir: typeof args.remoteDir === 'string' && args.remoteDir.trim() ? args.remoteDir.trim() : undefined,
@@ -1170,10 +1193,14 @@ export class LocalMcpBridgeHandler {
           });
           break;
         case 'compute_nas_pull':
-          if (!this.ctx.computeBridge?.nasPull) throw new Error('NAS shared storage is not enabled.');
+          if (!this.ctx.computeBridge?.nasPull) throw new Error('Shared storage (NAS / Google Drive) is not enabled.');
           result = await this.ctx.computeBridge.nasPull({
             remotePath: String(args.remotePath ?? ''),
             nodeId: typeof args.nodeId === 'string' && args.nodeId.trim() ? args.nodeId.trim() : undefined,
+            storage:
+              args.storage === 'auto' || args.storage === 'nas' || args.storage === 'gdrive'
+                ? args.storage
+                : undefined,
             destDir: typeof args.destDir === 'string' && args.destDir.trim() ? args.destDir.trim() : undefined,
             waitSeconds:
               typeof args.waitSeconds === 'number' && Number.isFinite(args.waitSeconds)

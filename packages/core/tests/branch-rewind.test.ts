@@ -114,6 +114,10 @@ describe('Conversation Rewind, Retract & Branching', () => {
       const parentGate = new Promise<void>((r) => {
         releaseParent = r;
       });
+      let markParentEntered!: () => void;
+      const parentEntered = new Promise<void>((r) => {
+        markParentEntered = r;
+      });
       const activeTaskIds: string[] = [];
       let maxConcurrent = 0;
 
@@ -126,6 +130,7 @@ describe('Conversation Rewind, Retract & Branching', () => {
           activeTaskIds.push(request.taskId);
           maxConcurrent = Math.max(maxConcurrent, activeTaskIds.length);
           if (request.taskId === task.id) {
+            markParentEntered();
             await parentGate;
           }
           activeTaskIds.splice(activeTaskIds.indexOf(request.taskId), 1);
@@ -149,6 +154,7 @@ describe('Conversation Rewind, Retract & Branching', () => {
         userMessage: 'long task on main',
         requireStructuredHandoff: false,
       });
+      await parentEntered;
 
       // Immediately start writable Claude run on branched task in the SAME workspace
       const branchRun = await orchestrator.startRun({

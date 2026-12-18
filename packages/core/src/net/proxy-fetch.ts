@@ -292,49 +292,64 @@ async function fetchViaHttpProxyOnce(
 }
 
 /**
+ * Creates a fetch implementation that honors an optional explicit HTTP proxy override,
+ * otherwise `HTTPS_PROXY` / `HTTP_PROXY` and Windows WinINET system proxy.
+ * Respects `init.redirect === 'manual'` (essential for Google Drive resumable upload HTTP 308).
+ */
+export function createProxyAwareFetch(proxyUrlOverride?: string): typeof fetch {
+  return async (input, init) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    let currentUrl: URL;
+    try {
+      currentUrl = new URL(urlStr);
+    } catch {
+      return fetch(input, init);
+    }
+
+    const explicitProxy = proxyUrlOverride?.trim() ? parseHttpProxyString(proxyUrlOverride) : null;
+    const proxy = explicitProxy ?? (await resolveSystemHttpProxy(currentUrl));
+    if (!proxy) {
+      return fetch(input, init);
+    }
+
+    const manualRedirect = init?.redirect === 'manual';
+    try {
+      let hops = 0;
+      let curInit = init;
+      while (hops < 5) {
+        const resp = await fetchViaHttpProxyOnce(currentUrl, curInit, proxy);
+        const loc = resp.headers.get('location');
+        if (
+          !manualRedirect &&
+          loc &&
+          (resp.status === 301 || resp.status === 302 || resp.status === 303 || resp.status === 307 || resp.status === 308)
+        ) {
+          currentUrl = new URL(loc, currentUrl);
+          if (resp.status === 303 || ((resp.status === 301 || resp.status === 302) && (curInit?.method ?? 'GET').toUpperCase() === 'POST')) {
+            curInit = { ...curInit, method: 'GET', body: undefined };
+          }
+          hops += 1;
+          continue;
+        }
+        return resp;
+      }
+      return await fetchViaHttpProxyOnce(currentUrl, curInit, proxy);
+    } catch (proxyErr) {
+      if (init?.signal?.aborted) {
+        throw proxyErr;
+      }
+      if (explicitProxy) {
+        throw proxyErr;
+      }
+      // Proxy may have just been toggled off — gracefully fall back to direct fetch once
+      return fetch(input, init);
+    }
+  };
+}
+
+/**
  * Zero-dependency fetch implementation that honors `HTTPS_PROXY` / `HTTP_PROXY` AND
  * Windows system proxy (WinINET registry, e.g. Clash / iKuuuVPN on `127.0.0.1:12000`),
  * automatically falling back to direct `globalThis.fetch` if the proxy is unreachable.
  */
-export const proxyAwareFetch: typeof fetch = async (input, init) => {
-  const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-  let currentUrl: URL;
-  try {
-    currentUrl = new URL(urlStr);
-  } catch {
-    return fetch(input, init);
-  }
-
-  const proxy = await resolveSystemHttpProxy(currentUrl);
-  if (!proxy) {
-    return fetch(input, init);
-  }
-
-  try {
-    let hops = 0;
-    let curInit = init;
-    while (hops < 5) {
-      const resp = await fetchViaHttpProxyOnce(currentUrl, curInit, proxy);
-      const loc = resp.headers.get('location');
-      if (
-        loc &&
-        (resp.status === 301 || resp.status === 302 || resp.status === 303 || resp.status === 307 || resp.status === 308)
-      ) {
-        currentUrl = new URL(loc, currentUrl);
-        if (resp.status === 303 || ((resp.status === 301 || resp.status === 302) && (curInit?.method ?? 'GET').toUpperCase() === 'POST')) {
-          curInit = { ...curInit, method: 'GET', body: undefined };
-        }
-        hops += 1;
-        continue;
-      }
-      return resp;
-    }
-    return await fetchViaHttpProxyOnce(currentUrl, curInit, proxy);
-  } catch (proxyErr) {
-    if (init?.signal?.aborted) {
-      throw proxyErr;
-    }
-    // Proxy may have just been toggled off — gracefully fall back to direct fetch once
-    return fetch(input, init);
-  }
-};
+export const proxyAwareFetch: typeof fetch = createProxyAwareFetch();

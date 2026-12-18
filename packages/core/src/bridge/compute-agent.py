@@ -32,14 +32,16 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import uuid
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-AGENT_VERSION = "1.6.1"
+AGENT_VERSION = "1.7.0"
 USER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
 ADMIN_IDENTITY: Dict[str, str] = {"userId": "admin", "role": "admin", "label": "管理员"}
 IS_WINDOWS = os.name == "nt"
@@ -2591,6 +2593,655 @@ class ComputeAgentState:
         snap["durationMs"] = max(1, int((time.monotonic() - t0_mono) * 1000))
         return snap
 
+    # ---- Direct HTTPS Transfer to Google Drive Sandbox (TheTeamTransfer) ----
+
+    @staticmethod
+    def _gdrive_opener(proxy_url: Optional[str] = None) -> urllib.request.OpenerDirector:
+        class _NoRedirectOr308(urllib.request.HTTPErrorProcessor):
+            def http_response(self, request: Any, response: Any) -> Any:
+                if response.code in (200, 201, 204, 206, 308):
+                    return response
+                return response
+
+            https_response = http_response
+
+        handlers: List[Any] = [_NoRedirectOr308()]
+        clean_proxy = (proxy_url or "").strip()
+        if clean_proxy:
+            if "://" not in clean_proxy:
+                clean_proxy = f"http://{clean_proxy}"
+            handlers.insert(0, urllib.request.ProxyHandler({"http": clean_proxy, "https": clean_proxy}))
+        return urllib.request.build_opener(*handlers)
+
+    @staticmethod
+    def _gdrive_escape_q(val: str) -> str:
+        return val.replace("\\", "\\\\").replace("'", "\\'")
+
+    def _gdrive_json(
+        self,
+        opener: urllib.request.OpenerDirector,
+        access_token: str,
+        method: str,
+        url: str,
+        payload_obj: Optional[Dict[str, Any]] = None,
+        timeout: float = 30.0,
+    ) -> Any:
+        data = json.dumps(payload_obj, ensure_ascii=False).encode("utf-8") if payload_obj is not None else None
+        headers = {"Authorization": f"Bearer {access_token}"}
+        if data is not None:
+            headers["Content-Type"] = "application/json; charset=UTF-8"
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read()
+            code = getattr(resp, "status", resp.getcode())
+            if code >= 400:
+                raise RuntimeError(f"Google Drive API HTTP {code}: {raw[:300].decode('utf-8', errors='replace')}")
+            if code == 204 or not raw:
+                return None
+            return json.loads(raw.decode("utf-8"))
+
+    def _gdrive_find_or_create_folder(
+        self,
+        opener: urllib.request.OpenerDirector,
+        access_token: str,
+        parent_id: str,
+        name: str,
+        create_missing: bool = True,
+    ) -> Optional[str]:
+        q = (
+            f"name = '{self._gdrive_escape_q(name)}' and "
+            f"'{self._gdrive_escape_q(parent_id)}' in parents and "
+            "mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+        )
+        url = (
+            "https://www.googleapis.com/drive/v3/files?"
+            + urllib.parse.urlencode({"q": q, "fields": "files(id,name)", "pageSize": "5"})
+        )
+        listed = self._gdrive_json(opener, access_token, "GET", url) or {}
+        files = listed.get("files") or []
+        if files:
+            return str(files[0]["id"])
+        if not create_missing:
+            return None
+        created = self._gdrive_json(
+            opener,
+            access_token,
+            "POST",
+            "https://www.googleapis.com/drive/v3/files?fields=id",
+            {
+                "name": name,
+                "mimeType": "application/vnd.google-apps.folder",
+                "parents": [parent_id],
+            },
+        )
+        return str(created["id"])
+
+    def _gdrive_resolve_dir(
+        self,
+        opener: urllib.request.OpenerDirector,
+        access_token: str,
+        root_folder_id: str,
+        virtual_path: str,
+        create_missing: bool = True,
+    ) -> Optional[str]:
+        safe = self._sanitize_nas_path(virtual_path, allow_root=True)
+        if safe == "/":
+            return root_folder_id
+        cur_id: Optional[str] = root_folder_id
+        for part in [p for p in safe.split("/") if p]:
+            if not cur_id:
+                return None
+            cur_id = self._gdrive_find_or_create_folder(opener, access_token, cur_id, part, create_missing=create_missing)
+        return cur_id
+
+    def _gdrive_list_children(
+        self,
+        opener: urllib.request.OpenerDirector,
+        access_token: str,
+        parent_id: str,
+    ) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        page_token: Optional[str] = None
+        while len(out) < 2000:
+            q = f"'{self._gdrive_escape_q(parent_id)}' in parents and trashed = false"
+            params: Dict[str, str] = {
+                "q": q,
+                "fields": "nextPageToken,files(id,name,mimeType,size,modifiedTime)",
+                "pageSize": "200",
+            }
+            if page_token:
+                params["pageToken"] = page_token
+            url = "https://www.googleapis.com/drive/v3/files?" + urllib.parse.urlencode(params)
+            res = self._gdrive_json(opener, access_token, "GET", url) or {}
+            out.extend(res.get("files") or [])
+            page_token = res.get("nextPageToken")
+            if not page_token:
+                break
+        return out
+
+    def _gdrive_upload_file(
+        self,
+        opener: urllib.request.OpenerDirector,
+        access_token: str,
+        parent_id: str,
+        file_name: str,
+        local_path: Path,
+        existing_id: Optional[str] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> str:
+        total_size = local_path.stat().st_size
+        if existing_id:
+            init_url = f"https://www.googleapis.com/upload/drive/v3/files/{urllib.parse.quote(existing_id)}?uploadType=resumable"
+            init_method = "PATCH"
+            meta = {"name": file_name}
+        else:
+            init_url = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable"
+            init_method = "POST"
+            meta = {"name": file_name, "parents": [parent_id]}
+
+        init_body = json.dumps(meta, ensure_ascii=False).encode("utf-8")
+        init_req = urllib.request.Request(
+            init_url,
+            data=init_body,
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json; charset=UTF-8",
+                "X-Upload-Content-Length": str(total_size),
+                "X-Upload-Content-Type": "application/octet-stream",
+            },
+            method=init_method,
+        )
+        with opener.open(init_req, timeout=30.0) as resp:
+            code = getattr(resp, "status", resp.getcode())
+            if code >= 400:
+                err_raw = resp.read()[:300].decode("utf-8", errors="replace")
+                raise RuntimeError(f"初始化 Drive 上传失败（HTTP {code}）：{err_raw}")
+            upload_url = resp.headers.get("Location") or resp.headers.get("location")
+        if not upload_url:
+            raise RuntimeError("Google Drive 未返回 resumable upload URL")
+
+        if total_size == 0:
+            req = urllib.request.Request(
+                upload_url,
+                data=b"",
+                headers={"Content-Length": "0", "Content-Type": "application/octet-stream"},
+                method="PUT",
+            )
+            with opener.open(req, timeout=30.0) as resp:
+                code = getattr(resp, "status", resp.getcode())
+                body = resp.read()
+                if code >= 400:
+                    raise RuntimeError(f"上传空文件失败（HTTP {code}）")
+                return str(json.loads(body.decode("utf-8"))["id"])
+
+        chunk_size = 16 * 1024 * 1024  # 16 MiB
+        with open(local_path, "rb") as fh:
+            offset = 0
+            while offset < total_size:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise RuntimeError("已取消")
+                fh.seek(offset)
+                chunk = fh.read(chunk_size)
+                if not chunk:
+                    break
+                end_byte = offset + len(chunk) - 1
+                last_err: Optional[Exception] = None
+                completed_id: Optional[str] = None
+                for attempt in range(3):
+                    try:
+                        req = urllib.request.Request(
+                            upload_url,
+                            data=chunk,
+                            headers={
+                                "Content-Length": str(len(chunk)),
+                                "Content-Range": f"bytes {offset}-{end_byte}/{total_size}",
+                                "Content-Type": "application/octet-stream",
+                            },
+                            method="PUT",
+                        )
+                        with opener.open(req, timeout=180.0) as resp:
+                            code = getattr(resp, "status", resp.getcode())
+                            body = resp.read()
+                            if code in (200, 201):
+                                completed_id = str(json.loads(body.decode("utf-8"))["id"])
+                                last_err = None
+                                break
+                            if code == 308:
+                                last_err = None
+                                break
+                            last_err = RuntimeError(
+                                f"Drive 分块上传 HTTP {code}: {body[:200].decode('utf-8', errors='replace')}"
+                            )
+                            if code < 500 and code != 429:
+                                raise last_err
+                    except Exception as exc:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise
+                        last_err = exc
+                    time.sleep(1.0 * (attempt + 1))
+                if last_err is not None:
+                    raise last_err
+                offset += len(chunk)
+                if completed_id:
+                    return completed_id
+        raise RuntimeError("Drive 上传未收到完成响应")
+
+    def _gdrive_download_file(
+        self,
+        opener: urllib.request.OpenerDirector,
+        access_token: str,
+        file_id: str,
+        dest_path: Path,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> int:
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        url = f"https://www.googleapis.com/drive/v3/files/{urllib.parse.quote(file_id)}?alt=media"
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {access_token}"}, method="GET")
+        part_path = Path(f"{dest_path}.part")
+        total = 0
+        with opener.open(req, timeout=300.0) as resp:
+            code = getattr(resp, "status", resp.getcode())
+            if code >= 400:
+                err_raw = resp.read()[:240].decode("utf-8", errors="replace")
+                raise RuntimeError(f"Drive 下载失败（HTTP {code}）：{err_raw}")
+            with open(part_path, "wb") as out_fh:
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise RuntimeError("已取消")
+                    blk = resp.read(1024 * 1024)
+                    if not blk:
+                        break
+                    out_fh.write(blk)
+                    total += len(blk)
+        os.replace(part_path, dest_path)
+        return total
+
+    def gdrive_test(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        access_token = str(payload.get("accessToken") or "").strip()
+        staging_id = str(payload.get("stagingFolderId") or "").strip()
+        proxy_url = str(payload.get("proxyUrl") or "").strip() or None
+        if not access_token or not staging_id:
+            return {"ok": False, "detail": "缺少短期 Google Drive 令牌或目标目录 ID"}
+        opener = self._gdrive_opener(proxy_url)
+        t0 = time.monotonic()
+        try:
+            about = self._gdrive_json(
+                opener,
+                access_token,
+                "GET",
+                "https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)",
+                timeout=20.0,
+            ) or {}
+            latency_ms = max(1, int((time.monotonic() - t0) * 1000))
+            tmp_dir = Path(tempfile.mkdtemp(prefix="theteam-gdrive-probe-"))
+            try:
+                probe_path = tmp_dir / "probe.bin"
+                probe_path.write_bytes(os.urandom(256 * 1024))
+                up0 = time.monotonic()
+                fid = self._gdrive_upload_file(
+                    opener,
+                    access_token,
+                    staging_id,
+                    f".theteam_probe_{int(time.time())}.bin",
+                    probe_path,
+                )
+                up_sec = max(0.05, time.monotonic() - up0)
+                upload_mbps = round(0.25 / up_sec, 2)
+                try:
+                    self._gdrive_json(
+                        opener,
+                        access_token,
+                        "DELETE",
+                        f"https://www.googleapis.com/drive/v3/files/{urllib.parse.quote(fid)}",
+                        timeout=15.0,
+                    )
+                except Exception:
+                    pass
+            finally:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+            email = ((about.get("user") or {}).get("emailAddress")) or "Google Drive"
+            return {
+                "ok": True,
+                "latencyMs": latency_ms,
+                "uploadMBps": upload_mbps,
+                "directories": ["/_inbox", "/projects", "/_staging"],
+                "detail": f"本节点直连 Google Drive 正常（{email} · 延迟 {latency_ms} ms · 实测上传 {upload_mbps} MB/s）",
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "detail": f"本节点无法直连 Google Drive（请确认本机已开启代理或填写节点代理地址）：{exc}",
+            }
+
+    def start_gdrive_transfer(
+        self,
+        payload: Dict[str, Any],
+        direction: str,
+        auth: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        access_token = str(payload.get("accessToken") or "").strip()
+        root_folder_id = str(payload.get("rootFolderId") or "").strip()
+        proxy_url = str(payload.get("proxyUrl") or "").strip() or None
+        if not access_token or not root_folder_id:
+            raise ValueError("缺少短期 Google Drive accessToken 或 rootFolderId")
+
+        wait_seconds = float(payload.get("waitSeconds") if payload.get("waitSeconds") is not None else 55.0)
+        wait_seconds = max(0.0, min(90.0, wait_seconds))
+        skip_existing = payload.get("skipExisting", True) is not False
+        identity = auth or ADMIN_IDENTITY
+        transfer_id = f"gdrive-{uuid.uuid4().hex[:10]}"
+        job_dir = self.jobs_dir / transfer_id
+        job_dir.mkdir(parents=True, exist_ok=True)
+        log_path = job_dir / "output.log"
+        log_lock = threading.Lock()
+
+        def append_log(line: str) -> None:
+            ts_str = datetime.datetime.now().strftime("%H:%M:%S")
+            with log_lock:
+                with open(log_path, "a", encoding="utf-8") as fh:
+                    fh.write(f"[{ts_str}] {line}\n")
+
+        if direction == "push":
+            remote_dir, base_dir, job_meta, job_log_path, candidates = self._collect_nas_push_candidates(payload, auth=auth)
+            label_text = str(payload.get("label") or (job_meta.get("label") if job_meta else "") or remote_dir.rsplit("/", 1)[-1])
+            job_label = f"Drive 归档 · {label_text}"
+            job_cmd = f"[GDrive push] {len(candidates)} files -> {remote_dir}"
+            cwd_str = str(base_dir)
+            total_planned_bytes = sum(sz for _, _, sz in candidates) + (
+                job_log_path.stat().st_size if job_log_path and job_log_path.is_file() else 0
+            )
+            total_files = len(candidates)
+            local_target_dir: Optional[str] = None
+        else:
+            remote_dir = self._sanitize_nas_path(str(payload.get("remotePath") or ""), allow_root=False)
+            dest_subdir = str(payload.get("destSubdir") or "datasets/from-gdrive").strip()
+            dest_dir = self.resolve_scoped_subdir(dest_subdir, auth, require_workspaces=False)
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            base_dir = dest_dir
+            job_meta = None
+            job_log_path = None
+            candidates = []
+            leaf = remote_dir.rsplit("/", 1)[-1] or "data"
+            job_label = f"Drive 拉取 · {leaf}"
+            job_cmd = f"[GDrive pull] {remote_dir} -> {dest_subdir}"
+            cwd_str = str(dest_dir)
+            total_planned_bytes = 0
+            total_files = 1
+            local_target_dir = str(dest_dir)
+
+        started_iso = utc_now_iso()
+        job_record: Dict[str, Any] = {
+            "id": transfer_id,
+            "label": job_label,
+            "kind": "shell",
+            "command": job_cmd,
+            "cwd": cwd_str,
+            "owner": identity.get("userId", "admin"),
+            "ownerLabel": identity.get("label", "管理员"),
+            "status": "running",
+            "pid": 0,
+            "startedAt": started_iso,
+        }
+        cancel_event = threading.Event()
+        done_event = threading.Event()
+        t0_mono = time.monotonic()
+
+        transfer_state: Dict[str, Any] = {
+            "ok": True,
+            "status": "running",
+            "direction": direction,
+            "storageBackend": "gdrive",
+            "transferJobId": transfer_id,
+            "remoteNasDir": remote_dir,
+            **({"localTargetDir": local_target_dir} if local_target_dir else {}),
+            "transferredFiles": [],
+            "skippedFiles": [],
+            "failedFiles": [],
+            "totalBytes": total_planned_bytes,
+            "durationMs": 0,
+            "speedMBps": 0.0,
+            "progress": {
+                "completedFiles": 0,
+                "skippedFiles": 0,
+                "totalFiles": total_files,
+                "transferredBytes": 0,
+                "totalBytes": total_planned_bytes,
+                "currentFile": None,
+            },
+        }
+
+        with self._jobs_lock:
+            self._jobs[transfer_id] = job_record
+            self._nas_transfers[transfer_id] = transfer_state
+            self._nas_transfer_cancels[transfer_id] = cancel_event
+            self._persist_job_locked(job_record)
+
+        def finalize(
+            ok: bool,
+            status_val: str,
+            exit_code: int,
+            transferred: List[Dict[str, Any]],
+            skipped: List[Dict[str, Any]],
+            failed: List[Dict[str, Any]],
+            uploaded_bytes: int,
+            total_bytes_final: int,
+            manifest_path: Optional[str] = None,
+            err_msg: Optional[str] = None,
+        ) -> None:
+            elapsed_ms = max(1, int((time.monotonic() - t0_mono) * 1000))
+            speed = round((uploaded_bytes / (1024 * 1024)) / max(0.05, elapsed_ms / 1000.0), 2) if uploaded_bytes > 0 else 0.0
+            with self._jobs_lock:
+                job_record["status"] = status_val
+                job_record["exitCode"] = exit_code
+                job_record["finishedAt"] = utc_now_iso()
+                self._persist_job_locked(job_record)
+                transfer_state["ok"] = ok
+                transfer_state["status"] = status_val
+                transfer_state["transferredFiles"] = transferred[:500]
+                transfer_state["skippedFiles"] = skipped[:500]
+                transfer_state["failedFiles"] = failed[:200]
+                transfer_state["totalBytes"] = total_bytes_final
+                transfer_state["durationMs"] = elapsed_ms
+                transfer_state["speedMBps"] = speed
+                if manifest_path:
+                    transfer_state["manifestPath"] = manifest_path
+                if err_msg:
+                    transfer_state["error"] = err_msg
+                transfer_state["progress"] = {
+                    "completedFiles": len(transferred),
+                    "skippedFiles": len(skipped),
+                    "totalFiles": max(total_files, len(transferred) + len(skipped) + len(failed)),
+                    "transferredBytes": uploaded_bytes,
+                    "totalBytes": total_bytes_final,
+                    "currentFile": None,
+                }
+            done_event.set()
+
+        def worker() -> None:
+            opener = self._gdrive_opener(proxy_url)
+            try:
+                if direction == "push":
+                    if not candidates and not (job_log_path and job_log_path.is_file()):
+                        append_log("没有找到可上传到 Google Drive 的匹配文件。")
+                        finalize(False, "failed", 1, [], [], [], 0, 0, err_msg="没有找到可上传的文件")
+                        return
+                    append_log(f"开始向 Google Drive 推送 {len(candidates)} 个文件 -> {remote_dir}")
+                    dest_root_id = self._gdrive_resolve_dir(opener, access_token, root_folder_id, remote_dir, create_missing=True)
+                    if not dest_root_id:
+                        raise RuntimeError(f"无法创建 Google Drive 目录：{remote_dir}")
+                    dir_cache: Dict[str, str] = {"": dest_root_id}
+                    children_cache: Dict[str, Dict[str, Dict[str, Any]]] = {}
+
+                    def ensure_sub(rel_dir: str) -> str:
+                        clean = rel_dir.replace("\\", "/").strip("/")
+                        if clean in dir_cache:
+                            return dir_cache[clean]
+                        cur_key = ""
+                        cur_id = dest_root_id
+                        for part in [p for p in clean.split("/") if p]:
+                            cur_key = f"{cur_key}/{part}" if cur_key else part
+                            if cur_key in dir_cache:
+                                cur_id = dir_cache[cur_key]
+                            else:
+                                nid = self._gdrive_find_or_create_folder(opener, access_token, cur_id, part, create_missing=True)
+                                if not nid:
+                                    raise RuntimeError(f"创建子目录失败：{cur_key}")
+                                dir_cache[cur_key] = nid
+                                cur_id = nid
+                        return cur_id
+
+                    def get_siblings(fid: str) -> Dict[str, Dict[str, Any]]:
+                        if fid in children_cache:
+                            return children_cache[fid]
+                        kids = self._gdrive_list_children(opener, access_token, fid)
+                        mp = {str(k["name"]): k for k in kids if k.get("mimeType") != "application/vnd.google-apps.folder"}
+                        children_cache[fid] = mp
+                        return mp
+
+                    transferred: List[Dict[str, Any]] = []
+                    skipped: List[Dict[str, Any]] = []
+                    failed: List[Dict[str, Any]] = []
+                    uploaded_bytes = 0
+
+                    all_items: List[Tuple[Path, str, int]] = list(candidates)
+                    if job_log_path and job_log_path.is_file():
+                        all_items.append((job_log_path, "job_output.log", job_log_path.stat().st_size))
+
+                    for idx, (fp, rel_path, sz) in enumerate(all_items):
+                        if cancel_event.is_set():
+                            append_log("Drive 推送已被用户终止。")
+                            finalize(False, "killed", 137, transferred, skipped, [{"relPath": rel_path, "error": "已取消"}], uploaded_bytes, total_planned_bytes, err_msg="已取消")
+                            return
+                        rel_norm = rel_path.replace("\\", "/").lstrip("/")
+                        rel_dir = rel_norm.rsplit("/", 1)[0] if "/" in rel_norm else ""
+                        fname = rel_norm.rsplit("/", 1)[-1]
+                        with self._jobs_lock:
+                            transfer_state["progress"]["currentFile"] = rel_norm
+                        try:
+                            parent_id = ensure_sub(rel_dir)
+                            siblings = get_siblings(parent_id)
+                            existing = siblings.get(fname)
+                            if skip_existing and existing and int(existing.get("size") or -1) == sz:
+                                skipped.append({"relPath": rel_norm, "size": sz})
+                                append_log(f"[{idx + 1}/{len(all_items)}] 跳过已存在：{rel_norm}")
+                            else:
+                                f0 = time.monotonic()
+                                append_log(f"[{idx + 1}/{len(all_items)}] 上传中：{rel_norm} ({sz / (1024*1024):.1f} MB)")
+                                fid = self._gdrive_upload_file(
+                                    opener,
+                                    access_token,
+                                    parent_id,
+                                    fname,
+                                    fp,
+                                    existing_id=str(existing["id"]) if existing else None,
+                                    cancel_event=cancel_event,
+                                )
+                                siblings[fname] = {"id": fid, "name": fname, "size": str(sz)}
+                                transferred.append({"relPath": rel_norm, "size": sz})
+                                uploaded_bytes += sz
+                                dt = max(0.05, time.monotonic() - f0)
+                                append_log(f"[{idx + 1}/{len(all_items)}] 完成：{rel_norm} ({(sz / (1024*1024)) / dt:.2f} MB/s)")
+                        except Exception as exc:
+                            failed.append({"relPath": rel_norm, "error": str(exc)})
+                            append_log(f"[{idx + 1}/{len(all_items)}] 失败：{rel_norm} — {exc}")
+                        with self._jobs_lock:
+                            transfer_state["progress"]["completedFiles"] = len(transferred)
+                            transfer_state["progress"]["skippedFiles"] = len(skipped)
+                            transfer_state["progress"]["transferredBytes"] = uploaded_bytes
+
+                    manifest_remote = f"{remote_dir}/manifest.json"
+                    tmp_mf_dir = Path(tempfile.mkdtemp(prefix="theteam-gdrive-mf-"))
+                    try:
+                        mf_obj = {
+                            "schemaVersion": 1,
+                            "storageBackend": "gdrive",
+                            "createdAt": utc_now_iso(),
+                            "projectName": str(payload.get("projectName") or "general"),
+                            "nodeName": str(payload.get("nodeName") or socket.gethostname()),
+                            "label": str(payload.get("label") or ""),
+                            "remoteNasDir": remote_dir,
+                            "totalFiles": len(transferred) + len(skipped),
+                            "uploadedFiles": len(transferred),
+                            "skippedFiles": len(skipped),
+                            "totalBytes": sum(x["size"] for x in transferred) + sum(x["size"] for x in skipped),
+                            "files": transferred + skipped,
+                        }
+                        mf_local = tmp_mf_dir / "manifest.json"
+                        mf_local.write_text(json.dumps(mf_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+                        siblings_root = get_siblings(dest_root_id)
+                        self._gdrive_upload_file(
+                            opener,
+                            access_token,
+                            dest_root_id,
+                            "manifest.json",
+                            mf_local,
+                            existing_id=str(siblings_root["manifest.json"]["id"]) if "manifest.json" in siblings_root else None,
+                            cancel_event=cancel_event,
+                        )
+                    except Exception:
+                        pass
+                    finally:
+                        shutil.rmtree(tmp_mf_dir, ignore_errors=True)
+
+                    ok_final = len(failed) == 0
+                    err_summary = f"{len(failed)} 个文件上传失败：{failed[0]['relPath']} ({failed[0]['error']})" if failed else None
+                    append_log(f"[GDRIVE DONE] 新传 {len(transferred)} 个，跳过 {len(skipped)} 个，失败 {len(failed)} 个 -> {remote_dir}")
+                    finalize(ok_final, "completed" if ok_final else "failed", 0 if ok_final else 1, transferred, skipped, failed, uploaded_bytes, total_planned_bytes, manifest_path=manifest_remote, err_msg=err_summary)
+                else:
+                    append_log(f"开始从 Google Drive 拉取：{remote_dir} -> {base_dir}")
+                    parts = [p for p in remote_dir.split("/") if p]
+                    parent_virtual = "/" + "/".join(parts[:-1]) if len(parts) > 1 else "/"
+                    target_name = parts[-1]
+                    parent_id = self._gdrive_resolve_dir(opener, access_token, root_folder_id, parent_virtual, create_missing=False)
+                    if not parent_id:
+                        raise RuntimeError(f"Google Drive 中不存在目录：{parent_virtual}")
+                    siblings = self._gdrive_list_children(opener, access_token, parent_id)
+                    target = next((s for s in siblings if s.get("name") == target_name), None)
+                    if not target:
+                        raise RuntimeError(f"Google Drive 中未找到路径：{remote_dir}")
+
+                    files_out: List[Dict[str, Any]] = []
+                    skipped_out: List[Dict[str, Any]] = []
+                    pulled_bytes = 0
+
+                    def walk_dl(item: Dict[str, Any], rel_local: str) -> None:
+                        nonlocal pulled_bytes
+                        if cancel_event.is_set():
+                            raise RuntimeError("已取消")
+                        if item.get("mimeType") == "application/vnd.google-apps.folder":
+                            (base_dir / rel_local).mkdir(parents=True, exist_ok=True)
+                            for kid in self._gdrive_list_children(opener, access_token, str(item["id"])):
+                                walk_dl(kid, f"{rel_local}/{kid['name']}")
+                            return
+                        dest_fp = base_dir / rel_local
+                        exp_sz = int(item.get("size") or -1)
+                        if exp_sz >= 0 and dest_fp.is_file() and dest_fp.stat().st_size == exp_sz:
+                            skipped_out.append({"relPath": rel_local, "size": exp_sz})
+                            append_log(f"跳过已存在：{rel_local}")
+                            return
+                        append_log(f"下载中：{rel_local}")
+                        got = self._gdrive_download_file(opener, access_token, str(item["id"]), dest_fp, cancel_event=cancel_event)
+                        pulled_bytes += got
+                        files_out.append({"relPath": rel_local, "size": got})
+
+                    walk_dl(target, str(target["name"]))
+                    append_log(f"[GDRIVE DONE] 拉取完成：下载 {len(files_out)} 个、跳过 {len(skipped_out)} 个 ({pulled_bytes / (1024*1024):.1f} MB) -> {base_dir}")
+                    finalize(True, "completed", 0, files_out, skipped_out, [], pulled_bytes, pulled_bytes)
+            except Exception as exc:
+                err_text = str(exc)
+                append_log(f"[GDRIVE ERROR] {err_text}")
+                status_val = "killed" if cancel_event.is_set() else "failed"
+                finalize(False, status_val, 137 if cancel_event.is_set() else 1, [], [], [{"relPath": "*", "error": err_text}], 0, total_planned_bytes, err_msg=err_text)
+
+        threading.Thread(target=worker, daemon=True).start()
+        finished_in_time = done_event.wait(timeout=wait_seconds) if wait_seconds > 0 else done_event.is_set()
+        with self._jobs_lock:
+            snap = dict(transfer_state)
+            snap["progress"] = dict(transfer_state.get("progress") or {})
+        snap["background"] = not finished_in_time
+        snap["durationMs"] = max(1, int((time.monotonic() - t0_mono) * 1000))
+        return snap
+
 
 # ---- HTTP Server ----
 
@@ -2865,6 +3516,18 @@ def make_handler(state: ComputeAgentState):
                 if path == "/nas/transfers/start":
                     nas_cfg = body.get("nas") if isinstance(body.get("nas"), dict) else {}
                     res = state.start_nas_transfer(nas_cfg, body, auth=identity)
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+                if path == "/gdrive/test":
+                    res = state.gdrive_test(body)
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+                if path == "/gdrive/push-async":
+                    res = state.start_gdrive_transfer(body, "push", auth=identity)
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+                if path == "/gdrive/pull-async":
+                    res = state.start_gdrive_transfer(body, "pull", auth=identity)
                     self._send_json(HTTPStatus.OK, res)
                     return
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})

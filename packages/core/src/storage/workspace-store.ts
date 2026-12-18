@@ -21,6 +21,7 @@ import type {
   DailyActivityOverview,
   DailyDigestRecord,
   DailyDigestStats,
+  GDriveStorageConfig,
   GoalSession,
   GoalStatus,
   GoalStepItem,
@@ -43,10 +44,12 @@ import type {
   ResearchStage,
   RunRecord,
   SaveComputeNodeInput,
+  SaveGDriveStorageInput,
   SaveLiteratureConfigInput,
   SaveNasStorageInput,
   SaveSideAskNoteInput,
   SaveVpsProfileInput,
+  SharedStorageSelector,
   SideAskNoteRecord,
   SideAskNoteTurn,
   StorageMode,
@@ -370,6 +373,11 @@ export class HarnessStore {
       );
       CREATE INDEX IF NOT EXISTS idx_side_ask_notes_task ON side_ask_notes(task_id, created_at);
       CREATE INDEX IF NOT EXISTS idx_side_ask_notes_run ON side_ask_notes(run_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_tasks_workspace ON tasks(workspace_id);
+      CREATE INDEX IF NOT EXISTS idx_runs_task ON runs(task_id);
+      CREATE INDEX IF NOT EXISTS idx_runs_workspace ON runs(workspace_id);
+      CREATE INDEX IF NOT EXISTS idx_run_events_run_id ON run_events(run_id, id);
+      CREATE INDEX IF NOT EXISTS idx_artifacts_workspace ON artifacts(workspace_id, created_at);
     `);
 
     // Safe migrations for existing databases
@@ -495,17 +503,19 @@ export class HarnessStore {
   }
 
   /**
-   * One-time / periodic maintenance that prunes high-volume legacy `message.delta` / `thinking.delta`
-   * rows from `run_events` (completed text already lives in `runs.final_text`), reclaiming tens of MB
-   * without touching any conversation messages, tool records, or artifacts.
+   * One-time / periodic maintenance that prunes high-volume transient rows from `run_events`
+   * (completed text already lives in `runs.final_text`, token usage in `runs.*_tokens`, quotas in
+   * `provider_quotas`), reclaiming tens of MB and keeping task-switch queries sub-millisecond.
    */
   private pruneLegacyStreamingDeltaEvents(): void {
     try {
       const res = this.db
-        .prepare("DELETE FROM run_events WHERE event_type IN ('text.delta', 'thinking.delta', 'message.delta')")
+        .prepare(
+          "DELETE FROM run_events WHERE event_type IN ('text.delta', 'thinking.delta', 'message.delta', 'quota.updated', 'status.updated', 'usage.updated')",
+        )
         .run() as { changes?: number | bigint };
       const deleted = Number(res.changes ?? 0);
-      if (deleted >= 20_000) {
+      if (deleted >= 10_000) {
         this.db.exec('VACUUM');
       }
     } catch {
@@ -1296,6 +1306,290 @@ export class HarnessStore {
       )
       .run('nas_storage_config', JSON.stringify(next), now);
     return this.getNasStorageConfig();
+  }
+
+  // ---- Google Drive Shared Storage Config (OAuth Token Encrypted at Rest) ----
+
+  private readRawGDriveRecord(): {
+    enabled: boolean;
+    name: string;
+    accountEmail?: string;
+    accountName?: string;
+    rootFolderName: string;
+    rootFolderId?: string;
+    storageTotalBytes?: number;
+    storageUsedBytes?: number;
+    defaultMemberSlug?: string;
+    largeFileThresholdMb: number;
+    autoSyncMode: NasAutoSyncMode;
+    nodeSyncModes: Record<string, NasAutoSyncMode>;
+    nodePreferredStorage: Record<string, SharedStorageSelector>;
+    proxyUrl?: string;
+    nodeProxyUrls: Record<string, string>;
+    customClientId?: string;
+    encryptedCustomClientSecret?: string;
+    encryptedTokenJson?: string;
+    tokenUpdatedAt?: string;
+    updatedAt?: string;
+  } {
+    const row = this.db
+      .prepare('SELECT value_json, updated_at FROM app_settings WHERE key = ?')
+      .get('gdrive_storage_config') as { value_json: string; updated_at: string } | undefined;
+    const defaults = {
+      enabled: false,
+      name: 'Google Drive 中转',
+      rootFolderName: 'TheTeamTransfer',
+      largeFileThresholdMb: 5,
+      autoSyncMode: 'off' as NasAutoSyncMode,
+      nodeSyncModes: {} as Record<string, NasAutoSyncMode>,
+      nodePreferredStorage: {} as Record<string, SharedStorageSelector>,
+      nodeProxyUrls: {} as Record<string, string>,
+    };
+    if (!row) return defaults;
+    try {
+      const p = JSON.parse(row.value_json) as Record<string, unknown>;
+      const autoSyncMode: NasAutoSyncMode =
+        p.autoSyncMode === 'all' || p.autoSyncMode === 'large-only' ? p.autoSyncMode : 'off';
+      const nodeSyncModes: Record<string, NasAutoSyncMode> = {};
+      if (p.nodeSyncModes && typeof p.nodeSyncModes === 'object') {
+        for (const [k, v] of Object.entries(p.nodeSyncModes as Record<string, unknown>)) {
+          if (v === 'off' || v === 'large-only' || v === 'all') nodeSyncModes[k] = v;
+        }
+      }
+      const nodePreferredStorage: Record<string, SharedStorageSelector> = {};
+      if (p.nodePreferredStorage && typeof p.nodePreferredStorage === 'object') {
+        for (const [k, v] of Object.entries(p.nodePreferredStorage as Record<string, unknown>)) {
+          if (v === 'auto' || v === 'nas' || v === 'gdrive') nodePreferredStorage[k] = v;
+        }
+      }
+      const nodeProxyUrls: Record<string, string> = {};
+      if (p.nodeProxyUrls && typeof p.nodeProxyUrls === 'object') {
+        for (const [k, v] of Object.entries(p.nodeProxyUrls as Record<string, unknown>)) {
+          if (typeof v === 'string' && v.trim()) nodeProxyUrls[k] = v.trim();
+        }
+      }
+      return {
+        enabled: Boolean(p.enabled),
+        name: typeof p.name === 'string' && p.name.trim() ? p.name.trim() : defaults.name,
+        accountEmail: typeof p.accountEmail === 'string' && p.accountEmail.trim() ? p.accountEmail.trim() : undefined,
+        accountName: typeof p.accountName === 'string' && p.accountName.trim() ? p.accountName.trim() : undefined,
+        rootFolderName:
+          typeof p.rootFolderName === 'string' && p.rootFolderName.trim()
+            ? p.rootFolderName.trim()
+            : defaults.rootFolderName,
+        rootFolderId: typeof p.rootFolderId === 'string' && p.rootFolderId.trim() ? p.rootFolderId.trim() : undefined,
+        storageTotalBytes:
+          typeof p.storageTotalBytes === 'number' && Number.isFinite(p.storageTotalBytes)
+            ? p.storageTotalBytes
+            : undefined,
+        storageUsedBytes:
+          typeof p.storageUsedBytes === 'number' && Number.isFinite(p.storageUsedBytes)
+            ? p.storageUsedBytes
+            : undefined,
+        defaultMemberSlug:
+          typeof p.defaultMemberSlug === 'string' && p.defaultMemberSlug.trim()
+            ? p.defaultMemberSlug.trim()
+            : undefined,
+        largeFileThresholdMb:
+          typeof p.largeFileThresholdMb === 'number' && Number.isFinite(p.largeFileThresholdMb) && p.largeFileThresholdMb >= 0
+            ? p.largeFileThresholdMb
+            : defaults.largeFileThresholdMb,
+        autoSyncMode,
+        nodeSyncModes,
+        nodePreferredStorage,
+        proxyUrl: typeof p.proxyUrl === 'string' && p.proxyUrl.trim() ? p.proxyUrl.trim() : undefined,
+        nodeProxyUrls,
+        customClientId:
+          typeof p.customClientId === 'string' && p.customClientId.trim() ? p.customClientId.trim() : undefined,
+        encryptedCustomClientSecret:
+          typeof p.encryptedCustomClientSecret === 'string' && p.encryptedCustomClientSecret
+            ? p.encryptedCustomClientSecret
+            : undefined,
+        encryptedTokenJson:
+          typeof p.encryptedTokenJson === 'string' && p.encryptedTokenJson ? p.encryptedTokenJson : undefined,
+        tokenUpdatedAt: typeof p.tokenUpdatedAt === 'string' ? p.tokenUpdatedAt : undefined,
+        updatedAt: row.updated_at,
+      };
+    } catch {
+      return defaults;
+    }
+  }
+
+  getGDriveStorageConfig(): GDriveStorageConfig {
+    const rec = this.readRawGDriveRecord();
+    const hasToken = Boolean(rec.encryptedTokenJson && this.secrets.decrypt(rec.encryptedTokenJson));
+    return {
+      enabled: rec.enabled,
+      name: rec.name,
+      authenticated: hasToken,
+      accountEmail: rec.accountEmail,
+      accountName: rec.accountName,
+      rootFolderName: rec.rootFolderName,
+      rootFolderId: rec.rootFolderId,
+      webUrl: rec.rootFolderId ? `https://drive.google.com/drive/folders/${rec.rootFolderId}` : undefined,
+      storageTotalBytes: rec.storageTotalBytes,
+      storageUsedBytes: rec.storageUsedBytes,
+      defaultMemberSlug: rec.defaultMemberSlug,
+      largeFileThresholdMb: rec.largeFileThresholdMb,
+      autoSyncMode: rec.autoSyncMode,
+      nodeSyncModes: rec.nodeSyncModes,
+      nodePreferredStorage: rec.nodePreferredStorage,
+      proxyUrl: rec.proxyUrl,
+      nodeProxyUrls: rec.nodeProxyUrls,
+      customClientId: rec.customClientId,
+      hasCustomClientSecret: Boolean(rec.encryptedCustomClientSecret),
+      tokenUpdatedAt: rec.tokenUpdatedAt,
+      updatedAt: rec.updatedAt,
+    };
+  }
+
+  getGDriveStorageSecrets(): {
+    tokenJson?: string;
+    customClientId?: string;
+    customClientSecret?: string;
+  } {
+    const rec = this.readRawGDriveRecord();
+    return {
+      tokenJson: rec.encryptedTokenJson ? this.secrets.decrypt(rec.encryptedTokenJson) ?? undefined : undefined,
+      customClientId: rec.customClientId,
+      customClientSecret: rec.encryptedCustomClientSecret
+        ? this.secrets.decrypt(rec.encryptedCustomClientSecret) ?? undefined
+        : undefined,
+    };
+  }
+
+  saveGDriveStorageConfig(input: SaveGDriveStorageInput): GDriveStorageConfig {
+    const cur = this.readRawGDriveRecord();
+    const rootFolderName =
+      input.rootFolderName !== undefined
+        ? input.rootFolderName.trim().replace(/[\\/:"*?<>|]+/g, '_') || 'TheTeamTransfer'
+        : cur.rootFolderName;
+    const rootFolderChanged = rootFolderName !== cur.rootFolderName;
+
+    const autoSyncMode: NasAutoSyncMode =
+      input.autoSyncMode === 'all' || input.autoSyncMode === 'large-only' || input.autoSyncMode === 'off'
+        ? input.autoSyncMode
+        : cur.autoSyncMode;
+    const nodeSyncModes: Record<string, NasAutoSyncMode> = { ...cur.nodeSyncModes };
+    if (input.nodeSyncModes && typeof input.nodeSyncModes === 'object') {
+      for (const [k, v] of Object.entries(input.nodeSyncModes)) {
+        if (v === 'off' || v === 'large-only' || v === 'all') {
+          nodeSyncModes[k] = v;
+        }
+      }
+    }
+    const nodePreferredStorage: Record<string, SharedStorageSelector> = { ...cur.nodePreferredStorage };
+    if (input.nodePreferredStorage && typeof input.nodePreferredStorage === 'object') {
+      for (const [k, v] of Object.entries(input.nodePreferredStorage)) {
+        if (v === 'auto' || v === 'nas' || v === 'gdrive') {
+          nodePreferredStorage[k] = v;
+        }
+      }
+    }
+    const nodeProxyUrls: Record<string, string> = { ...cur.nodeProxyUrls };
+    if (input.nodeProxyUrls && typeof input.nodeProxyUrls === 'object') {
+      for (const [k, v] of Object.entries(input.nodeProxyUrls)) {
+        const clean = typeof v === 'string' ? v.trim() : '';
+        if (clean) nodeProxyUrls[k] = clean;
+        else delete nodeProxyUrls[k];
+      }
+    }
+
+    let encryptedCustomClientSecret = cur.encryptedCustomClientSecret;
+    if (input.customClientSecret !== undefined) {
+      const cleanSecret = input.customClientSecret.trim();
+      encryptedCustomClientSecret = cleanSecret ? this.secrets.encrypt(cleanSecret) : undefined;
+    }
+
+    const next = {
+      ...cur,
+      enabled: input.enabled !== undefined ? Boolean(input.enabled) : cur.enabled,
+      name: input.name !== undefined ? input.name.trim() || 'Google Drive 中转' : cur.name,
+      rootFolderName,
+      rootFolderId: rootFolderChanged ? undefined : cur.rootFolderId,
+      defaultMemberSlug:
+        input.defaultMemberSlug !== undefined ? input.defaultMemberSlug.trim() || undefined : cur.defaultMemberSlug,
+      largeFileThresholdMb:
+        input.largeFileThresholdMb !== undefined &&
+        Number.isFinite(Number(input.largeFileThresholdMb)) &&
+        Number(input.largeFileThresholdMb) >= 0
+          ? Number(input.largeFileThresholdMb)
+          : cur.largeFileThresholdMb,
+      autoSyncMode,
+      nodeSyncModes,
+      nodePreferredStorage,
+      proxyUrl: input.proxyUrl !== undefined ? input.proxyUrl.trim() || undefined : cur.proxyUrl,
+      nodeProxyUrls,
+      customClientId:
+        input.customClientId !== undefined ? input.customClientId.trim() || undefined : cur.customClientId,
+      encryptedCustomClientSecret,
+    };
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO app_settings (key, value_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      )
+      .run('gdrive_storage_config', JSON.stringify(next), now);
+    return this.getGDriveStorageConfig();
+  }
+
+  saveGDriveAuthState(patch: {
+    tokenJson?: string;
+    accountEmail?: string;
+    accountName?: string;
+    rootFolderId?: string;
+    storageTotalBytes?: number;
+    storageUsedBytes?: number;
+    enabled?: boolean;
+  }): GDriveStorageConfig {
+    const cur = this.readRawGDriveRecord();
+    const now = new Date().toISOString();
+    const next = {
+      ...cur,
+      enabled: patch.enabled !== undefined ? patch.enabled : cur.enabled,
+      accountEmail: patch.accountEmail !== undefined ? patch.accountEmail : cur.accountEmail,
+      accountName: patch.accountName !== undefined ? patch.accountName : cur.accountName,
+      rootFolderId: patch.rootFolderId !== undefined ? patch.rootFolderId : cur.rootFolderId,
+      storageTotalBytes: patch.storageTotalBytes !== undefined ? patch.storageTotalBytes : cur.storageTotalBytes,
+      storageUsedBytes: patch.storageUsedBytes !== undefined ? patch.storageUsedBytes : cur.storageUsedBytes,
+      encryptedTokenJson:
+        patch.tokenJson !== undefined ? this.secrets.encrypt(patch.tokenJson) : cur.encryptedTokenJson,
+      tokenUpdatedAt: patch.tokenJson !== undefined ? now : cur.tokenUpdatedAt,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO app_settings (key, value_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      )
+      .run('gdrive_storage_config', JSON.stringify(next), now);
+    return this.getGDriveStorageConfig();
+  }
+
+  clearGDriveAuthToken(): GDriveStorageConfig {
+    const cur = this.readRawGDriveRecord();
+    const now = new Date().toISOString();
+    const next = {
+      ...cur,
+      enabled: false,
+      accountEmail: undefined,
+      accountName: undefined,
+      rootFolderId: undefined,
+      storageTotalBytes: undefined,
+      storageUsedBytes: undefined,
+      encryptedTokenJson: undefined,
+      tokenUpdatedAt: undefined,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO app_settings (key, value_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      )
+      .run('gdrive_storage_config', JSON.stringify(next), now);
+    return this.getGDriveStorageConfig();
   }
 
   // ---- Literature Search Enhancement Config (文献检索增强，密钥本地加密存储) ----
@@ -3144,6 +3438,37 @@ export class HarnessStore {
     };
   }
 
+  listRecentCompletedRuns(
+    taskId: string,
+    limit: number,
+  ): { runs: RunRecord[]; totalCompletedCount: number } {
+    const safeLimit = Math.min(100, Math.max(1, limit));
+    const countRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM runs
+         WHERE task_id = ? AND status = 'completed'
+           AND (trim(user_message) != '' OR trim(final_text) != '')`,
+      )
+      .get(taskId) as { cnt: number };
+    const totalCompletedCount = Number(countRow?.cnt ?? 0);
+    if (totalCompletedCount === 0) {
+      return { runs: [], totalCompletedCount: 0 };
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM runs
+         WHERE task_id = ? AND status = 'completed'
+           AND (trim(user_message) != '' OR trim(final_text) != '')
+         ORDER BY rowid DESC
+         LIMIT ?`,
+      )
+      .all(taskId, safeLimit) as Record<string, unknown>[];
+    return {
+      runs: rows.reverse().map(rowToRun),
+      totalCompletedCount,
+    };
+  }
+
   appendRunEvent(event: NormalizedEvent): void {
     this.db
       .prepare('INSERT INTO run_events (run_id, event_type, payload_json, ts) VALUES (?, ?, ?, ?)')
@@ -3155,6 +3480,24 @@ export class HarnessStore {
       .prepare('SELECT payload_json FROM run_events WHERE run_id = ? ORDER BY id ASC')
       .all(runId) as Array<{ payload_json: string }>;
     return rows.map((r) => JSON.parse(r.payload_json) as NormalizedEvent);
+  }
+
+  listRunEventsBatch(runIds: string[]): Record<string, NormalizedEvent[]> {
+    const out: Record<string, NormalizedEvent[]> = {};
+    const unique = Array.from(new Set(runIds.map((id) => id.trim()).filter(Boolean))).slice(0, 32);
+    for (const id of unique) out[id] = [];
+    if (unique.length === 0) return out;
+    const placeholders = unique.map(() => '?').join(', ');
+    const rows = this.db
+      .prepare(`SELECT run_id, payload_json FROM run_events WHERE run_id IN (${placeholders}) ORDER BY id ASC`)
+      .all(...unique) as Array<{ run_id: string; payload_json: string }>;
+    for (const row of rows) {
+      const bucket = out[row.run_id];
+      if (bucket) {
+        bucket.push(JSON.parse(row.payload_json) as NormalizedEvent);
+      }
+    }
+    return out;
   }
 
   private syncRecentTranscriptFromRuns(taskId: string, runs: RunRecord[], headerLabel: string): void {

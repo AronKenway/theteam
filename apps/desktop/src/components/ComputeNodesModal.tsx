@@ -41,13 +41,16 @@ import {
   type ComputeOsHint,
   type ComputePolicy,
   type ComputeWatchNotifyMode,
+  type GDriveStorageConfig,
   type LocalComputePreferences,
   type NasStorageConfig,
+  type SharedStorageBackend,
   type VpsProfile,
 } from '@theteam/shared';
 import { daemonApi } from '../lib/api';
 import { useCompactViewport } from '../lib/useCompactViewport';
 import { ColabComputePanel } from './ColabComputePanel';
+import { GDriveStoragePanel } from './GDriveStoragePanel';
 import { NasStoragePanel } from './NasStoragePanel';
 
 interface ComputeNodesModalProps {
@@ -181,8 +184,9 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
   const [copiedInvite, setCopiedInvite] = useState(false);
   const [revokingUserId, setRevokingUserId] = useState<string | null>(null);
 
-  // NAS Storage Hub & Google Colab Cloud state
+  // NAS Storage Hub, Google Drive Relay & Google Colab Cloud state
   const [nasConfig, setNasConfig] = useState<NasStorageConfig | null>(null);
+  const [gdriveConfig, setGdriveConfig] = useState<GDriveStorageConfig | null>(null);
   const [colabStatus, setColabStatus] = useState<ColabStatusSnapshot | null>(null);
   const [pushingJobId, setPushingJobId] = useState<string | null>(null);
   const [jobNasNotice, setJobNasNotice] = useState<{ ok: boolean; text: string } | null>(null);
@@ -209,7 +213,7 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
 
   const selectedNode = useMemo(
     () =>
-      selectedId === 'local' || selectedId === 'nas' || selectedId === COLAB_COMPUTE_NODE_ID
+      selectedId === 'local' || selectedId === 'nas' || selectedId === 'gdrive' || selectedId === COLAB_COMPUTE_NODE_ID
         ? null
         : nodes.find((n) => n.id === selectedId) ?? null,
     [nodes, selectedId],
@@ -217,7 +221,7 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
   const activeTargetId: string | null =
     selectedId === 'local'
       ? 'local'
-      : selectedId === 'nas' || selectedId === COLAB_COMPUTE_NODE_ID
+      : selectedId === 'nas' || selectedId === 'gdrive' || selectedId === COLAB_COMPUTE_NODE_ID
         ? null
         : selectedNode?.id ?? null;
 
@@ -274,16 +278,18 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
 
   const refreshAll = useCallback(async () => {
     try {
-      const [localRes, nodesRes, prefsRes, nasRes] = await Promise.all([
+      const [localRes, nodesRes, prefsRes, nasRes, gdriveRes] = await Promise.all([
         daemonApi.getLocalComputeMetrics(),
         daemonApi.listComputeNodes(),
         daemonApi.getLocalComputePrefs().catch(() => null),
         daemonApi.getNasConfig().catch(() => null),
+        daemonApi.getGDriveConfig().catch(() => null),
       ]);
       setLocalMetrics(localRes.metrics);
       setNodes(nodesRes.nodes);
       if (prefsRes?.prefs) setLocalPrefs(prefsRes.prefs);
       if (nasRes?.config) setNasConfig(nasRes.config);
+      if (gdriveRes?.config) setGdriveConfig(gdriveRes.config);
       // Probe remote nodes and Colab cloud quota asynchronously so the modal renders in <200ms
       void Promise.all(nodesRes.nodes.map((n) => probeNode(n.id)));
       void daemonApi
@@ -297,24 +303,34 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
     }
   }, [probeNode]);
 
-  const handlePushJobToNas = async (nodeId: string, job: ComputeJobRecord) => {
+  const handlePushJobToStorage = async (
+    nodeId: string,
+    job: ComputeJobRecord,
+    backend: SharedStorageBackend = 'nas',
+  ) => {
     if (pushingJobId) return;
     setPushingJobId(job.id);
     setJobNasNotice(null);
+    const tag = backend === 'gdrive' ? 'Google Drive' : 'NAS';
     try {
-      const { result } = await daemonApi.pushToNas({
+      const payload = {
         nodeId,
         jobId: job.id,
+        storage: backend,
         label: job.label,
         localDir: nodeId === 'local' ? job.cwd || activeWorkspaceRoot : undefined,
-      });
+      };
+      const { result } =
+        backend === 'gdrive' ? await daemonApi.pushToGDrive(payload) : await daemonApi.pushToNas(payload);
       if (result.ok) {
         setJobNasNotice({
           ok: true,
-          text: `已归档到 NAS ${result.remoteNasDir}（${result.transferredFiles.length} 个文件，${result.speedMBps} MB/s）`,
+          text: result.background
+            ? `已转入后台归档到 ${tag} ${result.remoteNasDir}（任务 ${result.transferJobId}）`
+            : `已归档到 ${tag} ${result.remoteNasDir}（${result.transferredFiles.length} 个文件，${result.speedMBps} MB/s）`,
         });
       } else {
-        setJobNasNotice({ ok: false, text: `归档失败：${result.error || '未知错误'}` });
+        setJobNasNotice({ ok: false, text: `归档到 ${tag} 失败：${result.error || '未知错误'}` });
       }
     } catch (err) {
       setJobNasNotice({ ok: false, text: err instanceof Error ? err.message : String(err) });
@@ -348,7 +364,7 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
           .getLocalComputeMetrics()
           .then(({ metrics }) => setLocalMetrics(metrics))
           .catch(() => {});
-      } else if (selectedId && selectedId !== 'nas' && selectedId !== COLAB_COMPUTE_NODE_ID) {
+      } else if (selectedId && selectedId !== 'nas' && selectedId !== 'gdrive' && selectedId !== COLAB_COMPUTE_NODE_ID) {
         const cur = metricsByNode[selectedId];
         if (cur?.online) {
           void probeNode(selectedId, true);
@@ -1048,6 +1064,28 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
         type="button"
         onClick={() => {
           setEditingForm(null);
+          setInviteImportOpen(false);
+          setSelectedId('gdrive');
+        }}
+        className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
+          !editingForm && !inviteImportOpen && selectedId === 'gdrive'
+            ? 'border-emerald-400/70 bg-[var(--bg-active)] text-[var(--text-primary)]'
+            : 'border-[var(--border-subtle)] bg-[var(--bg-card)]/70 text-[var(--text-secondary)]'
+        }`}
+      >
+        <Cloud className="h-3.5 w-3.5 text-emerald-400" />
+        <span>Google Drive</span>
+        <span
+          className={`h-1.5 w-1.5 rounded-full ${
+            gdriveConfig?.enabled && gdriveConfig.authenticated ? 'bg-emerald-400' : 'bg-zinc-500'
+          }`}
+        />
+      </button>
+
+      <button
+        type="button"
+        onClick={() => {
+          setEditingForm(null);
           setInviteImportOpen(true);
           setInviteImportErr(null);
         }}
@@ -1401,8 +1439,8 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                 </button>
               </div>
 
-              <div>
-                <div className="mb-1.5 px-1 text-[11px] font-medium text-[var(--text-muted)]">共享存储中转</div>
+              <div className="space-y-1.5">
+                <div className="px-1 text-[11px] font-medium text-[var(--text-muted)]">共享存储中转</div>
                 <button
                   type="button"
                   onClick={() => {
@@ -1435,6 +1473,45 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                     }`}
                   >
                     {nasConfig?.enabled && nasConfig.host ? '已启用' : '待配置'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingForm(null);
+                    setInviteImportOpen(false);
+                    setSelectedId('gdrive');
+                  }}
+                  className={`flex w-full items-center justify-between gap-2 rounded-xl border p-2.5 text-left transition ${
+                    !editingForm && !inviteImportOpen && selectedId === 'gdrive'
+                      ? 'border-emerald-400/60 bg-[var(--bg-active)]'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-card)]/70 hover:bg-[var(--bg-hover)]'
+                  }`}
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <Cloud className="h-4 w-4 shrink-0 text-emerald-400" />
+                    <div className="min-w-0">
+                      <div className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                        {gdriveConfig?.name || 'Google Drive 中转'}
+                      </div>
+                      <div className="truncate font-mono text-[10px] text-[var(--text-muted)]">
+                        {gdriveConfig?.authenticated
+                          ? `${gdriveConfig.accountEmail || '已连接'} · /${gdriveConfig.rootFolderName}`
+                          : '跨网私人机 / Colab 云盘中转'}
+                      </div>
+                    </div>
+                  </div>
+                  <span
+                    className={`shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-medium ${
+                      gdriveConfig?.enabled && gdriveConfig.authenticated
+                        ? 'bg-emerald-500/15 text-emerald-400'
+                        : gdriveConfig?.authenticated
+                          ? 'bg-sky-500/15 text-sky-300'
+                          : 'bg-zinc-500/15 text-[var(--text-muted)]'
+                    }`}
+                  >
+                    {gdriveConfig?.authenticated ? (gdriveConfig.enabled ? '已启用' : '已授权') : '待授权'}
                   </span>
                 </button>
               </div>
@@ -1783,6 +1860,14 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                 activeWorkspaceRoot={activeWorkspaceRoot}
                 onConfigChange={setNasConfig}
               />
+            ) : selectedId === 'gdrive' ? (
+              <GDriveStoragePanel
+                nodes={nodes}
+                metricsByNode={metricsByNode}
+                activeWorkspaceRoot={activeWorkspaceRoot}
+                nasConfigured={Boolean(nasConfig?.enabled && nasConfig.host)}
+                onConfigChange={setGdriveConfig}
+              />
             ) : selectedId === 'local' ? (
               <div className="space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] pb-3">
@@ -2079,7 +2164,7 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                                             disabled={pushingJobId !== null}
                                             onClick={(e) => {
                                               e.stopPropagation();
-                                              void handlePushJobToNas(activeTargetId ?? 'local', job);
+                                              void handlePushJobToStorage(activeTargetId ?? 'local', job, 'nas');
                                             }}
                                             title="将此任务输出归档至 NAS datatransfer"
                                             className="inline-flex items-center gap-0.5 rounded bg-[#5CC6FC]/15 px-1.5 py-0.5 text-[#7AD3FF] hover:bg-[#5CC6FC]/25 disabled:opacity-45"
@@ -2090,6 +2175,25 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                                               <Upload className="h-2.5 w-2.5" />
                                             )}
                                             推到 NAS
+                                          </button>
+                                        )}
+                                        {job.status !== 'running' && gdriveConfig?.enabled && gdriveConfig.authenticated && (
+                                          <button
+                                            type="button"
+                                            disabled={pushingJobId !== null}
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              void handlePushJobToStorage(activeTargetId ?? 'local', job, 'gdrive');
+                                            }}
+                                            title="将此任务输出归档至 Google Drive 中转"
+                                            className="inline-flex items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-45"
+                                          >
+                                            {pushingJobId === job.id ? (
+                                              <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                                            ) : (
+                                              <Cloud className="h-2.5 w-2.5" />
+                                            )}
+                                            推到 Drive
                                           </button>
                                         )}
                                         {job.status === 'running' && (
@@ -2833,7 +2937,7 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                                             disabled={pushingJobId !== null}
                                             onClick={(e) => {
                                               e.stopPropagation();
-                                              void handlePushJobToNas(activeTargetId ?? 'local', job);
+                                              void handlePushJobToStorage(activeTargetId ?? 'local', job, 'nas');
                                             }}
                                             title="将此任务输出归档至 NAS datatransfer"
                                             className="inline-flex items-center gap-0.5 rounded bg-[#5CC6FC]/15 px-1.5 py-0.5 text-[#7AD3FF] hover:bg-[#5CC6FC]/25 disabled:opacity-45"
@@ -2844,6 +2948,25 @@ export const ComputeNodesModal: React.FC<ComputeNodesModalProps> = ({
                                               <Upload className="h-2.5 w-2.5" />
                                             )}
                                             推到 NAS
+                                          </button>
+                                        )}
+                                        {job.status !== 'running' && gdriveConfig?.enabled && gdriveConfig.authenticated && (
+                                          <button
+                                            type="button"
+                                            disabled={pushingJobId !== null}
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              void handlePushJobToStorage(activeTargetId ?? 'local', job, 'gdrive');
+                                            }}
+                                            title="将此任务输出归档至 Google Drive 中转"
+                                            className="inline-flex items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-45"
+                                          >
+                                            {pushingJobId === job.id ? (
+                                              <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                                            ) : (
+                                              <Cloud className="h-2.5 w-2.5" />
+                                            )}
+                                            推到 Drive
                                           </button>
                                         )}
                                         {job.status === 'running' && (

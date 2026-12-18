@@ -10,6 +10,7 @@ export * from './bridge/compute-manager.js';
 export * from './bridge/colab-driver.js';
 export * from './bridge/compute-client-server.js';
 export * from './bridge/nas-storage.js';
+export * from './bridge/gdrive-storage.js';
 export * from './bridge/connector-manager.js';
 export * from './context/context-engine.js';
 export * from './runtime/concurrency.js';

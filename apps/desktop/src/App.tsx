@@ -157,7 +157,7 @@ function formatFullDateTime(iso?: string): string {
  * never loses in-flight thinking streams, intermediate text, tool call timelines, or pending approvals.
  */
 function hydrateRunFromEvents(record: RunRecord, events: NormalizedEvent[]): LiveRunView {
-  let view: LiveRunView = {
+  const view: LiveRunView = {
     record: { ...record },
     thinking: '',
     text: '',
@@ -167,6 +167,9 @@ function hydrateRunFromEvents(record: RunRecord, events: NormalizedEvent[]): Liv
     artifacts: [],
     handoffUpdated: false,
   };
+  const toolsById = new Map<string, LiveRunView['tools'][number]>();
+  const approvalsById = new Map<string, LiveRunView['approvals'][number]>();
+  const questionsById = new Map<string, LiveRunView['questions'][number]>();
 
   for (const ev of events) {
     switch (ev.type) {
@@ -186,48 +189,54 @@ function hydrateRunFromEvents(record: RunRecord, events: NormalizedEvent[]): Liv
       case 'text.delta':
         view.text += ev.delta;
         break;
-      case 'tool.started':
-        view.tools.push({
+      case 'tool.started': {
+        const entry: LiveRunView['tools'][number] = {
           callId: ev.callId,
           toolName: ev.toolName,
           inputSummary: ev.inputSummary,
           finished: false,
-        });
+        };
+        view.tools.push(entry);
+        toolsById.set(ev.callId, entry);
         break;
-      case 'tool.finished':
-        view.tools = view.tools.map((t) =>
-          t.callId === ev.callId
-            ? {
-                ...t,
-                finished: true,
-                ok: ev.ok,
-                outputSummary: ev.outputSummary,
-                durationMs: ev.durationMs,
-              }
-            : t,
-        );
+      }
+      case 'tool.finished': {
+        const existing = toolsById.get(ev.callId);
+        if (existing) {
+          existing.finished = true;
+          existing.ok = ev.ok;
+          existing.outputSummary = ev.outputSummary;
+          existing.durationMs = ev.durationMs;
+        }
         break;
-      case 'approval.required':
-        view.approvals.push({ request: ev.request });
+      }
+      case 'approval.required': {
+        const entry: LiveRunView['approvals'][number] = { request: ev.request };
+        view.approvals.push(entry);
+        approvalsById.set(ev.request.approvalId, entry);
         break;
-      case 'approval.updated':
-        view.approvals = view.approvals.map((a) =>
-          a.request.approvalId === ev.request.approvalId ? { ...a, request: ev.request } : a,
-        );
+      }
+      case 'approval.updated': {
+        const existing = approvalsById.get(ev.request.approvalId);
+        if (existing) existing.request = ev.request;
         break;
-      case 'approval.resolved':
-        view.approvals = view.approvals.map((a) =>
-          a.request.approvalId === ev.approvalId ? { ...a, decision: ev.decision } : a,
-        );
+      }
+      case 'approval.resolved': {
+        const existing = approvalsById.get(ev.approvalId);
+        if (existing) existing.decision = ev.decision;
         break;
-      case 'question.required':
-        view.questions.push({ request: ev.request });
+      }
+      case 'question.required': {
+        const entry: LiveRunView['questions'][number] = { request: ev.request };
+        view.questions.push(entry);
+        questionsById.set(ev.request.questionId, entry);
         break;
-      case 'question.answered':
-        view.questions = view.questions.map((q) =>
-          q.request.questionId === ev.questionId ? { ...q, resolution: ev.resolution } : q,
-        );
+      }
+      case 'question.answered': {
+        const existing = questionsById.get(ev.questionId);
+        if (existing) existing.resolution = ev.resolution;
         break;
+      }
       case 'artifact.detected':
         if (!view.artifacts.some((a) => isSameArtifact(a, ev.artifact))) {
           view.artifacts.push(ev.artifact);
@@ -651,6 +660,7 @@ export function App() {
   const [newWsName, setNewWsName] = useState('');
   const [newWsPath, setNewWsPath] = useState('');
   const [newWsExtraPaths, setNewWsExtraPaths] = useState<string[]>([]);
+  const [newWsExtraInput, setNewWsExtraInput] = useState('');
   const [newWsError, setNewWsError] = useState<string | null>(null);
   const [editWsModal, setEditWsModal] = useState<WorkspaceConfig | null>(null);
   const [editWsName, setEditWsName] = useState('');
@@ -1156,6 +1166,35 @@ export function App() {
   }, [activeTaskId]);
 
   const taskLoadSeqRef = useRef(0);
+  const taskRunsCacheRef = useRef<
+    Map<string, { runs: LiveRunView[]; totalCount: number; hasMore: boolean; oldestSeq?: number }>
+  >(new Map());
+
+  const saveTaskCacheSnapshot = useCallback(
+    (taskId: string, snap: { runs: LiveRunView[]; totalCount: number; hasMore: boolean; oldestSeq?: number }) => {
+      const cache = taskRunsCacheRef.current;
+      cache.delete(taskId);
+      cache.set(taskId, snap);
+      if (cache.size > 10) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey) cache.delete(oldestKey);
+      }
+    },
+    [],
+  );
+
+  // Keep the active task's LRU cache warm as live WS events stream in
+  useEffect(() => {
+    if (!activeTaskId) return;
+    if (runs.length > 0 && runs[0].record.taskId !== activeTaskId) return;
+    if (runs.length === 0 && runsTotalCount > 0) return;
+    saveTaskCacheSnapshot(activeTaskId, {
+      runs,
+      totalCount: runsTotalCount,
+      hasMore: runsHasMore,
+      oldestSeq: runsOldestSeq,
+    });
+  }, [activeTaskId, runs, runsTotalCount, runsHasMore, runsOldestSeq, saveTaskCacheSnapshot]);
 
   const loadTaskRuns = useCallback(async (taskId: string) => {
     const seq = ++taskLoadSeqRef.current;
@@ -1167,37 +1206,24 @@ export function App() {
     }
     if (seq !== taskLoadSeqRef.current) return;
 
-    // Replay persisted events for ALL running runs + the latest 6 runs so switching tasks
-    // or refreshing never drops in-flight thinking/text/tool cards or recent process history.
-    const hydrateIds = new Set<string>();
-    for (const rec of page.runs) {
-      if (rec.status === 'running') hydrateIds.add(rec.id);
-    }
-    for (const rec of page.runs.slice(-6)) {
-      hydrateIds.add(rec.id);
-    }
-
-    const eventEntries = await Promise.all(
-      Array.from(hydrateIds).map(async (rid) => {
-        try {
-          const { events } = await daemonApi.listRunEvents(rid);
-          return [rid, events] as const;
-        } catch {
-          return [rid, [] as NormalizedEvent[]] as const;
-        }
-      }),
-    );
-    if (seq !== taskLoadSeqRef.current) return;
-
-    const eventsById = new Map<string, NormalizedEvent[]>(eventEntries);
+    // Immediately render the latest page text so cold task switches paint without waiting for event replay,
+    // while preserving already-hydrated tool/thinking views for matching run IDs (zero flicker on cached switch).
     setRunsTotalCount(page.totalCount);
     setRunsHasMore(page.hasMore);
     setRunsOldestSeq(page.oldestSeq);
-    setRuns(
-      page.runs.map((rec) => {
-        const evs = eventsById.get(rec.id);
-        if (evs && evs.length > 0) {
-          return hydrateRunFromEvents(rec, evs);
+    setRuns((prev) => {
+      const prevById = new Map(prev.map((r) => [r.record.id, r]));
+      return page.runs.map((rec) => {
+        const existing = prevById.get(rec.id);
+        if (existing) {
+          return {
+            ...existing,
+            record: rec,
+            text:
+              rec.status === 'running' && existing.text.length > rec.finalText.length
+                ? existing.text
+                : rec.finalText || existing.text,
+          };
         }
         return {
           record: rec,
@@ -1209,8 +1235,72 @@ export function App() {
           artifacts: [],
           handoffUpdated: false,
         };
-      }),
-    );
+      });
+    });
+
+    // Replay persisted events for ALL running runs + the latest 6 runs in ONE batch request.
+    const hydrateIds = new Set<string>();
+    for (const rec of page.runs) {
+      if (rec.status === 'running') hydrateIds.add(rec.id);
+    }
+    for (const rec of page.runs.slice(-6)) {
+      hydrateIds.add(rec.id);
+    }
+    if (hydrateIds.size === 0) return;
+
+    const idList = Array.from(hydrateIds);
+    const eventsById = new Map<string, NormalizedEvent[]>();
+    try {
+      const { eventsByRunId } = await daemonApi.listRunEventsBatch(idList);
+      for (const rid of idList) {
+        eventsById.set(rid, eventsByRunId[rid] ?? []);
+      }
+    } catch {
+      const fallbackEntries = await Promise.all(
+        idList.map(async (rid) => {
+          try {
+            const { events } = await daemonApi.listRunEvents(rid);
+            return [rid, events] as const;
+          } catch {
+            return [rid, [] as NormalizedEvent[]] as const;
+          }
+        }),
+      );
+      for (const [rid, evs] of fallbackEntries) eventsById.set(rid, evs);
+    }
+    if (seq !== taskLoadSeqRef.current) return;
+
+    setRuns((prev) => {
+      const prevById = new Map(prev.map((r) => [r.record.id, r]));
+      return page.runs.map((rec) => {
+        const evs = eventsById.get(rec.id);
+        const existing = prevById.get(rec.id);
+        const hydrated: LiveRunView =
+          evs && evs.length > 0
+            ? hydrateRunFromEvents(rec, evs)
+            : existing
+              ? { ...existing, record: rec, text: rec.finalText || existing.text }
+              : {
+                  record: rec,
+                  thinking: '',
+                  text: rec.finalText,
+                  tools: [],
+                  approvals: [],
+                  questions: [],
+                  artifacts: [],
+                  handoffUpdated: false,
+                };
+        if (rec.status === 'running' && existing) {
+          if (existing.text.length > hydrated.text.length && existing.text.startsWith(hydrated.text)) {
+            hydrated.text = existing.text;
+          }
+          if (existing.thinking.length > hydrated.thinking.length && existing.thinking.startsWith(hydrated.thinking)) {
+            hydrated.thinking = existing.thinking;
+          }
+        }
+        return hydrated;
+      });
+    });
   }, []);
 
   const handleLoadEarlierRuns = useCallback(async () => {
@@ -1243,12 +1333,21 @@ export function App() {
   }, [activeTaskId, runsHasMore, loadingMoreRuns, runsOldestSeq]);
 
   useEffect(() => {
-    // Clear previous task's runs immediately so switching chats while reconnecting
-    // never leaves stale messages from another conversation under the new title.
-    setRuns([]);
-    setRunsTotalCount(0);
-    setRunsHasMore(false);
-    setRunsOldestSeq(undefined);
+    const cached = activeTaskId ? taskRunsCacheRef.current.get(activeTaskId) : undefined;
+    if (cached) {
+      // Instant 0ms restore from LRU memory cache, then silently reconcile with daemon below
+      setRuns(cached.runs);
+      setRunsTotalCount(cached.totalCount);
+      setRunsHasMore(cached.hasMore);
+      setRunsOldestSeq(cached.oldestSeq);
+    } else {
+      // Clear previous task's runs immediately so switching chats while reconnecting
+      // never leaves stale messages from another conversation under the new title.
+      setRuns([]);
+      setRunsTotalCount(0);
+      setRunsHasMore(false);
+      setRunsOldestSeq(undefined);
+    }
     setActiveGoal(null);
     if (activeTaskId) {
       void loadTaskRuns(activeTaskId);
@@ -1524,10 +1623,15 @@ export function App() {
               case 'run.completed':
                 return {
                   ...item,
+                  text: typeof ev.finalText === 'string' && ev.finalText.length > 0 ? ev.finalText : item.text,
                   record: {
                     ...item.record,
                     status: ev.exitCode === 0 ? 'completed' : ev.exitCode === 130 ? 'aborted' : 'error',
                     sessionId: ev.sessionId ?? item.record.sessionId,
+                    finalText:
+                      typeof ev.finalText === 'string' && ev.finalText.length > 0
+                        ? ev.finalText
+                        : item.record.finalText,
                     finishedAt: new Date(ev.ts).toISOString(),
                   },
                 };
@@ -3988,6 +4092,32 @@ export function App() {
                   <span>添加文件夹</span>
                 </button>
               </div>
+              <div className="flex gap-2">
+                <input
+                  value={newWsExtraInput}
+                  onChange={(e) => setNewWsExtraInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && newWsExtraInput.trim()) {
+                      e.preventDefault();
+                      setNewWsExtraPaths((prev) => appendUniqueFolder(prev, newWsExtraInput, newWsPath));
+                      setNewWsExtraInput('');
+                    }
+                  }}
+                  placeholder="或粘贴本地 / NAS 路径（如 \\10.101.8.6\...）后回车添加"
+                  className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-1.5 font-mono text-[11px] outline-none focus:border-[var(--accent)]"
+                />
+                <button
+                  type="button"
+                  disabled={!newWsExtraInput.trim()}
+                  onClick={() => {
+                    setNewWsExtraPaths((prev) => appendUniqueFolder(prev, newWsExtraInput, newWsPath));
+                    setNewWsExtraInput('');
+                  }}
+                  className="shrink-0 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-hover)] px-3 py-1.5 text-[11px] text-[var(--text-primary)] hover:border-[var(--accent)] disabled:opacity-40"
+                >
+                  添加
+                </button>
+              </div>
               {newWsExtraPaths.length > 0 && (
                 <div className="max-h-28 space-y-1 overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 p-1.5">
                   {newWsExtraPaths.map((p) => (
@@ -4018,6 +4148,7 @@ export function App() {
                 onClick={() => {
                   setNewWsModal(false);
                   setNewWsExtraPaths([]);
+                  setNewWsExtraInput('');
                   setNewWsError(null);
                 }}
                 className="rounded-lg border border-[var(--border-subtle)] px-3.5 py-1.5 text-xs text-[var(--text-secondary)]"

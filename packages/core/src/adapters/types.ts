@@ -126,10 +126,11 @@ export interface ComputeToolBridge {
   getJobLogs: (req: { nodeId?: string; jobId: string; offset?: number }) => Promise<string>;
   killJob: (req: { nodeId?: string; jobId: string }) => Promise<string>;
   syncPull: (req: { nodeId?: string; paths: string[]; destDir?: string }) => Promise<string>;
-  nasList?: (req: { path?: string }) => Promise<string>;
+  nasList?: (req: { path?: string; storage?: 'auto' | 'nas' | 'gdrive' }) => Promise<string>;
   nasPush?: (req: {
     nodeId?: string;
     jobId?: string;
+    storage?: 'auto' | 'nas' | 'gdrive';
     paths?: string[];
     label?: string;
     remoteDir?: string;
@@ -141,6 +142,7 @@ export interface ComputeToolBridge {
   nasPull?: (req: {
     remotePath: string;
     nodeId?: string;
+    storage?: 'auto' | 'nas' | 'gdrive';
     destDir?: string;
     waitSeconds?: number;
     onCompletePrompt?: string;

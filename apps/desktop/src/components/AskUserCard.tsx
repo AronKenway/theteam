@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Check, CheckSquare, Circle, CornerDownLeft, HelpCircle, Loader2, Send, Square } from 'lucide-react';
+import { ArrowRight, Check, CheckSquare, Circle, CornerDownLeft, HelpCircle, Loader2, Send, Square } from 'lucide-react';
 import type {
   InteractiveQuestionAnswer,
   InteractiveQuestionItem,
@@ -161,6 +161,29 @@ export const AskUserCard: React.FC<AskUserCardProps> = ({
     return questions.every((_, idx) => isQuestionAnswered(idx));
   }, [disabled, submitting, effectiveResolution, questions, isQuestionAnswered]);
 
+  const nextUnansweredIdx = useMemo(() => {
+    if (questions.length <= 1) return -1;
+    const after = questions.findIndex((_, idx) => idx > activeQIdx && !isQuestionAnswered(idx));
+    if (after >= 0) return after;
+    return questions.findIndex((_, idx) => idx !== activeQIdx && !isQuestionAnswered(idx));
+  }, [questions, activeQIdx, isQuestionAnswered]);
+
+  const canAdvanceNext =
+    isDocked &&
+    !disabled &&
+    !submitting &&
+    !effectiveResolution &&
+    questions.length > 1 &&
+    !canSubmit &&
+    isQuestionAnswered(activeQIdx) &&
+    nextUnansweredIdx >= 0;
+
+  const handleAdvanceNext = useCallback(() => {
+    if (nextUnansweredIdx >= 0) {
+      setActiveQIdx(nextUnansweredIdx);
+    }
+  }, [nextUnansweredIdx]);
+
   const toggleOption = useCallback(
     (qIdx: number, optLabel: string, isMulti: boolean) => {
       if (effectiveResolution || disabled || submitting) return;
@@ -254,10 +277,17 @@ export const AskUserCard: React.FC<AskUserCardProps> = ({
         return;
       }
       if (isEditable) return;
-      if (e.key === 'Enter' && canSubmit) {
-        e.preventDefault();
-        void handleConfirm();
-        return;
+      if (e.key === 'Enter') {
+        if (canSubmit) {
+          e.preventDefault();
+          void handleConfirm();
+          return;
+        }
+        if (canAdvanceNext) {
+          e.preventDefault();
+          handleAdvanceNext();
+          return;
+        }
       }
       if (
         questions.length > 1 &&
@@ -297,10 +327,12 @@ export const AskUserCard: React.FC<AskUserCardProps> = ({
     submitting,
     allowCancel,
     canSubmit,
+    canAdvanceNext,
     questions,
     activeQIdx,
     handleCancel,
     handleConfirm,
+    handleAdvanceNext,
     toggleOption,
     toggleOther,
   ]);
@@ -526,9 +558,14 @@ export const AskUserCard: React.FC<AskUserCardProps> = ({
                         value={otherTextByQ[qIdx] ?? ''}
                         onChange={(e) => setOtherTextByQ((p) => ({ ...p, [qIdx]: e.target.value }))}
                         onKeyDown={(e) => {
-                          if (e.key === 'Enter' && !e.shiftKey && canSubmit) {
+                          if (e.key !== 'Enter' || e.shiftKey) return;
+                          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                          if (canSubmit) {
                             e.preventDefault();
                             void handleConfirm();
+                          } else if (canAdvanceNext) {
+                            e.preventDefault();
+                            handleAdvanceNext();
                           }
                         }}
                         placeholder="输入你的想法或具体参数..."
@@ -568,18 +605,26 @@ export const AskUserCard: React.FC<AskUserCardProps> = ({
           )}
           <button
             type="button"
-            disabled={!canSubmit || !onSubmit}
-            onClick={() => void handleConfirm()}
+            disabled={(!canSubmit && !canAdvanceNext) || !onSubmit}
+            onClick={() => {
+              if (canAdvanceNext) {
+                handleAdvanceNext();
+              } else {
+                void handleConfirm();
+              }
+            }}
             className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent-solid)] px-4 py-1.5 text-xs font-semibold text-white transition hover:opacity-90 disabled:opacity-40"
           >
             {submitting ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : canAdvanceNext ? (
+              <ArrowRight className="h-3.5 w-3.5" />
             ) : isDocked ? (
               <CornerDownLeft className="h-3.5 w-3.5" />
             ) : (
               <Send className="h-3.5 w-3.5" />
             )}
-            <span>{isDocked ? '确认并继续' : '提交选择'}</span>
+            <span>{canAdvanceNext ? '下一题' : isDocked ? '确认并继续' : '提交选择'}</span>
           </button>
         </div>
       </div>

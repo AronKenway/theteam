@@ -13,7 +13,9 @@ import {
   type NasStorageConfig,
   type RunComputeJobInput,
   type SaveComputeNodeInput,
+  type SaveGDriveStorageInput,
   type SaveNasStorageInput,
+  type SharedStorageSelector,
 } from '@theteam/shared';
 import {
   ComputeManager,
@@ -21,6 +23,7 @@ import {
   getBundledComputeAgentVersion,
 } from './compute-manager.js';
 import { NasStorageManager } from './nas-storage.js';
+import { GDriveStorageManager } from './gdrive-storage.js';
 import {
   extractReferencedPs1Paths,
   lintPowerShellScript,
@@ -57,6 +60,7 @@ export interface ComputeClientServerHandle {
   store: HarnessStore;
   compute: ComputeManager;
   nasStorage: NasStorageManager;
+  gdriveStorage: GDriveStorageManager;
   close: () => Promise<void>;
 }
 
@@ -456,13 +460,18 @@ const MCP_TOOLS_SPEC = [
   {
     name: 'compute_nas_list',
     description:
-      'List directories and files inside the configured lab NAS SFTP transfer hub (chroot roots: /_inbox, /projects, /_staging).',
+      'List directories and files inside the configured shared storage hub (Lab NAS SFTP or Google Drive sandbox, roots: /_inbox, /projects, /_staging).',
     inputSchema: {
       type: 'object',
       properties: {
         path: {
           type: 'string',
-          description: 'Remote NAS path (default "/").',
+          description: 'Remote path (default "/").',
+        },
+        storage: {
+          type: 'string',
+          enum: ['auto', 'nas', 'gdrive'],
+          description: 'Optional storage backend ("auto", "nas", or "gdrive").',
         },
       },
     },
@@ -470,16 +479,17 @@ const MCP_TOOLS_SPEC = [
   {
     name: 'compute_nas_push',
     description:
-      'Archive compute job outputs or local/remote workspace files directly to the lab NAS SFTP transfer hub with atomic upload and manifest.json.',
+      'Archive compute job outputs or local/remote workspace files directly to the configured shared storage hub (Lab NAS or Google Drive) with resumable upload and manifest.json.',
     inputSchema: {
       type: 'object',
       properties: {
         nodeId: { type: 'string', description: 'Source node ("local" or remote compute nodeId, default "local").' },
+        storage: { type: 'string', enum: ['auto', 'nas', 'gdrive'], description: 'Optional target relay ("auto", "nas", or "gdrive").' },
         jobId: { type: 'string', description: 'Optional completed jobId to archive directly from that node.' },
         workspaceDir: { type: 'string', description: 'Local project directory (when nodeId is "local").' },
         paths: { type: 'array', items: { type: 'string' }, description: 'Optional relative paths to upload.' },
         label: { type: 'string', description: 'Short descriptive archive label.' },
-        remoteDir: { type: 'string', description: 'Optional explicit NAS destination path under /_inbox, /projects, or /_staging.' },
+        remoteDir: { type: 'string', description: 'Optional explicit destination path under /_inbox, /projects, or /_staging.' },
         minFileSizeMb: { type: 'number', description: 'Minimum file size filter in MB (default 0).' },
       },
     },
@@ -487,13 +497,14 @@ const MCP_TOOLS_SPEC = [
   {
     name: 'compute_nas_pull',
     description:
-      'Download a file or folder from the lab NAS SFTP transfer hub directly onto the local PC or a remote compute node.',
+      'Download a file or folder from the configured shared storage hub (Lab NAS or Google Drive) directly onto the local PC or a remote compute node.',
     inputSchema: {
       type: 'object',
       required: ['remotePath'],
       properties: {
-        remotePath: { type: 'string', description: 'Remote NAS file or directory path.' },
+        remotePath: { type: 'string', description: 'Remote shared storage file or directory path.' },
         nodeId: { type: 'string', description: 'Target node ("local" or remote compute nodeId, default "local").' },
+        storage: { type: 'string', enum: ['auto', 'nas', 'gdrive'], description: 'Optional source relay ("auto", "nas", or "gdrive").' },
         destDir: { type: 'string', description: 'Optional destination folder.' },
       },
     },
@@ -508,6 +519,7 @@ export async function startComputeClientServer(
   const store = new HarnessStore(options.dataDir);
   const compute = new ComputeManager(store);
   const nasStorage = new NasStorageManager(store, compute);
+  const gdriveStorage = new GDriveStorageManager(store, compute);
 
   const readSettings = (): ComputeClientSettings => {
     const raw = store.getAppSetting<ComputeClientSettings>(COMPUTE_CLIENT_SETTINGS_KEY);
@@ -770,15 +782,28 @@ export async function startComputeClientServer(
     }
     if (toolName === 'compute_nas_list') {
       const p = typeof args.path === 'string' && args.path.trim() ? args.path.trim() : '/';
-      return nasStorage.listEntries(p);
+      const storageArg =
+        args.storage === 'nas' || args.storage === 'gdrive' || args.storage === 'auto'
+          ? (args.storage as SharedStorageSelector)
+          : undefined;
+      const backend = gdriveStorage.resolveBackendForNode('local', storageArg);
+      if (backend === 'gdrive') {
+        return { ...(await gdriveStorage.listEntries(p)), storageBackend: 'gdrive' };
+      }
+      return { ...(await nasStorage.listEntries(p)), storageBackend: 'nas' };
     }
     if (toolName === 'compute_nas_push') {
       const rawNode = typeof args.nodeId === 'string' && args.nodeId.trim() ? args.nodeId.trim() : 'local';
       const targetNodeId = rawNode === 'local' ? 'local' : resolveTargetNodeId(store, rawNode, settings.defaultNodeId);
+      const storageArg =
+        args.storage === 'nas' || args.storage === 'gdrive' || args.storage === 'auto'
+          ? (args.storage as SharedStorageSelector)
+          : undefined;
+      const backend = gdriveStorage.resolveBackendForNode(targetNodeId, storageArg);
       const wsDir =
         (typeof args.workspaceDir === 'string' && args.workspaceDir.trim()) ||
         settings.defaultWorkspaceDir?.trim();
-      return nasStorage.pushToNas({
+      const payload = {
         nodeId: targetNodeId,
         jobId: typeof args.jobId === 'string' && args.jobId.trim() ? args.jobId.trim() : undefined,
         localDir: targetNodeId === 'local' ? wsDir : undefined,
@@ -786,16 +811,23 @@ export async function startComputeClientServer(
         label: typeof args.label === 'string' && args.label.trim() ? args.label.trim() : undefined,
         remoteDir: typeof args.remoteDir === 'string' && args.remoteDir.trim() ? args.remoteDir.trim() : undefined,
         minFileSizeMb: typeof args.minFileSizeMb === 'number' ? args.minFileSizeMb : undefined,
-      });
+      };
+      return backend === 'gdrive' ? gdriveStorage.pushToGDrive(payload) : nasStorage.pushToNas(payload);
     }
     if (toolName === 'compute_nas_pull') {
       const rawNode = typeof args.nodeId === 'string' && args.nodeId.trim() ? args.nodeId.trim() : 'local';
       const targetNodeId = rawNode === 'local' ? 'local' : resolveTargetNodeId(store, rawNode, settings.defaultNodeId);
-      return nasStorage.pullFromNas({
+      const storageArg =
+        args.storage === 'nas' || args.storage === 'gdrive' || args.storage === 'auto'
+          ? (args.storage as SharedStorageSelector)
+          : undefined;
+      const backend = gdriveStorage.resolveBackendForNode(targetNodeId, storageArg);
+      const payload = {
         remotePath: String(args.remotePath ?? ''),
         nodeId: targetNodeId,
         destDir: typeof args.destDir === 'string' && args.destDir.trim() ? args.destDir.trim() : undefined,
-      });
+      };
+      return backend === 'gdrive' ? gdriveStorage.pullFromGDrive(payload) : nasStorage.pullFromNas(payload);
     }
     throw new Error(`Unknown MCP tool: ${toolName}`);
   };
@@ -864,10 +896,12 @@ export async function startComputeClientServer(
           }
           if (rpc.method === 'tools/list') {
             const nasCfg = nasStorage.getConfig();
-            const visibleTools =
-              nasCfg.enabled && nasCfg.host
-                ? MCP_TOOLS_SPEC
-                : MCP_TOOLS_SPEC.filter((t) => !t.name.startsWith('compute_nas_'));
+            const gdriveCfg = gdriveStorage.getConfig();
+            const hasSharedStorage =
+              (nasCfg.enabled && Boolean(nasCfg.host)) || (gdriveCfg.enabled && gdriveCfg.authenticated);
+            const visibleTools = hasSharedStorage
+              ? MCP_TOOLS_SPEC
+              : MCP_TOOLS_SPEC.filter((t) => !t.name.startsWith('compute_nas_'));
             return sendJson(res, 200, {
               jsonrpc: '2.0',
               id,
@@ -1280,12 +1314,69 @@ export async function startComputeClientServer(
       }
       if (method === 'POST' && pathname === '/api/nas/push') {
         const body = await readJsonBody<NasPushInput>(req);
-        const result = await nasStorage.pushToNas(body);
+        const backend =
+          body.storage === 'gdrive' ||
+          (body.storage === 'auto' && gdriveStorage.resolveBackendForNode(body.nodeId || 'local', 'auto') === 'gdrive')
+            ? 'gdrive'
+            : 'nas';
+        const result = backend === 'gdrive' ? await gdriveStorage.pushToGDrive(body) : await nasStorage.pushToNas(body);
         return sendJson(res, result.ok ? 200 : 500, { result });
       }
       if (method === 'POST' && pathname === '/api/nas/pull') {
         const body = await readJsonBody<NasPullInput>(req);
-        const result = await nasStorage.pullFromNas(body);
+        const backend =
+          body.storage === 'gdrive' ||
+          (body.storage === 'auto' && gdriveStorage.resolveBackendForNode(body.nodeId || 'local', 'auto') === 'gdrive')
+            ? 'gdrive'
+            : 'nas';
+        const result =
+          backend === 'gdrive' ? await gdriveStorage.pullFromGDrive(body) : await nasStorage.pullFromNas(body);
+        return sendJson(res, result.ok ? 200 : 500, { result });
+      }
+
+      // ---- Google Drive Shared Transfer & Archive Storage Hub ----
+      if (method === 'GET' && pathname === '/api/gdrive') {
+        return sendJson(res, 200, { config: gdriveStorage.getConfig() });
+      }
+      if (method === 'POST' && pathname === '/api/gdrive') {
+        const body = await readJsonBody<SaveGDriveStorageInput>(req);
+        return sendJson(res, 200, { config: gdriveStorage.saveConfig(body) });
+      }
+      if (method === 'POST' && pathname === '/api/gdrive/auth/start') {
+        const body = await readJsonBody<{ customClientId?: string; customClientSecret?: string }>(req).catch(() => ({}));
+        const auth = await gdriveStorage.startAuth(body);
+        return sendJson(res, auth.ok ? 200 : 500, { auth });
+      }
+      if (method === 'GET' && pathname === '/api/gdrive/auth/status') {
+        return sendJson(res, 200, { auth: gdriveStorage.getAuthState() });
+      }
+      if (method === 'POST' && pathname === '/api/gdrive/auth/cancel') {
+        return sendJson(res, 200, { auth: gdriveStorage.cancelAuth() });
+      }
+      if (method === 'POST' && pathname === '/api/gdrive/auth/disconnect') {
+        return sendJson(res, 200, { config: gdriveStorage.disconnect() });
+      }
+      if (method === 'POST' && pathname === '/api/gdrive/test') {
+        const body = await readJsonBody<{ nodeId?: string }>(req).catch(() => ({}));
+        const result = await gdriveStorage.testConnection((body as { nodeId?: string }).nodeId?.trim() || 'local');
+        return sendJson(res, 200, { result });
+      }
+      if (method === 'GET' && pathname === '/api/gdrive/list') {
+        const remotePath = url.searchParams.get('path') || '/';
+        return sendJson(res, 200, await gdriveStorage.listEntries(remotePath));
+      }
+      if (method === 'GET' && pathname === '/api/gdrive/manifest') {
+        const remotePath = url.searchParams.get('path') || '';
+        return sendJson(res, 200, { manifest: await gdriveStorage.readManifest(remotePath) });
+      }
+      if (method === 'POST' && pathname === '/api/gdrive/push') {
+        const body = await readJsonBody<NasPushInput>(req);
+        const result = await gdriveStorage.pushToGDrive(body);
+        return sendJson(res, result.ok ? 200 : 500, { result });
+      }
+      if (method === 'POST' && pathname === '/api/gdrive/pull') {
+        const body = await readJsonBody<NasPullInput>(req);
+        const result = await gdriveStorage.pullFromGDrive(body);
         return sendJson(res, result.ok ? 200 : 500, { result });
       }
 
@@ -1313,6 +1404,7 @@ export async function startComputeClientServer(
     store,
     compute,
     nasStorage,
+    gdriveStorage,
     close: async () => {
       compute.closeAll();
       await new Promise<void>((resolve) => server.close(() => resolve()));

@@ -44,6 +44,7 @@ import type {
   ComputeNodeMetrics,
   ComputeOsHint,
   ComputeInviteResult,
+  GDriveStorageConfig,
   NasStorageConfig,
 } from '@theteam/shared';
 import {
@@ -64,9 +65,10 @@ import {
   Win11ProgressBar,
 } from './components/Win11Charts';
 import { ColabBridgeView } from './components/ColabBridgeView';
+import { GDriveStorageView } from './components/GDriveStorageView';
 import { NasStorageView } from './components/NasStorageView';
 
-type NavTab = 'tasks' | 'performance' | 'ai-connect' | 'nodes' | 'colab' | 'nas' | 'members' | 'settings';
+type NavTab = 'tasks' | 'performance' | 'ai-connect' | 'nodes' | 'colab' | 'nas' | 'gdrive' | 'members' | 'settings';
 type PerfResource = 'cpu' | 'memory' | 'disk' | 'runtimes' | `gpu-${number}`;
 type AiKitTab = 'prompt' | 'mcp' | 'skill';
 
@@ -250,8 +252,9 @@ export default function App() {
   const [latestInvite, setLatestInvite] = useState<ComputeInviteResult | null>(null);
   const [revokingUserId, setRevokingUserId] = useState<string | null>(null);
 
-  // NAS Shared Storage Hub & Google Colab state
+  // NAS Shared Storage Hub, Google Drive Relay & Google Colab state
   const [nasConfig, setNasConfig] = useState<NasStorageConfig | null>(null);
+  const [gdriveConfig, setGdriveConfig] = useState<GDriveStorageConfig | null>(null);
   const [colabStatus, setColabStatus] = useState<ColabStatusSnapshot | null>(null);
   const [pushingJobToNas, setPushingJobToNas] = useState(false);
   const [jobNasNotice, setJobNasNotice] = useState<{ ok: boolean; text: string } | null>(null);
@@ -344,12 +347,13 @@ export default function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [h, localRes, nodesRes, setRes, nasRes] = await Promise.all([
+      const [h, localRes, nodesRes, setRes, nasRes, gdriveRes] = await Promise.all([
         computeApi.health(),
         computeApi.getLocalMetrics(),
         computeApi.listNodes(),
         computeApi.getSettings(),
         computeApi.getNasConfig().catch(() => null),
+        computeApi.getGDriveConfig().catch(() => null),
       ]);
       setHealth(h);
       setDaemonError(null);
@@ -359,6 +363,7 @@ export default function App() {
       setSettings(setRes.settings);
       setWorkspaceInput(setRes.settings.defaultWorkspaceDir || '');
       if (nasRes?.config) setNasConfig(nasRes.config);
+      if (gdriveRes?.config) setGdriveConfig(gdriveRes.config);
 
       setSelectedNodeId((prev) => {
         if (prev !== 'local' && nodesRes.nodes.some((n) => n.id === prev)) return prev;
@@ -887,6 +892,7 @@ export default function App() {
     { id: 'nodes', label: '算力节点', icon: <Server className="h-[17px] w-[17px]" />, badge: nodes.length || undefined },
     { id: 'colab', label: 'Google Colab', icon: <Cloud className="h-[17px] w-[17px]" />, badge: colabStatus?.sessions.length || undefined },
     { id: 'nas', label: 'NAS 中转', icon: <HardDrive className="h-[17px] w-[17px]" /> },
+    { id: 'gdrive', label: 'Google Drive', icon: <Cloud className="h-[17px] w-[17px]" /> },
     { id: 'members', label: '成员与邀请', icon: <Users className="h-[17px] w-[17px]" /> },
   ];
 
@@ -1699,6 +1705,49 @@ export default function App() {
                         <Upload className="h-3.5 w-3.5 text-[var(--tm-accent)]" />
                       )}
                       <span>推到 NAS</span>
+                    </button>
+                  )}
+                  {gdriveConfig?.enabled && gdriveConfig.authenticated && (
+                    <button
+                      type="button"
+                      disabled={!selectedJob || selectedJob.status === 'running' || pushingJobToNas}
+                      onClick={() => {
+                        if (!selectedJob) return;
+                        setPushingJobToNas(true);
+                        setJobNasNotice(null);
+                        void computeApi
+                          .pushToGDrive({
+                            nodeId: activeTargetId,
+                            jobId: selectedJob.id,
+                            label: selectedJob.label,
+                            localDir: activeTargetId === 'local' ? selectedJob.cwd || settings.defaultWorkspaceDir : undefined,
+                          })
+                          .then(({ result }) => {
+                            setJobNasNotice(
+                              result.ok
+                                ? {
+                                    ok: true,
+                                    text: result.background
+                                      ? `已转入后台归档到 Google Drive ${result.remoteNasDir}（任务 ${result.transferJobId}）`
+                                      : `已归档到 Google Drive ${result.remoteNasDir}（${result.transferredFiles.length} 个文件，${result.speedMBps} MB/s）`,
+                                  }
+                                : { ok: false, text: `归档到 Drive 失败：${result.error || '未知错误'}` },
+                            );
+                          })
+                          .catch((err) => {
+                            setJobNasNotice({ ok: false, text: err instanceof Error ? err.message : String(err) });
+                          })
+                          .finally(() => setPushingJobToNas(false));
+                      }}
+                      title="将选中的已完成任务直接归档推送至 Google Drive 中转"
+                      className="inline-flex items-center gap-1.5 rounded-md border border-[var(--tm-border-strong)] bg-[var(--tm-card)] px-2.5 py-1.5 text-xs font-medium text-[var(--tm-text)] transition hover:bg-[var(--tm-hover)] disabled:opacity-40"
+                    >
+                      {pushingJobToNas ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-500" />
+                      ) : (
+                        <Cloud className="h-3.5 w-3.5 text-emerald-500" />
+                      )}
+                      <span>推到 Drive</span>
                     </button>
                   )}
 
@@ -2793,6 +2842,17 @@ export default function App() {
               metricsByNode={metricsByNode}
               defaultWorkspaceDir={settings.defaultWorkspaceDir}
               onConfigChange={setNasConfig}
+            />
+          )}
+
+          {/* ==================== TAB 5.6: Google Drive 中转存储 ==================== */}
+          {activeNav === 'gdrive' && (
+            <GDriveStorageView
+              nodes={nodes}
+              metricsByNode={metricsByNode}
+              defaultWorkspaceDir={settings.defaultWorkspaceDir}
+              nasConfigured={Boolean(nasConfig?.enabled && nasConfig.host)}
+              onConfigChange={setGdriveConfig}
             />
           )}
 

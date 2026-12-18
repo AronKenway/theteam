@@ -12,6 +12,9 @@ import type {
   ComputeMemberRecord,
   ComputeNode,
   ComputeNodeMetrics,
+  GDriveAuthStartResult,
+  GDriveAuthState,
+  GDriveStorageConfig,
   NasEntry,
   NasPullInput,
   NasPushInput,
@@ -20,6 +23,7 @@ import type {
   NasTransferResult,
   RunComputeJobInput,
   SaveComputeNodeInput,
+  SaveGDriveStorageInput,
   SaveNasStorageInput,
 } from '@theteam/shared';
 
@@ -313,6 +317,53 @@ export const computeApi = {
     }),
   pullFromNas: (input: NasPullInput) =>
     apiFetch<{ result: NasTransferResult }>('/api/nas/pull', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+
+  // Google Drive Shared Transfer & Archive Storage Hub
+  getGDriveConfig: () => apiFetch<{ config: GDriveStorageConfig }>('/api/gdrive'),
+  saveGDriveConfig: (input: SaveGDriveStorageInput) =>
+    apiFetch<{ config: GDriveStorageConfig }>('/api/gdrive', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  startGDriveAuth: (input?: { customClientId?: string; customClientSecret?: string }) =>
+    apiFetch<{ auth: GDriveAuthStartResult }>('/api/gdrive/auth/start', {
+      method: 'POST',
+      body: JSON.stringify(input ?? {}),
+    }),
+  getGDriveAuthStatus: () => apiFetch<{ auth: GDriveAuthState }>('/api/gdrive/auth/status'),
+  cancelGDriveAuth: () =>
+    apiFetch<{ auth: GDriveAuthState }>('/api/gdrive/auth/cancel', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  disconnectGDrive: () =>
+    apiFetch<{ config: GDriveStorageConfig }>('/api/gdrive/auth/disconnect', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  testGDriveConnection: (nodeId = 'local') =>
+    apiFetch<{ result: NasTestResult }>('/api/gdrive/test', {
+      method: 'POST',
+      body: JSON.stringify({ nodeId }),
+    }),
+  listGDriveEntries: (remotePath = '/') =>
+    apiFetch<{ path: string; entries: NasEntry[] }>(
+      `/api/gdrive/list?path=${encodeURIComponent(remotePath)}`,
+    ),
+  readGDriveManifest: (remotePath: string) =>
+    apiFetch<{ manifest: Record<string, unknown> | null }>(
+      `/api/gdrive/manifest?path=${encodeURIComponent(remotePath)}`,
+    ),
+  pushToGDrive: (input: NasPushInput) =>
+    apiFetch<{ result: NasTransferResult }>('/api/gdrive/push', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  pullFromGDrive: (input: NasPullInput) =>
+    apiFetch<{ result: NasTransferResult }>('/api/gdrive/pull', {
       method: 'POST',
       body: JSON.stringify(input),
     }),

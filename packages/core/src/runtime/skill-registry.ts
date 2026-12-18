@@ -96,7 +96,21 @@ export class SkillRegistry {
     return dir;
   }
 
+  private readonly skillsCache = new Map<string, { ts: number; items: SkillItem[] }>();
+  private static readonly SKILLS_CACHE_TTL_MS = 30_000;
+
+  invalidateCache(): void {
+    this.skillsCache.clear();
+  }
+
   listSkills(workspaceRoot?: string, includeContent = false): SkillItem[] {
+    const cacheKey = workspaceRoot ?? '__global__';
+    if (!includeContent) {
+      const hit = this.skillsCache.get(cacheKey);
+      if (hit && Date.now() - hit.ts < SkillRegistry.SKILLS_CACHE_TTL_MS) {
+        return hit.items;
+      }
+    }
     const home = os.homedir();
     const prefs = this.store.getSkillPrefs();
     const rawList: Array<Omit<SkillItem, 'enabled'>> = [];
@@ -152,6 +166,9 @@ export class SkillRegistry {
     }
 
     items.sort((a, b) => a.name.localeCompare(b.name));
+    if (!includeContent) {
+      this.skillsCache.set(cacheKey, { ts: Date.now(), items });
+    }
     return items;
   }
 
@@ -191,6 +208,7 @@ export class SkillRegistry {
 
     const id = `myharness:${slug}`;
     this.store.setSkillEnabled(id, true);
+    this.invalidateCache();
     return {
       id,
       name: slug,
@@ -208,6 +226,7 @@ export class SkillRegistry {
     if (!found) throw new Error('只能删除 The Team 自建的 Skill');
     const dir = path.dirname(found.filePath);
     fs.rmSync(dir, { recursive: true, force: true });
+    this.invalidateCache();
   }
 
   resolveEnabledSkills(names: string[], workspaceRoot?: string): Array<{ name: string; content: string }> {

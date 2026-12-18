@@ -380,7 +380,7 @@ export const ContextInspector: React.FC<ContextInspectorProps> = ({
                 >
                   <span className="inline-flex items-center gap-2">
                     <GitCompare className="h-3.5 w-3.5" />
-                    Working Tree Git Diff（干净）
+                    {includeGitDiff ? 'Working Tree Git Diff（干净）' : 'Working Tree Git Diff（按需加载）'}
                   </span>
                   <span className="font-mono text-[10px]">{includeGitDiff ? 'ON' : 'OFF'}</span>
                 </button>

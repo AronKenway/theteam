@@ -3696,7 +3696,7 @@ export class ComputeManager {
         privateKeyPem: deliveredNas.privateKeyPem,
         password: deliveredNas.password,
         smbBrowsePath: deliveredNas.smbBrowsePath,
-        defaultMemberSlug: existingNas.defaultMemberSlug || resolvedUserId,
+        defaultMemberSlug: resolvedUserId || existingNas.defaultMemberSlug,
         largeFileThresholdMb: deliveredNas.largeFileThresholdMb ?? existingNas.largeFileThresholdMb,
       });
     }

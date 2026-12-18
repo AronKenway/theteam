@@ -494,44 +494,187 @@ fn reveal_in_explorer(target_path: String) -> Result<(), String> {
     }
 }
 
+#[cfg(target_os = "windows")]
+mod win_folder_dialog {
+    use std::ffi::{c_void, OsStr, OsString};
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::ptr::null_mut;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    const CLSID_FILE_OPEN_DIALOG: Guid = Guid {
+        data1: 0xDC1C_5A9C,
+        data2: 0xE88A,
+        data3: 0x4DDE,
+        data4: [0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7],
+    };
+    const IID_IFILE_DIALOG: Guid = Guid {
+        data1: 0x42F8_5136,
+        data2: 0xDB7E,
+        data3: 0x439C,
+        data4: [0x85, 0xF1, 0xE4, 0x07, 0x5D, 0x13, 0x5F, 0xC8],
+    };
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+    const CLSCTX_INPROC_SERVER: u32 = 0x1;
+    const FOS_PICKFOLDERS: u32 = 0x0000_0020;
+    const FOS_FORCEFILESYSTEM: u32 = 0x0000_0040;
+    const FOS_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const SIGDN_FILESYSPATH: u32 = 0x8005_8000;
+    const HRESULT_CANCELLED: i32 = 0x8007_04C7u32 as i32;
+    const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut c_void, dw_coinit: u32) -> i32;
+        fn CoUninitialize();
+        fn CoCreateInstance(
+            rclsid: *const Guid,
+            p_unk_outer: *mut c_void,
+            dw_cls_context: u32,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> i32;
+        fn CoTaskMemFree(pv: *mut c_void);
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetForegroundWindow() -> *mut c_void;
+    }
+
+    unsafe fn vtable_fn(obj: *mut c_void, idx: usize) -> *const c_void {
+        let vtbl = *(obj as *const *const *const c_void);
+        *vtbl.add(idx)
+    }
+
+    unsafe fn release_com(obj: *mut c_void) {
+        if !obj.is_null() {
+            let f: extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(vtable_fn(obj, 2));
+            f(obj);
+        }
+    }
+
+    pub fn pick_folder(title: &str) -> Result<Option<String>, String> {
+        let title_owned = title.to_string();
+        let owner_hwnd = unsafe { GetForegroundWindow() } as usize;
+        std::thread::spawn(move || unsafe {
+            let hr_init = CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            let should_uninit = hr_init >= 0;
+            if hr_init < 0 && hr_init != RPC_E_CHANGED_MODE {
+                return Err(format!("CoInitializeEx failed: 0x{:08X}", hr_init as u32));
+            }
+
+            let mut dialog: *mut c_void = null_mut();
+            let hr_create = CoCreateInstance(
+                &CLSID_FILE_OPEN_DIALOG,
+                null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_IFILE_DIALOG,
+                &mut dialog,
+            );
+            if hr_create < 0 || dialog.is_null() {
+                if should_uninit {
+                    CoUninitialize();
+                }
+                return Err(format!(
+                    "CoCreateInstance(FileOpenDialog) failed: 0x{:08X}",
+                    hr_create as u32
+                ));
+            }
+
+            let result = (|| -> Result<Option<String>, String> {
+                let get_options: extern "system" fn(*mut c_void, *mut u32) -> i32 =
+                    std::mem::transmute(vtable_fn(dialog, 10));
+                let set_options: extern "system" fn(*mut c_void, u32) -> i32 =
+                    std::mem::transmute(vtable_fn(dialog, 9));
+                let mut opts: u32 = 0;
+                let _ = get_options(dialog, &mut opts);
+                let hr_opts = set_options(
+                    dialog,
+                    opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST,
+                );
+                if hr_opts < 0 {
+                    return Err(format!("SetOptions failed: 0x{:08X}", hr_opts as u32));
+                }
+
+                let title_w: Vec<u16> = OsStr::new(&title_owned)
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let set_title: extern "system" fn(*mut c_void, *const u16) -> i32 =
+                    std::mem::transmute(vtable_fn(dialog, 17));
+                let _ = set_title(dialog, title_w.as_ptr());
+
+                let show: extern "system" fn(*mut c_void, *mut c_void) -> i32 =
+                    std::mem::transmute(vtable_fn(dialog, 3));
+                let hr_show = show(dialog, owner_hwnd as *mut c_void);
+                if hr_show == HRESULT_CANCELLED {
+                    return Ok(None);
+                }
+                if hr_show < 0 {
+                    return Err(format!("IFileDialog::Show failed: 0x{:08X}", hr_show as u32));
+                }
+
+                let get_result: extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                    std::mem::transmute(vtable_fn(dialog, 20));
+                let mut shell_item: *mut c_void = null_mut();
+                let hr_res = get_result(dialog, &mut shell_item);
+                if hr_res < 0 || shell_item.is_null() {
+                    return Ok(None);
+                }
+
+                let get_display_name: extern "system" fn(*mut c_void, u32, *mut *mut u16) -> i32 =
+                    std::mem::transmute(vtable_fn(shell_item, 5));
+                let mut psz_path: *mut u16 = null_mut();
+                let hr_name = get_display_name(shell_item, SIGDN_FILESYSPATH, &mut psz_path);
+                release_com(shell_item);
+                if hr_name < 0 || psz_path.is_null() {
+                    return Ok(None);
+                }
+
+                let mut len = 0usize;
+                while *psz_path.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(psz_path, len);
+                let path_str = OsString::from_wide(slice).to_string_lossy().trim().to_string();
+                CoTaskMemFree(psz_path as *mut c_void);
+                if path_str.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(path_str))
+                }
+            })();
+
+            release_com(dialog);
+            if should_uninit {
+                CoUninitialize();
+            }
+            result
+        })
+        .join()
+        .map_err(|_| "Folder dialog thread panicked".to_string())?
+    }
+}
+
 #[tauri::command]
 async fn pick_folder() -> Result<Option<String>, String> {
     #[cfg(target_os = "windows")]
     {
-        let script = r#"
-Add-Type -AssemblyName System.Windows.Forms
-[System.Windows.Forms.Application]::EnableVisualStyles()
-$dlg = New-Object System.Windows.Forms.FolderBrowserDialog
-$dlg.Description = '选择本地 Windows 项目文件夹'
-$dlg.UseDescriptionForTitle = $true
-$dlg.ShowNewFolderButton = $true
-$owner = New-Object System.Windows.Forms.Form
-$owner.TopMost = $true
-$owner.StartPosition = 'CenterScreen'
-$res = $dlg.ShowDialog($owner)
-$owner.Dispose()
-if ($res -eq [System.Windows.Forms.DialogResult]::OK -and $dlg.SelectedPath) {
-  [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-  Write-Output $dlg.SelectedPath
-}
-"#;
-        let output = tauri::async_runtime::spawn_blocking(move || {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            Command::new("powershell")
-                .args(["-NoProfile", "-STA", "-Command", script])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
+        return tauri::async_runtime::spawn_blocking(|| {
+            win_folder_dialog::pick_folder("选择本地或 NAS 项目文件夹")
         })
         .await
-        .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
-
-        let selected = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if selected.is_empty() {
-            return Ok(None);
-        }
-        return Ok(Some(selected));
     }
     #[cfg(not(target_os = "windows"))]
     {
