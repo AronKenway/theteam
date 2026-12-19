@@ -91,8 +91,26 @@ export const SmoothCaretTextarea: React.FC<SmoothCaretTextareaProps> = ({
 
   const focusedRef = useRef(false);
   const isComposingRef = useRef(false);
+  const isTypingRef = useRef(false);
+  const hasSelectionRef = useRef(false);
+  const inViewRef = useRef(true);
   const typingTimerRef = useRef<number | null>(null);
   const rafRef = useRef<number>(0);
+  const measureRafRef = useRef<number>(0);
+  const pendingSnapRef = useRef(false);
+  const mirrorSyncedRef = useRef(false);
+  const cachedMetricsRef = useRef({
+    borderLeft: 0,
+    borderRight: 0,
+    borderTop: 0,
+    borderBottom: 0,
+    fontSize: 15,
+    lineHeight: 22,
+  });
+  const lastMeasuredSigRef = useRef('');
+  const lastReportedCursorRef = useRef<number>(-1);
+  const prevValueLenRef = useRef<number>(value.length);
+  const currentAutoHeightRef = useRef<number>(0);
   const animRef = useRef({
     x: 0,
     y: 0,
@@ -104,6 +122,46 @@ export const SmoothCaretTextarea: React.FC<SmoothCaretTextareaProps> = ({
   });
 
   const showOpticalCaret = smoothCaret && focused && !isComposing && !hasSelection && inView;
+
+  const reportCursorIfChanged = useCallback(
+    (pos: number) => {
+      if (!onCursorChange) return;
+      if (lastReportedCursorRef.current === pos) return;
+      lastReportedCursorRef.current = pos;
+      onCursorChange(pos);
+    },
+    [onCursorChange],
+  );
+
+  const syncMirrorStyles = useCallback(() => {
+    const ta = textareaRef.current;
+    const mirror = mirrorRef.current;
+    if (!ta || !mirror) return;
+    const computed = window.getComputedStyle(ta);
+    for (const prop of MIRROR_STYLE_PROPS) {
+      const val = computed[prop];
+      if (typeof val === 'string') {
+        (mirror.style as unknown as Record<string, string>)[prop as string] = val;
+      }
+    }
+    mirror.style.boxSizing = 'border-box';
+    mirror.style.borderWidth = '0px';
+    if (!mirror.style.whiteSpace || mirror.style.whiteSpace === 'normal') {
+      mirror.style.whiteSpace = 'pre-wrap';
+    }
+    const fontSize = parseFloat(computed.fontSize) || 15;
+    const lineHeight = parseFloat(computed.lineHeight) || fontSize * 1.45;
+    cachedMetricsRef.current = {
+      borderLeft: parseFloat(computed.borderLeftWidth) || 0,
+      borderRight: parseFloat(computed.borderRightWidth) || 0,
+      borderTop: parseFloat(computed.borderTopWidth) || 0,
+      borderBottom: parseFloat(computed.borderBottomWidth) || 0,
+      fontSize,
+      lineHeight,
+    };
+    mirrorSyncedRef.current = true;
+    lastMeasuredSigRef.current = '';
+  }, []);
 
   const applyCaretTransform = useCallback((x: number, y: number, h: number) => {
     const el = caretRef.current;
@@ -152,26 +210,29 @@ export const SmoothCaretTextarea: React.FC<SmoothCaretTextareaProps> = ({
       const start = ta.selectionStart ?? 0;
       const end = ta.selectionEnd ?? start;
       const rangeSelected = start !== end;
-      setHasSelection(rangeSelected);
+      if (hasSelectionRef.current !== rangeSelected) {
+        hasSelectionRef.current = rangeSelected;
+        setHasSelection(rangeSelected);
+      }
 
       if (!smoothCaret || rangeSelected) return;
 
-      const computed = window.getComputedStyle(ta);
-      for (const prop of MIRROR_STYLE_PROPS) {
-        const val = computed[prop];
-        if (typeof val === 'string') {
-          (mirror.style as unknown as Record<string, string>)[prop as string] = val;
-        }
+      if (!mirrorSyncedRef.current) {
+        syncMirrorStyles();
       }
-      mirror.style.boxSizing = 'border-box';
-      mirror.style.borderWidth = '0px';
+
+      const fullText = ta.value;
+      const sig = `${start}:${end}:${fullText.length}:${ta.scrollTop}:${ta.scrollLeft}:${ta.clientWidth}:${ta.clientHeight}:${snap ? 1 : 0}`;
+      if (!snap && sig === lastMeasuredSigRef.current && animRef.current.initialized) {
+        return;
+      }
+      lastMeasuredSigRef.current = sig;
+
+      const { borderLeft, borderRight, borderTop, borderBottom, fontSize, lineHeight } =
+        cachedMetricsRef.current;
 
       const wrapperRect = wrapper.getBoundingClientRect();
       const taRect = ta.getBoundingClientRect();
-      const borderLeft = parseFloat(computed.borderLeftWidth) || 0;
-      const borderRight = parseFloat(computed.borderRightWidth) || 0;
-      const borderTop = parseFloat(computed.borderTopWidth) || 0;
-      const borderBottom = parseFloat(computed.borderBottomWidth) || 0;
 
       // Preserve exact subpixel inner width at 125%/150%/200% Windows DPI while subtracting
       // the active vertical scrollbar width when present (compare offsetWidth vs clientWidth
@@ -181,13 +242,9 @@ export const SmoothCaretTextarea: React.FC<SmoothCaretTextareaProps> = ({
       const scrollbarW = rawScrollbarDiff >= 3 ? rawScrollbarDiff : 0;
       const mirrorWidth = Math.max(0, innerWidthWithScrollbar - scrollbarW);
       mirror.style.width = `${mirrorWidth}px`;
-      if (!mirror.style.whiteSpace || mirror.style.whiteSpace === 'normal') {
-        mirror.style.whiteSpace = 'pre-wrap';
-      }
 
       // Render BOTH beforeText and afterText around a non-breaking zero-width marker (U+FEFF)
       // so words, CJK punctuation, and soft wraps match the real <textarea> identically.
-      const fullText = ta.value;
       const clampedStart = Math.max(0, Math.min(start, fullText.length));
       const beforeText = fullText.slice(0, clampedStart);
       const afterText = fullText.slice(clampedStart);
@@ -212,8 +269,6 @@ export const SmoothCaretTextarea: React.FC<SmoothCaretTextareaProps> = ({
       const mirrorRect = mirror.getBoundingClientRect();
       const markerRect = marker.getBoundingClientRect();
 
-      const fontSize = parseFloat(computed.fontSize) || 15;
-      const lineHeight = parseFloat(computed.lineHeight) || fontSize * 1.45;
       const caretHeight = Math.max(14, Math.min(fontSize * 1.28, lineHeight * 0.88));
 
       const taOffsetLeft = taRect.left - wrapperRect.left;
@@ -233,7 +288,10 @@ export const SmoothCaretTextarea: React.FC<SmoothCaretTextareaProps> = ({
       const visibleTop = taOffsetTop + borderTop;
       const visibleBottom = taOffsetTop + taRect.height - borderBottom;
       const visibleInViewport = y + caretHeight >= visibleTop - 2 && y <= visibleBottom + 2;
-      setInView(visibleInViewport);
+      if (inViewRef.current !== visibleInViewport) {
+        inViewRef.current = visibleInViewport;
+        setInView(visibleInViewport);
+      }
 
       const s = animRef.current;
       s.tx = x;
@@ -251,15 +309,36 @@ export const SmoothCaretTextarea: React.FC<SmoothCaretTextareaProps> = ({
         rafRef.current = requestAnimationFrame(stepAnim);
       }
     },
-    [applyCaretTransform, smoothCaret, stepAnim, stopAnim],
+    [applyCaretTransform, smoothCaret, stepAnim, stopAnim, syncMirrorStyles],
+  );
+
+  // Coalesce multiple caret triggers per keystroke (useLayoutEffect + onChange + onSelect + onKeyUp + selectionchange)
+  // into a single rAF measurement so typing never causes repeated synchronous DOM reflows.
+  const scheduleMeasure = useCallback(
+    (snap = false) => {
+      if (!smoothCaret || !focusedRef.current || isComposingRef.current) return;
+      if (snap) pendingSnapRef.current = true;
+      if (measureRafRef.current) return;
+      measureRafRef.current = requestAnimationFrame(() => {
+        measureRafRef.current = 0;
+        const shouldSnap = pendingSnapRef.current;
+        pendingSnapRef.current = false;
+        measureCaret(shouldSnap);
+      });
+    },
+    [measureCaret, smoothCaret],
   );
 
   const pulseTyping = useCallback(() => {
-    setIsTyping(true);
+    if (!isTypingRef.current) {
+      isTypingRef.current = true;
+      setIsTyping(true);
+    }
     if (typingTimerRef.current) {
       window.clearTimeout(typingTimerRef.current);
     }
     typingTimerRef.current = window.setTimeout(() => {
+      isTypingRef.current = false;
       setIsTyping(false);
     }, 420);
   }, []);
@@ -274,27 +353,42 @@ export const SmoothCaretTextarea: React.FC<SmoothCaretTextareaProps> = ({
 
     if (explicitHeight !== undefined) {
       ta.style.height = typeof explicitHeight === 'number' ? `${explicitHeight}px` : explicitHeight;
-      if (focusedRef.current && !isComposingRef.current) measureCaret(true);
+      currentAutoHeightRef.current = 0;
+      prevValueLenRef.current = value.length;
+      if (focusedRef.current && !isComposingRef.current) scheduleMeasure(true);
       return;
     }
 
     if (autoGrowMin !== undefined || autoGrowMax !== undefined) {
       const minH = autoGrowMin ?? 68;
       const maxH = autoGrowMax ?? 280;
-      const prevScrollTop = ta.scrollTop;
-      ta.style.height = '0px';
-      const next = Math.max(minH, Math.min(ta.scrollHeight, maxH));
-      ta.style.height = `${next}px`;
-      ta.scrollTop = prevScrollTop;
-      if (focusedRef.current && !isComposingRef.current) measureCaret(true);
-    }
-  }, [value, explicitHeight, autoGrowMin, autoGrowMax, focused, isComposing, measureCaret]);
+      const prevLen = prevValueLenRef.current;
+      prevValueLenRef.current = value.length;
 
-  useLayoutEffect(() => {
-    if (focused && !isComposing) {
-      measureCaret(false);
+      // Avoid layout-thrashing height='0px' collapse while typing forward; only collapse when text shrank
+      // or when initializing height so growing stays 1-pass and fast even during rapid CJK/Latin typing.
+      if (currentAutoHeightRef.current === 0 || value.length < prevLen) {
+        const prevScrollTop = ta.scrollTop;
+        ta.style.height = '0px';
+        const next = Math.max(minH, Math.min(ta.scrollHeight, maxH));
+        ta.style.height = `${next}px`;
+        ta.scrollTop = prevScrollTop;
+        currentAutoHeightRef.current = next;
+      } else if (currentAutoHeightRef.current < maxH && ta.scrollHeight > currentAutoHeightRef.current + 1) {
+        const next = Math.max(minH, Math.min(ta.scrollHeight, maxH));
+        ta.style.height = `${next}px`;
+        currentAutoHeightRef.current = next;
+      }
+      if (focusedRef.current && !isComposingRef.current) scheduleMeasure(false);
     }
-  }, [value, focused, isComposing, smoothCaret, measureCaret]);
+  }, [value, explicitHeight, autoGrowMin, autoGrowMax, scheduleMeasure]);
+
+  useEffect(() => {
+    mirrorSyncedRef.current = false;
+    if (focusedRef.current && !isComposingRef.current) {
+      scheduleMeasure(true);
+    }
+  }, [className, style, smoothCaret, scheduleMeasure]);
 
   // Keep caret locked during keyboard shortcuts, IME commits, font loads, and programmatic moves
   useEffect(() => {
@@ -302,15 +396,18 @@ export const SmoothCaretTextarea: React.FC<SmoothCaretTextareaProps> = ({
     const handleSelectionChange = () => {
       const ta = textareaRef.current;
       if (!ta || document.activeElement !== ta || isComposingRef.current) return;
-      measureCaret(false);
+      scheduleMeasure(false);
     };
     document.addEventListener('selectionchange', handleSelectionChange);
 
     let cancelled = false;
     if (typeof document.fonts !== 'undefined' && document.fonts?.ready) {
       void document.fonts.ready.then(() => {
-        if (!cancelled && focusedRef.current && !isComposingRef.current) {
-          measureCaret(true);
+        if (!cancelled) {
+          mirrorSyncedRef.current = false;
+          if (focusedRef.current && !isComposingRef.current) {
+            scheduleMeasure(true);
+          }
         }
       });
     }
@@ -319,21 +416,26 @@ export const SmoothCaretTextarea: React.FC<SmoothCaretTextareaProps> = ({
       cancelled = true;
       document.removeEventListener('selectionchange', handleSelectionChange);
     };
-  }, [focused, smoothCaret, measureCaret]);
+  }, [focused, smoothCaret, scheduleMeasure]);
 
   useEffect(() => {
     const ta = textareaRef.current;
     if (!ta || typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(() => {
-      if (focusedRef.current && !isComposingRef.current) measureCaret(true);
+      mirrorSyncedRef.current = false;
+      if (focusedRef.current && !isComposingRef.current) scheduleMeasure(true);
     });
     ro.observe(ta);
     return () => ro.disconnect();
-  }, [measureCaret]);
+  }, [scheduleMeasure]);
 
   useEffect(() => {
     return () => {
       stopAnim();
+      if (measureRafRef.current) {
+        cancelAnimationFrame(measureRafRef.current);
+        measureRafRef.current = 0;
+      }
       if (typingTimerRef.current) window.clearTimeout(typingTimerRef.current);
     };
   }, [stopAnim]);
@@ -368,20 +470,25 @@ export const SmoothCaretTextarea: React.FC<SmoothCaretTextareaProps> = ({
         rows={rows}
         value={value}
         onChange={(e) => {
-          onChange(e.target.value, e.target.selectionStart ?? e.target.value.length);
+          const nextCursor = e.target.selectionStart ?? e.target.value.length;
+          lastReportedCursorRef.current = nextCursor;
+          onChange(e.target.value, nextCursor);
           if (e.nativeEvent instanceof InputEvent && e.nativeEvent.isComposing) {
-            isComposingRef.current = true;
-            setIsComposing(true);
+            if (!isComposingRef.current) {
+              isComposingRef.current = true;
+              setIsComposing(true);
+            }
             return;
           }
           pulseTyping();
-          requestAnimationFrame(() => measureCaret(false));
+          scheduleMeasure(false);
         }}
         onFocus={() => {
           focusedRef.current = true;
           setFocused(true);
           animRef.current.initialized = false;
-          requestAnimationFrame(() => measureCaret(true));
+          mirrorSyncedRef.current = false;
+          scheduleMeasure(true);
         }}
         onBlur={() => {
           focusedRef.current = false;
@@ -398,29 +505,26 @@ export const SmoothCaretTextarea: React.FC<SmoothCaretTextareaProps> = ({
         onCompositionEnd={(e) => {
           isComposingRef.current = false;
           setIsComposing(false);
-          onCursorChange?.(e.currentTarget.selectionStart ?? e.currentTarget.value.length);
-          // Snap immediately after microtask + next paint so Windows CJK IME commits
-          // and autoGrow height/scroll adjustments never leave the caret lagging behind.
-          queueMicrotask(() => measureCaret(true));
-          requestAnimationFrame(() => measureCaret(true));
+          reportCursorIfChanged(e.currentTarget.selectionStart ?? e.currentTarget.value.length);
+          scheduleMeasure(true);
         }}
         onSelect={(e) => {
-          onCursorChange?.(e.currentTarget.selectionStart ?? 0);
-          if (focusedRef.current && !isComposingRef.current) measureCaret(false);
+          reportCursorIfChanged(e.currentTarget.selectionStart ?? 0);
+          scheduleMeasure(false);
         }}
         onClick={(e) => {
-          onCursorChange?.(e.currentTarget.selectionStart ?? 0);
-          if (focusedRef.current && !isComposingRef.current) measureCaret(false);
+          reportCursorIfChanged(e.currentTarget.selectionStart ?? 0);
+          scheduleMeasure(false);
         }}
         onKeyUp={(e) => {
-          onCursorChange?.(e.currentTarget.selectionStart ?? 0);
+          reportCursorIfChanged(e.currentTarget.selectionStart ?? 0);
           if (focusedRef.current && !isComposingRef.current && !e.nativeEvent.isComposing) {
             pulseTyping();
-            measureCaret(false);
+            scheduleMeasure(false);
           }
         }}
         onScroll={() => {
-          if (focusedRef.current && !isComposingRef.current) measureCaret(true);
+          scheduleMeasure(true);
         }}
         onKeyDown={(e) => {
           if (e.nativeEvent.isComposing || isComposingRef.current) return;

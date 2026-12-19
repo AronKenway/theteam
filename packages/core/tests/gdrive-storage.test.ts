@@ -380,4 +380,14 @@ describe('GDriveStorageManager native custom OAuth & 403 quota retries', () => {
       store.close();
     }
   });
+
+  it('compute-agent.py start_gdrive_transfer push unpacks (rel_path, fp, sz) without Path.replace regression', () => {
+    const agentSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/bridge/compute-agent.py'),
+      'utf8',
+    );
+    expect(agentSrc).toContain('all_items: List[Tuple[str, Path, int]] = list(candidates)');
+    expect(agentSrc).toContain('for idx, (rel_path, fp, sz) in enumerate(all_items):');
+    expect(agentSrc).not.toContain('for idx, (fp, rel_path, sz) in enumerate(all_items):');
+  });
 });

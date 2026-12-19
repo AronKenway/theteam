@@ -1405,12 +1405,13 @@ export class GDriveStorageManager {
       const { stagingFolderId } = await this.hydrateAccountAndSandbox(accessToken);
       const latencyMs = Math.max(1, Date.now() - t0);
 
-      // Measure real 256 KB upload + cleanup in /_staging
+      // Measure real 4 MB upload + cleanup in /_staging (256 KB was dominated by TLS/init RTT)
       const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'theteam-gdrive-probe-'));
       let uploadMBps = 0;
       try {
+        const probeSizeMb = 4;
         const probeFile = path.join(probeDir, 'probe.bin');
-        fs.writeFileSync(probeFile, randomBytes(256 * 1024));
+        fs.writeFileSync(probeFile, randomBytes(probeSizeMb * 1024 * 1024));
         const up0 = Date.now();
         const { fileId } = await this.uploadLocalFileResumable({
           accessToken,
@@ -1419,7 +1420,7 @@ export class GDriveStorageManager {
           localFilePath: probeFile,
         });
         const upSec = Math.max(0.05, (Date.now() - up0) / 1000);
-        uploadMBps = Math.round((0.25 / upSec) * 100) / 100;
+        uploadMBps = Math.round((probeSizeMb / upSec) * 100) / 100;
         await this.driveJsonRequest(accessToken, `${this.apiBase}/files/${encodeURIComponent(fileId)}`, {
           method: 'DELETE',
         }).catch(() => {});

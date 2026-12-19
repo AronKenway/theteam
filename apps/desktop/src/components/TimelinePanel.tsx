@@ -636,6 +636,15 @@ const RunBubbleRow = memo(function RunBubbleRow({
     return applyInlineNoteHighlights(el, pinnedNotes, onOpenPinnedNote);
   }, [pinnedNotes, run.text, run.record.status, onOpenPinnedNote]);
 
+  const handleRichSubmitAskUser = useCallback(
+    (res: InteractiveQuestionResolution) => onSubmitAskUserBlock(run.record.provider, res),
+    [onSubmitAskUserBlock, run.record.provider],
+  );
+  const handleRichConnectorContinue = useCallback(
+    (cid: ConnectorId, cname: string) => onConnectorContinue(run.record.provider, cid, cname),
+    [onConnectorContinue, run.record.provider],
+  );
+
   const member = GROUP_MEMBERS[run.record.provider];
   const mentionProviders = (
     mentionProvidersKey ? mentionProvidersKey.split(',') : [run.record.provider]
@@ -1107,8 +1116,8 @@ const RunBubbleRow = memo(function RunBubbleRow({
                   content={run.text}
                   workspaceId={run.record.workspaceId}
                   suppressAskUserBlocks
-                  onSubmitAskUser={(res) => onSubmitAskUserBlock(run.record.provider, res)}
-                  onConnectorContinue={(cid, cname) => onConnectorContinue(run.record.provider, cid, cname)}
+                  onSubmitAskUser={handleRichSubmitAskUser}
+                  onConnectorContinue={handleRichConnectorContinue}
                 />
               </div>
             ) : null}
@@ -1433,7 +1442,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   latestInputRef.current = input;
   latestAttachmentsRef.current = attachments;
 
-  // Persist current conversation's draft text & attachments whenever they change
+  // Persist current conversation's draft text (debounced so typing never triggers sync localStorage I/O per keystroke)
   useEffect(() => {
     const key = activeDraftKeyRef.current;
     const map = draftTextMapRef.current ?? {};
@@ -1443,8 +1452,22 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       delete map[key];
     }
     draftTextMapRef.current = map;
-    writeComposerDraftsMap(map);
+    const timer = window.setTimeout(() => {
+      writeComposerDraftsMap(map);
+    }, 350);
+    return () => {
+      window.clearTimeout(timer);
+    };
   }, [input]);
+
+  // Ensure pending draft edits are flushed on unmount
+  useEffect(() => {
+    return () => {
+      if (draftTextMapRef.current) {
+        writeComposerDraftsMap(draftTextMapRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const key = activeDraftKeyRef.current;
@@ -1812,18 +1835,46 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     }
   }, [dismissedStage, activeProviderContextTokens, activeContextSpec.softFreshTokens, freshHintKey]);
 
-  const mascotFreshHint: MascotFreshHint | null =
-    !oneShotFresh &&
-    sessionStrategy === 'resume' &&
-    ((overHighFreshThreshold && dismissedStage !== 'high') ||
-      (overSoftFreshThreshold && !overHighFreshThreshold && !dismissedStage))
-      ? {
-          provider,
-          tokens: activeProviderContextTokens,
-          pct: contextPct,
-          high: overHighFreshThreshold,
-        }
-      : null;
+  const mascotFreshHint: MascotFreshHint | null = useMemo(
+    () =>
+      !oneShotFresh &&
+      sessionStrategy === 'resume' &&
+      ((overHighFreshThreshold && dismissedStage !== 'high') ||
+        (overSoftFreshThreshold && !overHighFreshThreshold && !dismissedStage))
+        ? {
+            provider,
+            tokens: activeProviderContextTokens,
+            pct: contextPct,
+            high: overHighFreshThreshold,
+          }
+        : null,
+    [
+      oneShotFresh,
+      sessionStrategy,
+      overHighFreshThreshold,
+      overSoftFreshThreshold,
+      dismissedStage,
+      provider,
+      activeProviderContextTokens,
+      contextPct,
+    ],
+  );
+
+  const handleArtifactContextMenu = useCallback((e: React.MouseEvent, art: ArtifactItem) => {
+    setArtifactMenu({ x: e.clientX, y: e.clientY, artifact: art });
+  }, []);
+
+  const handleOpenRoundtableWithDraft = useCallback(() => {
+    onOpenRoundtable(latestInputRef.current);
+  }, [onOpenRoundtable]);
+
+  const handleAcceptFreshHint = useCallback(() => {
+    onArmOneShotFresh?.();
+  }, [onArmOneShotFresh]);
+
+  const handleComposerCursorChange = useCallback((pos: number) => {
+    setCursorPos((prev) => (prev === pos ? prev : pos));
+  }, []);
 
   const handleDismissFreshHint = useCallback(() => {
     const stage: FreshDismissStage = overHighFreshThreshold ? 'high' : 'soft';
@@ -1924,6 +1975,112 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       }
     },
     [onBranchFromRun, toComposerAttachments],
+  );
+
+  // Eternally-stable ref-backed callbacks for memoized RunBubbleRow so NEITHER typing NOR live streaming
+  // on another bubble can ever trigger re-renders or KaTeX re-parses on historical chat messages.
+  const rowCallbacksRef = useRef({
+    onChangeProvider,
+    onAbort,
+    onResolveApproval,
+    onSend,
+    onStartGoal,
+    onOpenArtifact,
+    onEditAndRewind,
+    onRetractToComposer: handleRetractToComposer,
+    onDeleteSingleRun,
+    onBranchFromRun: handleBranchAction,
+    onRetryRun,
+    goalMaxIterations,
+    goalVerifyPeer,
+  });
+  rowCallbacksRef.current = {
+    onChangeProvider,
+    onAbort,
+    onResolveApproval,
+    onSend,
+    onStartGoal,
+    onOpenArtifact,
+    onEditAndRewind,
+    onRetractToComposer: handleRetractToComposer,
+    onDeleteSingleRun,
+    onBranchFromRun: handleBranchAction,
+    onRetryRun,
+    goalMaxIterations,
+    goalVerifyPeer,
+  };
+
+  const stableOnChangeProvider = useCallback((p: ProviderId) => {
+    rowCallbacksRef.current.onChangeProvider(p);
+  }, []);
+  const stableOnAbort = useCallback((runId: string) => rowCallbacksRef.current.onAbort(runId), []);
+  const stableOnResolveApproval = useCallback(
+    (approvalId: string, decision: ApprovalDecision) =>
+      rowCallbacksRef.current.onResolveApproval(approvalId, decision),
+    [],
+  );
+  const stableOnOpenArtifact = useCallback((art: ArtifactItem) => {
+    rowCallbacksRef.current.onOpenArtifact(art);
+  }, []);
+  const stableOnEditAndRewind = useCallback(
+    (runId: string, nextMessage: string, targetProviders: ProviderId[], atts?: AttachmentItem[]) =>
+      rowCallbacksRef.current.onEditAndRewind(runId, nextMessage, targetProviders, atts),
+    [],
+  );
+  const stableOnRetractToComposer = useCallback(
+    (runId: string, originalText: string, originalAttachments?: AttachmentItem[]) =>
+      rowCallbacksRef.current.onRetractToComposer(runId, originalText, originalAttachments),
+    [],
+  );
+  const stableOnDeleteSingleRun = useCallback(
+    (runId: string) => rowCallbacksRef.current.onDeleteSingleRun(runId),
+    [],
+  );
+  const stableOnBranchFromRun = useCallback(
+    (runId: string, includeTargetRun: boolean, prefillText?: string, prefillAttachments?: AttachmentItem[]) =>
+      rowCallbacksRef.current.onBranchFromRun(runId, includeTargetRun, prefillText, prefillAttachments),
+    [],
+  );
+  const stableOnRetryRun = useCallback(
+    (runId: string, originalMessage: string, targetProvider: ProviderId, atts?: AttachmentItem[]) =>
+      rowCallbacksRef.current.onRetryRun(runId, originalMessage, targetProvider, atts),
+    [],
+  );
+
+  const handleSubmitAskUserBlock = useCallback(
+    async (targetProvider: ProviderId, res: InteractiveQuestionResolution) => {
+      await rowCallbacksRef.current.onSend(formatSilentAskUserReplyText(res), [targetProvider]);
+    },
+    [],
+  );
+
+  const handleConnectorContinue = useCallback(
+    async (targetProvider: ProviderId, _connectorId: ConnectorId, connectorName: string) => {
+      await rowCallbacksRef.current.onSend(
+        `我已完成 ${connectorName} 官方连接器授权并启用，请继续刚才的任务。`,
+        [targetProvider],
+      );
+    },
+    [],
+  );
+
+  const hasStartGoal = Boolean(onStartGoal);
+  const handleLaunchGoalFromGrillMe = useMemo(
+    () =>
+      hasStartGoal
+        ? async (targetProvider: ProviderId, conclusionText: string) => {
+            const cur = rowCallbacksRef.current;
+            if (!cur.onStartGoal) return;
+            await cur.onStartGoal({
+              goalText: conclusionText,
+              provider: targetProvider,
+              maxIterations: cur.goalMaxIterations,
+              verifyPeerProvider:
+                cur.goalVerifyPeer && cur.goalVerifyPeer !== targetProvider ? cur.goalVerifyPeer : undefined,
+            });
+          }
+        : undefined,
+    [hasStartGoal],
   );
 
   const triggerLoadEarlier = useCallback(async () => {
@@ -2416,7 +2573,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                 contextTokens={contextTokens}
                 providerHealth={providerHealth}
                 providerQuotas={providerQuotas}
-                onOpenRoundtable={() => onOpenRoundtable(input)}
+                onOpenRoundtable={handleOpenRoundtableWithDraft}
                 onParallelReview={() => void onParallelReview()}
                 onOpenContext={onOpenContext}
               />
@@ -2457,43 +2614,20 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                   userProfile={userProfile}
                   hideUserBubble={runBubbleMeta[idx]?.hideUserBubble ?? false}
                   mentionProvidersKey={runBubbleMeta[idx]?.mentionProvidersKey ?? run.record.provider}
-                  onChangeProvider={onChangeProvider}
-                  onAbort={onAbort}
-                  onResolveApproval={onResolveApproval}
-                  onSubmitAskUserBlock={async (targetProvider, res) => {
-                    await onSend(formatSilentAskUserReplyText(res), [targetProvider]);
-                  }}
-                  onConnectorContinue={async (targetProvider, _connectorId, connectorName) => {
-                    await onSend(
-                      `我已完成 ${connectorName} 官方连接器授权并启用，请继续刚才的任务。`,
-                      [targetProvider],
-                    );
-                  }}
-                  onLaunchGoalFromGrillMe={
-                    onStartGoal
-                      ? async (targetProvider, conclusionText) => {
-                          await onStartGoal({
-                            goalText: conclusionText,
-                            provider: targetProvider,
-                            maxIterations: goalMaxIterations,
-                            verifyPeerProvider:
-                              goalVerifyPeer && goalVerifyPeer !== targetProvider
-                                ? goalVerifyPeer
-                                : undefined,
-                          });
-                        }
-                      : undefined
-                  }
-                  onOpenArtifact={onOpenArtifact}
-                  onArtifactContextMenu={(e, art) =>
-                    setArtifactMenu({ x: e.clientX, y: e.clientY, artifact: art })
-                  }
+                  onChangeProvider={stableOnChangeProvider}
+                  onAbort={stableOnAbort}
+                  onResolveApproval={stableOnResolveApproval}
+                  onSubmitAskUserBlock={handleSubmitAskUserBlock}
+                  onConnectorContinue={handleConnectorContinue}
+                  onLaunchGoalFromGrillMe={handleLaunchGoalFromGrillMe}
+                  onOpenArtifact={stableOnOpenArtifact}
+                  onArtifactContextMenu={handleArtifactContextMenu}
                   onPreviewImage={handlePreviewImage}
-                  onEditAndRewind={onEditAndRewind}
-                  onRetractToComposer={handleRetractToComposer}
-                  onDeleteSingleRun={onDeleteSingleRun}
-                  onBranchFromRun={handleBranchAction}
-                  onRetryRun={onRetryRun}
+                  onEditAndRewind={stableOnEditAndRewind}
+                  onRetractToComposer={stableOnRetractToComposer}
+                  onDeleteSingleRun={stableOnDeleteSingleRun}
+                  onBranchFromRun={stableOnBranchFromRun}
+                  onRetryRun={stableOnRetryRun}
                   pinnedNotes={pinnedNotesByRunId.get(run.record.id)}
                   floatingRightGutter={floatingRightGutter}
                   onOpenPinnedNote={handleOpenPinnedNote}
@@ -2520,9 +2654,9 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
               <PixelMascots
                 visible={showMascots}
                 isBusy={isStreaming}
-                onStartRoundtable={() => onOpenRoundtable(input)}
+                onStartRoundtable={handleOpenRoundtableWithDraft}
                 freshHint={mascotFreshHint}
-                onAcceptFreshHint={() => onArmOneShotFresh?.()}
+                onAcceptFreshHint={handleAcceptFreshHint}
                 onDismissFreshHint={handleDismissFreshHint}
                 eveningNudge={eveningNudge}
               />
@@ -3362,10 +3496,11 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
               value={input}
               onChange={(val, pos) => {
                 setInput(val);
-                setCursorPos(pos ?? val.length);
-                setDismissedTriggerPos(null);
+                const nextPos = pos ?? val.length;
+                setCursorPos((prev) => (prev === nextPos ? prev : nextPos));
+                setDismissedTriggerPos((prev) => (prev === null ? prev : null));
               }}
-              onCursorChange={setCursorPos}
+              onCursorChange={handleComposerCursorChange}
               smoothCaret={smoothCaret}
               accentColor={activeMember.color}
               onKeyDown={(e) => {

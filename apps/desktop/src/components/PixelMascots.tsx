@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { memo, useEffect, useRef, useState } from 'react';
 import type { ProviderId } from '@theteam/shared';
 
 export interface MascotFreshHint {
@@ -51,7 +51,7 @@ const PRISM_SPARK_COLORS = ['#4285F4', '#5CC6FC', '#9B72CB', '#EA4335', '#FBBC04
  * Behaviors: autonomous strolling & turning, group cuddling with pixel hearts,
  * idle nap with floating Zzz, and excited hopping with rainbow prism sparkles.
  */
-export const PixelMascots: React.FC<PixelMascotsProps> = ({
+export const PixelMascots: React.FC<PixelMascotsProps> = memo(({
   visible,
   isBusy,
   onStartRoundtable,
@@ -612,4 +612,5 @@ export const PixelMascots: React.FC<PixelMascotsProps> = ({
       </button>
     </div>
   );
-};
+});
+PixelMascots.displayName = 'PixelMascots';

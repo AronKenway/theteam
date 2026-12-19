@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { memo, useEffect, useRef } from 'react';
 import type { PrismThemeId } from './SettingsModal';
 
 interface AmbientAuraCanvasProps {
@@ -41,7 +41,7 @@ const THEME_ORBS: Record<
  * Low-resolution upscaled fluid aurora canvas positioned behind the bottom half of the stage.
  * Automatically pauses at 0fps when the tab/window is hidden to keep CPU/GPU usage negligible.
  */
-export const AmbientAuraCanvas: React.FC<AmbientAuraCanvasProps> = ({ theme, isBusy, enabled }) => {
+export const AmbientAuraCanvas: React.FC<AmbientAuraCanvasProps> = memo(({ theme, isBusy, enabled }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const shouldRender =
     enabled &&
@@ -112,4 +112,5 @@ export const AmbientAuraCanvas: React.FC<AmbientAuraCanvasProps> = ({ theme, isB
       className="pointer-events-none hidden sm:block absolute inset-x-0 bottom-0 z-0 h-[44%] w-full opacity-95 blur-2xl"
     />
   );
-};
+});
+AmbientAuraCanvas.displayName = 'AmbientAuraCanvas';

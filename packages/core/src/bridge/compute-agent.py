@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-AGENT_VERSION = "1.7.1"
+AGENT_VERSION = "1.7.2"
 USER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
 ADMIN_IDENTITY: Dict[str, str] = {"userId": "admin", "role": "admin", "label": "管理员"}
 IS_WINDOWS = os.name == "nt"
@@ -2918,8 +2918,9 @@ class ComputeAgentState:
             latency_ms = max(1, int((time.monotonic() - t0) * 1000))
             tmp_dir = Path(tempfile.mkdtemp(prefix="theteam-gdrive-probe-"))
             try:
+                probe_size_mb = 4.0
                 probe_path = tmp_dir / "probe.bin"
-                probe_path.write_bytes(os.urandom(256 * 1024))
+                probe_path.write_bytes(os.urandom(int(probe_size_mb * 1024 * 1024)))
                 up0 = time.monotonic()
                 fid = self._gdrive_upload_file(
                     opener,
@@ -2929,7 +2930,7 @@ class ComputeAgentState:
                     probe_path,
                 )
                 up_sec = max(0.05, time.monotonic() - up0)
-                upload_mbps = round(0.25 / up_sec, 2)
+                upload_mbps = round(probe_size_mb / up_sec, 2)
                 try:
                     self._gdrive_json(
                         opener,
@@ -3146,11 +3147,11 @@ class ComputeAgentState:
                     failed: List[Dict[str, Any]] = []
                     uploaded_bytes = 0
 
-                    all_items: List[Tuple[Path, str, int]] = list(candidates)
+                    all_items: List[Tuple[str, Path, int]] = list(candidates)
                     if job_log_path and job_log_path.is_file():
-                        all_items.append((job_log_path, "job_output.log", job_log_path.stat().st_size))
+                        all_items.append(("job_output.log", job_log_path, job_log_path.stat().st_size))
 
-                    for idx, (fp, rel_path, sz) in enumerate(all_items):
+                    for idx, (rel_path, fp, sz) in enumerate(all_items):
                         if cancel_event.is_set():
                             append_log("Drive 推送已被用户终止。")
                             finalize(False, "killed", 137, transferred, skipped, [{"relPath": rel_path, "error": "已取消"}], uploaded_bytes, total_planned_bytes, err_msg="已取消")
