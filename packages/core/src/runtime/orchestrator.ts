@@ -52,6 +52,8 @@ import {
   DISPATCH_NEEDS_CONFIRMATION_MARKER,
   dispatchNeedsConfirmation,
   formatDispatchMessage,
+  normalizeGeminiLightweightModel,
+  normalizeInteractiveQuestions,
   parseDispatchMessage,
   type ColabAccelerator,
 } from '@theteam/shared';
@@ -572,6 +574,7 @@ export class HarnessOrchestrator extends EventEmitter {
       abortSignal: AbortSignal;
     }
   >();
+  private readonly askedQuestionRunIds = new Set<string>();
   private readonly dispatchedChildrenByParent = new Map<string, Set<string>>();
   private readonly consultChildrenByParent = new Map<string, Set<string>>();
   private readonly sessionGuidanceHashes = new Map<string, Map<string, string>>();
@@ -586,6 +589,7 @@ export class HarnessOrchestrator extends EventEmitter {
       provider: ProviderId;
       contextOverrides?: StartRunInput['contextOverrides'];
       extraFilePaths?: string[];
+      excludeRecentTurnRunIds?: string[];
     }
   >();
   private readonly discardedQueuedRuns = new Set<string>();
@@ -1698,14 +1702,7 @@ export class HarnessOrchestrator extends EventEmitter {
     // Guard against retired or heavy orchestrator Gemini models that stall or fail in lightweight Side-Ask
     let effectiveModel = input.model?.trim() || undefined;
     if (input.provider === 'gemini-local' && effectiveModel) {
-      if (
-        effectiveModel === 'gemini-4-argon' ||
-        effectiveModel === 'gemini-3.8-flash' ||
-        effectiveModel === 'gpt-oss-120b' ||
-        effectiveModel.startsWith('gemini-pro-orchestrator')
-      ) {
-        effectiveModel = 'gemini-4-neon';
-      }
+      effectiveModel = normalizeGeminiLightweightModel(effectiveModel);
     }
 
     const dummyRunId = `side-ask-${randomUUID()}`;
@@ -2173,13 +2170,7 @@ export class HarnessOrchestrator extends EventEmitter {
     let chosenEffort: ReasoningEffort | undefined;
     if (chosenProvider === 'gemini-local') {
       // Default & retired agy model IDs normalize to the new lightweight Gemini Helium tier
-      if (
-        !chosenModel ||
-        chosenModel.toLowerCase().startsWith('gemini-3.8-flash') ||
-        chosenModel.toLowerCase().startsWith('gemini-4-argon')
-      ) {
-        chosenModel = 'gemini-helium';
-      }
+      chosenModel = normalizeGeminiLightweightModel(chosenModel);
       chosenEffort = 'low';
     } else if (chosenProvider === 'claude-vps') {
       chosenModel = chosenModel || 'haiku';
@@ -3392,6 +3383,9 @@ export class HarnessOrchestrator extends EventEmitter {
   }
 
   private emitEvent(event: NormalizedEvent): void {
+    if (event.type === 'question.required') {
+      this.askedQuestionRunIds.add(event.runId);
+    }
     if (event.type === 'quota.updated') {
       this.store.saveProviderQuota(event.quota);
       this.emit('event', event);
@@ -3559,6 +3553,7 @@ export class HarnessOrchestrator extends EventEmitter {
       provider: input.provider,
       contextOverrides: input.contextOverrides,
       extraFilePaths: input.extraFilePaths,
+      excludeRecentTurnRunIds: extra?.excludeRecentTurnRunIds,
     });
     return { record, request, adapter, abortController };
   }
@@ -3627,6 +3622,10 @@ export class HarnessOrchestrator extends EventEmitter {
 
     let consultOwned = this.consultChildrenByParent.get(parentRequest.runId);
     if (!consultOwned) {
+      if (this.consultChildrenByParent.size >= 300) {
+        const oldestParent = this.consultChildrenByParent.keys().next().value;
+        if (oldestParent) this.consultChildrenByParent.delete(oldestParent);
+      }
       consultOwned = new Set<string>();
       this.consultChildrenByParent.set(parentRequest.runId, consultOwned);
     }
@@ -4078,6 +4077,7 @@ export class HarnessOrchestrator extends EventEmitter {
           request.contextPack = await this.context.buildPack(request.workspaceId, request.taskId, {
             overrides: laneMeta?.contextOverrides,
             extraFilePaths: laneMeta?.extraFilePaths,
+            excludeRecentTurnRunIds: laneMeta?.excludeRecentTurnRunIds,
           });
         } catch {
           // keep initial contextPack if rebuild fails
@@ -4636,6 +4636,7 @@ export class HarnessOrchestrator extends EventEmitter {
         result.exitCode === 0 &&
         result.sessionId &&
         !askedQuestionInRun &&
+        !this.askedQuestionRunIds.has(request.runId) &&
         looksLikeDroppedAskCardPromise(result.finalText)
       ) {
         emit({
@@ -4821,6 +4822,7 @@ export class HarnessOrchestrator extends EventEmitter {
       this.activeComputeBridges.delete(request.runId);
       this.activePeerBridges.delete(request.runId);
       this.activeQuestionBridges.delete(request.runId);
+      this.askedQuestionRunIds.delete(request.runId);
       this.dispatchedChildrenByParent.delete(request.runId);
       this.peerCancelledReasons.delete(request.runId);
       this.runDispatchChains.delete(request.runId);
@@ -5400,11 +5402,11 @@ export class HarnessOrchestrator extends EventEmitter {
               registered.push(`/workspace/${path.relative(rootAbs, abs).replace(/\\/g, '/')}`);
               const art = detectArtifactFromPath(abs, request.runId, workspace.id);
               if (art) {
-                this.store.saveArtifact(art);
+                const savedArt = this.store.saveArtifact(art);
                 emit({
                   type: 'artifact.detected',
                   runId: request.runId,
-                  artifact: art,
+                  artifact: savedArt,
                   ts: Date.now(),
                 });
               }
@@ -5423,11 +5425,11 @@ export class HarnessOrchestrator extends EventEmitter {
               for (const hostPath of pulled.localHostPaths) {
                 const art = detectArtifactFromPath(hostPath, request.runId, workspace.id);
                 if (art) {
-                  this.store.saveArtifact(art);
+                  const savedArt = this.store.saveArtifact(art);
                   emit({
                     type: 'artifact.detected',
                     runId: request.runId,
-                    artifact: art,
+                    artifact: savedArt,
                     ts: Date.now(),
                   });
                 }
@@ -5578,8 +5580,8 @@ export class HarnessOrchestrator extends EventEmitter {
             registered.push({ remotePath: cleanRel, localVirtualPath });
             const art = detectArtifactFromPath(abs, request.runId, workspace.id);
             if (art) {
-              this.store.saveArtifact(art);
-              emit({ type: 'artifact.detected', runId: request.runId, artifact: art, ts: Date.now() });
+              const savedArt = this.store.saveArtifact(art);
+              emit({ type: 'artifact.detected', runId: request.runId, artifact: savedArt, ts: Date.now() });
             }
           }
           return JSON.stringify({ nodeId: 'local', pulledFiles: registered, failedFiles: [] }, null, 2);
@@ -5594,11 +5596,11 @@ export class HarnessOrchestrator extends EventEmitter {
         for (const hostPath of pulled.localHostPaths) {
           const art = detectArtifactFromPath(hostPath, request.runId, workspace.id);
           if (art) {
-            this.store.saveArtifact(art);
+            const savedArt = this.store.saveArtifact(art);
             emit({
               type: 'artifact.detected',
               runId: request.runId,
-              artifact: art,
+              artifact: savedArt,
               ts: Date.now(),
             });
           }
@@ -6017,24 +6019,7 @@ export class HarnessOrchestrator extends EventEmitter {
     if (a.length !== b.length || !timingSafeEqual(a, b)) {
       throw new Error('无效的实时交互提问令牌。');
     }
-    const rawList = Array.isArray(body.questions) ? body.questions : [];
-    const questions: Array<{ question: string; options: string[]; isMultiSelect?: boolean }> = [];
-    for (const item of rawList.slice(0, 6)) {
-      if (!item || typeof item !== 'object') continue;
-      const q = String(item.question ?? '').trim();
-      const opts = Array.isArray(item.options)
-        ? item.options
-            .map((o) => String(o ?? '').trim())
-            .filter((o) => Boolean(o) && !/^(其他|其它|other)$/i.test(o))
-            .slice(0, 8)
-        : [];
-      if (!q || opts.length < 2) continue;
-      questions.push({
-        question: q,
-        options: opts,
-        isMultiSelect: Boolean(item.isMultiSelect ?? item.is_multi_select),
-      });
-    }
+    const questions = normalizeInteractiveQuestions(body.questions, { maxQuestions: 4, maxOptions: 6 });
     if (questions.length === 0) {
       throw new Error('questions 必须包含至少 1 个带 2 个以上选项的有效问题。');
     }

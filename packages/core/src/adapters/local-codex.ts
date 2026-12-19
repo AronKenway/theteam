@@ -2,7 +2,7 @@ import type { NormalizedEvent, ProviderHealth, RunRequest } from '@theteam/share
 import { killProcessTree, pickNewestCodexBinary, probeCliVersion, spawnCli } from '../process-utils.js';
 import { computeCodexDisabledMcpNames, readCodexConfigMcpNames } from '../runtime/mcp-registry.js';
 import { readCodexLastContextTokens, readCodexLocalQuota } from '../runtime/quota-reader.js';
-import { sharedCodexAppServer } from './codex-app-server.js';
+import { CodexAppServerStartupError, sharedCodexAppServer } from './codex-app-server.js';
 import { JsonLineParser } from './jsonl-parser.js';
 import { separatorBeforeNewTextSegment } from './text-segment.js';
 import type { RunExecutionContext, WorkerAdapter, WorkerRunResult } from './types.js';
@@ -329,9 +329,9 @@ export class LocalCodexAdapter implements WorkerAdapter {
         if (ctx.abortSignal.aborted) {
           return { sessionId: ctx.previousSessionId, finalText: '', exitCode: 130 };
         }
-        // Only fall back to cold `codex exec` if app-server itself failed to launch/initialize
-        const msg = err instanceof Error ? err.message : String(err);
-        if (!/app-server|stdin not writable|did not return a threadId/i.test(msg)) {
+        // Only fall back to cold `codex exec` if app-server failed BEFORE `turn/start` was dispatched.
+        // Never replay an already-started turn (which could duplicate file edits or shell commands).
+        if (!(err instanceof CodexAppServerStartupError)) {
           throw err;
         }
       }

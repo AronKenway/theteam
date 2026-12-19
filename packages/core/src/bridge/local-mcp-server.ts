@@ -1,18 +1,19 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { promisify } from 'node:util';
-import type {
-  ApprovalDecision,
-  ApprovalRequest,
-  AttachmentItem,
-  ComputeJobKind,
-  InteractiveQuestionItem,
-  InteractiveQuestionRequest,
-  InteractiveQuestionResolution,
-  NormalizedEvent,
-  PermissionTier,
-  ProviderId,
+import {
+  normalizeInteractiveQuestions,
+  type ApprovalDecision,
+  type ApprovalRequest,
+  type AttachmentItem,
+  type ComputeJobKind,
+  type InteractiveQuestionRequest,
+  type InteractiveQuestionResolution,
+  type NormalizedEvent,
+  type PermissionTier,
+  type ProviderId,
 } from '@theteam/shared';
 import type {
   ComputeToolBridge,
@@ -26,7 +27,7 @@ import type {
 } from '../adapters/types.js';
 import { isConnectorId } from './connector-manager.js';
 import { killProcessTree } from '../process-utils.js';
-import { inspectVideoWithFrames, isVideoFilePath } from './video-frames.js';
+import { inspectVideoWithFrames, isActualVideoFile } from './video-frames.js';
 import { extractDocumentTextAsync, isExtractableDocumentPath } from '../runtime/document-extractor.js';
 import {
   ensurePowerShellUtf8Bom,
@@ -1467,25 +1468,7 @@ export class LocalMcpBridgeHandler {
     if (!this.ctx.askUserQuestion) {
       throw new Error('ask_user_question is not enabled for this run.');
     }
-    const rawList = Array.isArray(args.questions) ? args.questions : [];
-    const questions: InteractiveQuestionItem[] = [];
-    for (const item of rawList.slice(0, 4)) {
-      if (!item || typeof item !== 'object') continue;
-      const rec = item as Record<string, unknown>;
-      const q = String(rec.question ?? '').trim();
-      const opts = Array.isArray(rec.options)
-        ? rec.options
-            .map((o) => String(o ?? '').trim())
-            .filter((o) => Boolean(o) && !/^(其他|其它|other)$/i.test(o))
-            .slice(0, 6)
-        : [];
-      if (!q || opts.length < 2) continue;
-      questions.push({
-        question: q,
-        options: opts,
-        isMultiSelect: Boolean(rec.isMultiSelect ?? rec.is_multi_select),
-      });
-    }
+    const questions = normalizeInteractiveQuestions(args.questions, { maxQuestions: 4, maxOptions: 6 });
     if (questions.length === 0) {
       throw new Error('questions must contain at least 1 valid question with 2+ options.');
     }
@@ -1587,7 +1570,7 @@ export class LocalMcpBridgeHandler {
       };
     }
 
-    if (isVideoFilePath(hostPath)) {
+    if (await isActualVideoFile(hostPath)) {
       return inspectVideoWithFrames(hostPath, virtPath, {
         frameCount: typeof args.frameCount === 'number' ? args.frameCount : undefined,
         startSec: typeof args.startSec === 'number' ? args.startSec : undefined,
@@ -1774,32 +1757,63 @@ export class LocalMcpBridgeHandler {
     const newText = String(args.newText ?? '');
     const replaceAll = Boolean(args.replaceAll);
     if (!oldText) throw new Error('oldText must be non-empty');
-    const current = await fs.readFile(hostPath, 'utf8');
-    const firstIdx = current.indexOf(oldText);
+    const rawCurrent = await fs.readFile(hostPath, 'utf8');
+    const hadBom = rawCurrent.startsWith('\uFEFF');
+    const bodyWithoutBom = hadBom ? rawCurrent.slice(1) : rawCurrent;
+    const hasCrlf = bodyWithoutBom.includes('\r\n');
+
+    // Try exact verbatim match first; if not found and line endings differ (e.g. LF oldText
+    // against a Windows CRLF file after workspace_read normalized line breaks), fall back to
+    // LF-normalized matching and preserve the file's original CRLF line endings + BOM on write.
+    let working = rawCurrent;
+    let searchOld = oldText;
+    let searchNew = newText;
+    let usedNormalizedEol = false;
+
+    if (working.indexOf(searchOld) === -1) {
+      const normBody = bodyWithoutBom.replace(/\r\n/g, '\n');
+      const normOld = oldText.replace(/\r\n/g, '\n');
+      if (normBody.indexOf(normOld) !== -1) {
+        working = normBody;
+        searchOld = normOld;
+        searchNew = newText.replace(/\r\n/g, '\n');
+        usedNormalizedEol = true;
+      }
+    }
+
+    const firstIdx = working.indexOf(searchOld);
     if (firstIdx === -1) {
       throw new Error(`oldText not found in ${this.mapper.toVirtualPath(hostPath)}`);
     }
     let updated: string;
     let count = 1;
     if (replaceAll) {
-      const parts = current.split(oldText);
+      const parts = working.split(searchOld);
       count = parts.length - 1;
-      updated = parts.join(newText);
+      updated = parts.join(searchNew);
     } else {
-      const secondIdx = current.indexOf(oldText, firstIdx + oldText.length);
+      const secondIdx = working.indexOf(searchOld, firstIdx + searchOld.length);
       if (secondIdx !== -1) {
         count = 2;
-        let probe = secondIdx + oldText.length;
-        while ((probe = current.indexOf(oldText, probe)) !== -1) {
+        let probe = secondIdx + searchOld.length;
+        while ((probe = working.indexOf(searchOld, probe)) !== -1) {
           count += 1;
-          probe += oldText.length;
+          probe += searchOld.length;
         }
         throw new Error(
           `oldText matched ${count} occurrences in ${this.mapper.toVirtualPath(hostPath)}; include more surrounding context to make the match unique, or pass replaceAll: true.`,
         );
       }
       // Direct slice concatenation avoids JS String.prototype.replace special patterns ($', $&, $`, $$, $1).
-      updated = `${current.slice(0, firstIdx)}${newText}${current.slice(firstIdx + oldText.length)}`;
+      updated = `${working.slice(0, firstIdx)}${searchNew}${working.slice(firstIdx + searchOld.length)}`;
+    }
+    if (usedNormalizedEol) {
+      if (hasCrlf) {
+        updated = updated.replace(/\n/g, '\r\n');
+      }
+      if (hadBom && !updated.startsWith('\uFEFF')) {
+        updated = `\uFEFF${updated}`;
+      }
     }
     const { content: finalContent, bomAdded } = ensurePowerShellUtf8Bom(hostPath, updated);
     await this.atomicWriteUtf8(hostPath, finalContent);
@@ -2012,18 +2026,22 @@ export class LocalMcpBridgeHandler {
 
       const MAX_SHELL_STDOUT = this.ctx.contextMemoryBridge ? 512_000 : 64_000;
       const MAX_SHELL_STDERR = this.ctx.contextMemoryBridge ? 128_000 : 32_000;
+      const stdoutDecoder = new StringDecoder('utf8');
+      const stderrDecoder = new StringDecoder('utf8');
 
       child.stdout?.on('data', (d: Buffer) => {
-        if (stdout.length < MAX_SHELL_STDOUT) stdout += d.toString('utf8');
+        if (stdout.length < MAX_SHELL_STDOUT) stdout += stdoutDecoder.write(d);
       });
       child.stderr?.on('data', (d: Buffer) => {
-        if (stderr.length < MAX_SHELL_STDERR) stderr += d.toString('utf8');
+        if (stderr.length < MAX_SHELL_STDERR) stderr += stderrDecoder.write(d);
       });
 
       const finish = (code: number | null) => {
         clearTimeout(timer);
         this.ctx.abortSignal?.removeEventListener('abort', onAbort);
         this.activeShellChildren.delete(child);
+        if (stdout.length < MAX_SHELL_STDOUT) stdout += stdoutDecoder.end();
+        if (stderr.length < MAX_SHELL_STDERR) stderr += stderrDecoder.end();
         const exitCode = aborted ? 130 : timedOut ? 124 : (code ?? 1);
         const cleanStdout = this.mapper.sanitizeOutput(stdout.slice(0, MAX_SHELL_STDOUT));
         const cleanStderr = this.mapper.sanitizeOutput(stderr.slice(0, MAX_SHELL_STDERR));
@@ -2152,7 +2170,7 @@ export class LocalMcpBridgeHandler {
     }
 
     const displayName = directAtt?.name ?? targetName;
-    if (isVideoFilePath(resolved) || isVideoFilePath(displayName)) {
+    if (await isActualVideoFile(resolved, displayName)) {
       const { blocks } = await inspectVideoWithFrames(resolved, displayName, {
         frameCount: typeof args.frameCount === 'number' ? args.frameCount : undefined,
         startSec: typeof args.startSec === 'number' ? args.startSec : undefined,

@@ -501,7 +501,7 @@ describe('Multi-Model Collaboration (peer_consult + Roundtable)', () => {
     );
 
     expect(out1.text).toContain('菲涅尔反射率');
-    expect(seenRequests[0].model).toBe('gemini-4-neon');
+    expect(seenRequests[0].model).toBe('gemini-helium');
     expect(seenRequests[0].prompt).toContain('<main_context>');
     expect(seenRequests[0].prompt).toContain('Inconel 625');
     expect(seenRequests[0].prompt).toContain('<source_message');

@@ -123,7 +123,7 @@ export function buildGoalIterationHiddenContext(
     '- [ ] 待办步骤',
     GOAL_STEPS_END,
     `3. 当且仅当目标**全部达成且经过实测验证**时，在回复末尾独立一行输出：\`${GOAL_COMPLETE_MARKER}\``,
-    `4. 若确实遇到必须由用户本人拍板的分岔，发出交互选择卡（\`ask_user_question\` 或 \`\`\`ask-user\`\`\` 块）并独立一行输出 \`${GOAL_BLOCKED_MARKER}\`，系统会干净暂停等你回复后自动续推。`,
+    `4. 若遇到必须由用户本人拍板的分岔，直接调用原生交互选择工具（如 \`ask_user_question\` / \`ask_question\` / \`request_user_input\`，禁止输出旧版 \`\`\`ask-user 代码块），拿到用户选择后直接继续推进；仅当缺少外部账号/数据/人工前置条件无法继续时，说明卡点并在末尾独立一行输出 \`${GOAL_BLOCKED_MARKER}\`，系统会干净暂停等你回复后自动续推。`,
     '5. 若通过 `compute_run` 派出了长耗时后台算力任务并转入后台，简洁汇报 `jobId` 后直接结束本轮即可——Goal 模式会以 0 Token 挂起，任务算完后自动唤醒你进入下一轮。',
     '</goal_mode>',
   ].join('\n');

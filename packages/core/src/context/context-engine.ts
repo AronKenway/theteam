@@ -742,10 +742,6 @@ export class ContextEngine {
       parts.push(request.contextMemoryPrompt.trim());
     }
 
-    if (request.questionBridgePrompt?.trim()) {
-      parts.push(request.questionBridgePrompt.trim());
-    }
-
     if (request.dispatch) {
       parts.push(renderDispatchBlock(request.dispatch));
     }

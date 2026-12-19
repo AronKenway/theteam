@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import net from 'node:net';
+import { StringDecoder } from 'node:string_decoder';
 import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -95,9 +96,10 @@ export async function startLocalMcpTcpBridge(
     socket.setKeepAlive(true, 10000);
     let authed = false;
     let buf = '';
+    const decoder = new StringDecoder('utf8');
 
     socket.on('data', (chunk: Buffer) => {
-      buf += chunk.toString('utf8');
+      buf += decoder.write(chunk);
       let idx: number;
       while ((idx = buf.indexOf('\n')) !== -1) {
         const line = buf.slice(0, idx).trim();

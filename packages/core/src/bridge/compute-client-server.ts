@@ -1036,12 +1036,12 @@ export async function startComputeClientServer(
       }
       if (method === 'POST' && pathname === '/api/compute/colab/login/start') {
         const result = await compute.colab.startLogin();
-        return sendJson(res, result.ok ? 200 : 500, { result });
+        return sendJson(res, result.ok ? 200 : 500, result.ok ? { result } : { result, error: result.message });
       }
       if (method === 'POST' && pathname === '/api/compute/colab/login/submit') {
         const body = await readJsonBody<{ loginId?: string; code?: string }>(req);
         const result = await compute.colab.submitLoginCode(String(body.loginId ?? ''), String(body.code ?? ''));
-        return sendJson(res, result.ok ? 200 : 400, { result });
+        return sendJson(res, result.ok ? 200 : 400, result.ok ? { result } : { result, error: result.message });
       }
       if (method === 'POST' && pathname === '/api/compute/colab/login/cancel') {
         compute.colab.cancelLogin();
@@ -1058,7 +1058,7 @@ export async function startComputeClientServer(
           session: b.session,
           all: b.all ?? !b.session,
         });
-        return sendJson(res, result.ok ? 200 : 500, { result });
+        return sendJson(res, result.ok ? 200 : 500, result.ok ? { result } : { result, error: result.message });
       }
 
       // ---- Unified AI Status / Execute / Kit ----

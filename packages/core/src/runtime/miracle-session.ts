@@ -185,7 +185,6 @@ function discoverGeminiApiKey(): string | null {
 
   const home = os.homedir();
   const candidates = [
-    path.join(home, 'Desktop', 'rayneo_dev', 'PaperLens', 'nas-kit', '.env'),
     path.join(home, '.theteam', '.env'),
   ];
   for (const p of candidates) {

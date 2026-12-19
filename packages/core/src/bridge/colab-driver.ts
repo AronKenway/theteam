@@ -23,6 +23,7 @@ import {
   type ComputeSyncPullResult,
   type RunComputeJobInput,
 } from '@theteam/shared';
+import { resolveSystemHttpProxy } from '../net/proxy-fetch.js';
 import { killProcessTree } from '../process-utils.js';
 import type { HarnessStore } from '../storage/workspace-store.js';
 
@@ -75,6 +76,88 @@ const GPU_VRAM_MIB_HINT: Record<string, number> = {
 
 export function stripAnsi(text: string): string {
   return text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '');
+}
+
+/**
+ * Detects whether a `colab` CLI invocation crashed due to a broken local Python/uv tool
+ * environment (for example, when `uv tool install --upgrade` ran on Windows while another
+ * `colab.exe` process held a file lock, leaving `Lib/site-packages` missing).
+ */
+export function isColabCliBrokenOutput(raw: string): boolean {
+  const clean = stripAnsi(raw);
+  return (
+    /ModuleNotFoundError:\s*No module named ['"]colab_cli['"]/i.test(clean) ||
+    /Could not find a suitable TLS CA certificate bundle/i.test(clean) ||
+    /Failed find package ['"]google-colab-cli['"]/i.test(clean) ||
+    (/ImportError:\s*cannot import name/i.test(clean) && /colab_cli|typer/i.test(clean)) ||
+    (/ModuleNotFoundError:\s*No module named/i.test(clean) && /colab\.exe|google-colab-cli/i.test(clean))
+  );
+}
+
+/**
+ * Detects whether `colab stop -s <name>` returned a benign "session does not exist" error.
+ */
+export function isColabSessionMissingOutput(raw: string): boolean {
+  const clean = stripAnsi(raw);
+  return /Session ['"]?[^'"]+['"]? not found|No session named|No active sessions found|Unknown session/i.test(clean);
+}
+
+/**
+ * Produces an actionable Chinese + raw-detail error message when `colab new` fails so
+ * users and AI models immediately understand whether the issue is Google 503 (TOS / GPU pool
+ * capacity), 412 quota/session limit, 400 unsupported accelerator, local CLI damage, or timeout.
+ */
+export function formatColabAssignError(
+  exitCode: number,
+  rawOutput: string,
+  accelerator: ColabAccelerator,
+  highMem: boolean,
+): string {
+  const clean = stripAnsi(rawOutput).trim();
+  const spec = `${accelerator}${highMem ? ' · 大内存' : ''}`;
+
+  if (isColabCliBrokenOutput(clean)) {
+    return '本机 Google Colab CLI 运行环境已损坏（常见于运行期间升级被 Windows 文件占用中断）。请在「算力设备 → Google Colab」点击「修复重装 CLI」自动恢复后再重试。';
+  }
+
+  if (/\bHTTP\s*50[234]\b|Service Unavailable|503\./i.test(clean)) {
+    const isPaidTier = accelerator !== 'CPU' && accelerator !== 'T4';
+    const tosTip = isPaidTier
+      ? '① 若该账号首次通过 CLI 申请付费高配卡（L4/G4/A100/H100），请先在浏览器用同一 Google 账号打开 https://colab.research.google.com/ 确认付费服务条款并手动连接一次 GPU；'
+      : '① 请确认该 Google 账号已在浏览器打开过 https://colab.research.google.com/ 接受 Colab 服务条款；';
+    const altTip = isPaidTier
+      ? `② 或 Google 云端 ${spec} 当前区域库存紧张，可先改选 T4 / CPU 验证，或稍后重试${highMem ? '（也可取消 --high-mem 重试）' : ''}。`
+      : '② 或 Google Colab 后端暂时拥堵，请稍后重试。';
+    const detailLine = clean
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => /Backend returned HTTP|Service Unavailable|ColabRequestError/i.test(l));
+    return `Google Colab 后端返回 HTTP 503（${spec} 分配暂不可用）。${tosTip}${altTip}${detailLine ? `\n原始返回：${detailLine.slice(0, 260)}` : ''}`;
+  }
+
+  if (/Allocation refused|TooManyAssignmentsError|\b412\b|too many active sessions/i.test(clean)) {
+    return `Google Colab 拒绝分配 ${spec}（HTTP 412：活跃会话数达到上限或临时配额限制）。请先在 Colab 面板点击「停止全部云端会话」，或更换加速卡规格后重试。`;
+  }
+
+  if (/Backend rejected accelerator|\bHTTP\s*400\b/i.test(clean)) {
+    return `当前 Google 账号暂无 ${spec} 的使用权限或该规格不受支持（HTTP 400）。请尝试切换为 T4 / L4 / CPU。`;
+  }
+
+  if (/To authorize colab-cli|Enter the authorization code|No valid default credentials|invalid_grant/i.test(clean)) {
+    return 'Google Colab 登录态已失效或尚未授权，请在「算力设备 → Google Colab」重新登录个人 Google 账号。';
+  }
+
+  if (exitCode === 124) {
+    return `申请云端实例 ${spec} 超时（130 秒，Google 分配队列未响应或本机代理异常）。请先检查「Google Colab」面板是否能正常访问，或换用 T4 / CPU 试跑。`;
+  }
+
+  const meaningful = clean
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !/^\[colab\]\s*Creating session/i.test(l))
+    .join('\n')
+    .slice(0, 600);
+  return meaningful || `colab new 退出异常 (exit ${exitCode})`;
 }
 
 /**
@@ -383,7 +466,7 @@ async function bootstrapUvBinary(onChunk?: (text: string) => void): Promise<{ uv
         '[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; irm -TimeoutSec 45 https://astral.sh/uv/install.ps1 | iex',
       ],
       {
-        env: buildColabEnv(),
+        env: await buildColabEnvWithProxy(),
         timeoutMs: 75_000,
         onChunk: push,
         tag: 'uv-ps1',
@@ -405,7 +488,7 @@ async function bootstrapUvBinary(onChunk?: (text: string) => void): Promise<{ uv
           '--accept-source-agreements',
         ],
         {
-          env: buildColabEnv(),
+          env: await buildColabEnvWithProxy(),
           timeoutMs: 75_000,
           onChunk: push,
           tag: 'uv-winget',
@@ -417,7 +500,7 @@ async function bootstrapUvBinary(onChunk?: (text: string) => void): Promise<{ uv
 
   push('[1/2] 正在通过 Astral 官方脚本安装 uv...\n');
   await runStreamingProcess('/bin/sh', ['-c', 'curl -LsSf https://astral.sh/uv/install.sh | sh'], {
-    env: buildColabEnv(),
+    env: await buildColabEnvWithProxy(),
     timeoutMs: 75_000,
     onChunk: push,
     tag: 'uv-sh',
@@ -425,7 +508,7 @@ async function bootstrapUvBinary(onChunk?: (text: string) => void): Promise<{ uv
   return { uvBin: resolveUvBinary(), logs: logs.join('').trim() };
 }
 
-function buildColabEnv(binPath?: string | null): NodeJS.ProcessEnv {
+function buildColabEnv(binPath?: string | null, extraEnv?: Record<string, string>): NodeJS.ProcessEnv {
   const isWin = process.platform === 'win32';
   const sep = isWin ? ';' : ':';
   const home = os.homedir();
@@ -444,8 +527,34 @@ function buildColabEnv(binPath?: string | null): NodeJS.ProcessEnv {
     TERM: 'dumb',
     COLUMNS: '240',
     PATH: mergedPath,
+    ...(extraEnv ?? {}),
   };
   if (isWin) env.Path = mergedPath;
+  return env;
+}
+
+async function buildColabEnvWithProxy(
+  binPath?: string | null,
+  extraEnv?: Record<string, string>,
+): Promise<NodeJS.ProcessEnv> {
+  const env = buildColabEnv(binPath, extraEnv);
+  const hasProxyEnv = Boolean(
+    env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy || env.ALL_PROXY || env.all_proxy,
+  );
+  if (!hasProxyEnv && process.platform === 'win32') {
+    try {
+      const sysProxy = await resolveSystemHttpProxy(new URL('https://colab.research.google.com/'));
+      if (sysProxy) {
+        const proxyUrl = `http://${sysProxy.host}:${sysProxy.port}`;
+        env.HTTP_PROXY = proxyUrl;
+        env.HTTPS_PROXY = proxyUrl;
+        env.http_proxy = proxyUrl;
+        env.https_proxy = proxyUrl;
+      }
+    } catch {
+      // ignore proxy detection errors and proceed directly
+    }
+  }
   return env;
 }
 
@@ -623,6 +732,7 @@ export interface ColabDriverOptions {
 
 export class ColabComputeDriver {
   private readonly jobsRoot: string;
+  private readonly activeJobIds = new Set<string>();
   private readonly activeProcs = new Map<string, { child: ChildProcess; sessionName: string; keepSession: boolean }>();
   private readonly jobExitListeners = new Set<(jobId: string) => void>();
   private pendingLogin: PendingLoginSession | null = null;
@@ -735,11 +845,13 @@ export class ColabComputeDriver {
     bin: string,
     args: string[],
     timeoutMs = 20_000,
+    extraEnv?: Record<string, string>,
   ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+    const env = await buildColabEnvWithProxy(bin, extraEnv);
     return new Promise((resolve) => {
       const target = this.resolveSpawnTarget(bin, args);
       const child = spawn(target.command, target.args, {
-        env: buildColabEnv(bin),
+        env,
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
       });
@@ -813,12 +925,32 @@ export class ColabComputeDriver {
       return result;
     };
 
+    // Refuse upgrading/reinstalling while any Colab job is active (on Windows, running `colab.exe`
+    // holds file locks inside the uv tool venv and causes `uv tool install --upgrade` to wipe
+    // Lib/site-packages and abort mid-way).
+    if (this.activeJobIds.size > 0 || this.activeProcs.size > 0) {
+      return finish({
+        ok: false,
+        beforeVersion: null,
+        message: '当前有 Colab 云端作业正在运行（或正在申请实例），请等待完成或先终止作业后再升级/修复 CLI，避免 Windows 文件占用损坏运行环境。',
+        logs: '已阻止在活跃作业期间执行 CLI 升级。',
+      });
+    }
+    // Cancel any idle pending-login process so it does not hold a file handle on `colab.exe`
+    this.cancelLogin();
+
     const existingBin = this.getColabBin();
     let beforeVersion: string | null = null;
+    let existingBinBroken = false;
     if (existingBin) {
       const ver = await this.runColabSync(existingBin, ['version'], 8_000);
       if (ver.exitCode === 0) {
         beforeVersion = stripAnsi(ver.stdout).replace(/^Version:\s*/i, '').trim() || null;
+      } else {
+        existingBinBroken = true;
+        this.appendInstallLog(
+          `检测到现有 Colab CLI 无法正常启动 (exit ${ver.exitCode})，将执行强制干净重装以修复环境。\n`,
+        );
       }
     }
 
@@ -855,21 +987,41 @@ export class ColabComputeDriver {
 
     this.installProgress.stage =
       installer.tool === 'uv'
-        ? '正在通过 uv 拉取独立 Python 3.12+ 并安装 google-colab-cli（首次约需 20~90 秒）...'
+        ? existingBinBroken
+          ? '检测到旧环境损坏，正在通过 uv 强制干净重装 google-colab-cli...'
+          : '正在通过 uv 拉取独立 Python 3.12+ 并安装 google-colab-cli（首次约需 20~90 秒）...'
         : '正在通过 pip 安装 google-colab-cli...';
 
     const args =
       installer.tool === 'uv'
-        ? ['tool', 'install', '--upgrade', '--python', '>=3.12', 'google-colab-cli']
-        : ['-m', 'pip', 'install', '--user', '--upgrade', 'google-colab-cli'];
+        ? existingBinBroken
+          ? ['tool', 'install', '--reinstall', '--force', '--python', '>=3.12', 'google-colab-cli']
+          : ['tool', 'install', '--upgrade', '--python', '>=3.12', 'google-colab-cli']
+        : existingBinBroken
+          ? ['-m', 'pip', 'install', '--user', '--force-reinstall', '--upgrade', 'google-colab-cli']
+          : ['-m', 'pip', 'install', '--user', '--upgrade', 'google-colab-cli'];
 
+    const installEnv = await buildColabEnvWithProxy(installer.bin);
     this.appendInstallLog(`\n[2/2] 执行：${path.basename(installer.bin)} ${args.join(' ')}\n`);
-    const run = await runStreamingProcess(installer.bin, args, {
-      env: buildColabEnv(installer.bin),
+    let run = await runStreamingProcess(installer.bin, args, {
+      env: installEnv,
       timeoutMs: 240_000,
       onChunk: (s) => this.appendInstallLog(s),
       tag: 'colab-install',
     });
+
+    // If normal `uv tool install --upgrade` failed (e.g. corrupt existing receipt/venv), retry once with --reinstall --force
+    if (run.exitCode !== 0 && !run.timedOut && installer.tool === 'uv' && !existingBinBroken) {
+      const repairArgs = ['tool', 'install', '--reinstall', '--force', '--python', '>=3.12', 'google-colab-cli'];
+      this.installProgress.stage = '常规升级未成功，正在自动执行强制干净重装...';
+      this.appendInstallLog(`\n[修复重试] 执行：${path.basename(installer.bin)} ${repairArgs.join(' ')}\n`);
+      run = await runStreamingProcess(installer.bin, repairArgs, {
+        env: installEnv,
+        timeoutMs: 240_000,
+        onChunk: (s) => this.appendInstallLog(s),
+        tag: 'colab-reinstall',
+      });
+    }
 
     this.cachedStatus = null;
     this.cachedCliVersion = null;
@@ -888,9 +1040,32 @@ export class ColabComputeDriver {
     }
 
     let afterVersion: string | null = null;
-    const ver = await this.runColabSync(newBin, ['version'], 8_000);
-    if (ver.exitCode === 0) {
-      afterVersion = stripAnsi(ver.stdout).replace(/^Version:\s*/i, '').trim() || null;
+    let ver = await this.runColabSync(newBin, ['version'], 10_000);
+    if (ver.exitCode !== 0 && installer.tool === 'uv') {
+      const repairArgs = ['tool', 'install', '--reinstall', '--force', '--python', '>=3.12', 'google-colab-cli'];
+      this.installProgress.stage = '自检未通过，正在强制重装修复 google-colab-cli...';
+      this.appendInstallLog(`\n[自检修复] 执行：${path.basename(installer.bin)} ${repairArgs.join(' ')}\n`);
+      await runStreamingProcess(installer.bin, repairArgs, {
+        env: installEnv,
+        timeoutMs: 240_000,
+        onChunk: (s) => this.appendInstallLog(s),
+        tag: 'colab-repair',
+      });
+      ver = await this.runColabSync(newBin, ['version'], 10_000);
+    }
+
+    if (ver.exitCode !== 0 || isColabCliBrokenOutput(`${ver.stdout}\n${ver.stderr}`)) {
+      return finish({
+        ok: false,
+        beforeVersion,
+        binaryPath: newBin,
+        message: `安装完成但自检 \`colab version\` 失败：${stripAnsi(ver.stderr || ver.stdout).trim().slice(-240) || `exit ${ver.exitCode}`}`,
+        logs: this.installProgress.logs.slice(-3000),
+      });
+    }
+
+    afterVersion = stripAnsi(ver.stdout).replace(/^Version:\s*/i, '').trim() || null;
+    if (afterVersion) {
       this.cachedCliVersion = { bin: newBin, version: afterVersion };
     }
 
@@ -899,7 +1074,9 @@ export class ColabComputeDriver {
       beforeVersion,
       afterVersion,
       binaryPath: newBin,
-      message: `Google Colab CLI 安装成功（${afterVersion ? `v${afterVersion}` : newBin}）`,
+      message: existingBinBroken
+        ? `Google Colab CLI 已成功修复重装（${afterVersion ? `v${afterVersion}` : newBin}）`
+        : `Google Colab CLI 安装成功（${afterVersion ? `v${afterVersion}` : newBin}）`,
       logs: this.installProgress.logs.slice(-3000),
     });
   }
@@ -966,8 +1143,10 @@ export class ColabComputeDriver {
       return snap;
     }
 
-    // Cache `colab version` once per binary path to avoid spawning an extra Python interpreter on every refresh
-    const needVersion = !this.cachedCliVersion || this.cachedCliVersion.bin !== bin;
+    // Cache `colab version` once per binary path (only when non-null!) to avoid spawning an extra
+    // Python interpreter on every refresh while still recovering immediately after a CLI repair.
+    const needVersion =
+      !this.cachedCliVersion || this.cachedCliVersion.bin !== bin || !this.cachedCliVersion.version;
     const [verRes, usageRes] = await Promise.all([
       needVersion ? this.runColabSync(bin, ['version'], 8_000) : Promise.resolve(null),
       this.runColabSync(bin, ['usage'], 15_000),
@@ -978,13 +1157,19 @@ export class ColabComputeDriver {
         verRes.exitCode === 0
           ? stripAnsi(verRes.stdout).replace(/^Version:\s*/i, '').trim() || null
           : null;
-      this.cachedCliVersion = { bin, version: cliVersion };
+      this.cachedCliVersion = cliVersion ? { bin, version: cliVersion } : null;
     }
 
+    const combinedVer = verRes ? `${verRes.stdout}\n${verRes.stderr}` : '';
     const combinedUsage = `${usageRes.stdout}\n${usageRes.stderr}`;
     const parsedUsage = usageRes.exitCode === 0 ? parseColabUsageOutput(usageRes.stdout) : undefined;
+    const cliBroken =
+      !parsedUsage &&
+      ((verRes !== null && verRes.exitCode !== 0 && isColabCliBrokenOutput(combinedVer)) ||
+        (usageRes.exitCode !== 0 && isColabCliBrokenOutput(combinedUsage)));
     const needsAuth =
       !parsedUsage &&
+      !cliBroken &&
       /To authorize colab-cli|Enter the authorization code|EOFError|No valid default credentials/i.test(
         combinedUsage,
       );
@@ -998,12 +1183,17 @@ export class ColabComputeDriver {
       if (sessRes.exitCode === 0) {
         sessions = parseColabSessionsOutput(sessRes.stdout);
       }
+    } else if (cliBroken) {
+      this.cachedCliVersion = null;
+      error =
+        '检测到本机 Google Colab CLI 运行环境损坏（常见于运行中升级被 Windows 文件占用中断），请点击「修复重装 CLI」一键恢复。';
     } else if (!authenticated && !needsAuth && usageRes.exitCode !== 0) {
       error = stripAnsi(usageRes.stderr || usageRes.stdout).trim().slice(0, 300) || `colab usage exit ${usageRes.exitCode}`;
     }
 
     const snap: ColabStatusSnapshot = {
       cliInstalled: true,
+      cliBroken: cliBroken || undefined,
       cliVersion,
       cliPath: bin,
       authenticated,
@@ -1029,11 +1219,12 @@ export class ColabComputeDriver {
     }
 
     this.cancelLogin();
+    const env = await buildColabEnvWithProxy(bin);
 
     return new Promise<ColabLoginStartResult>((resolve) => {
       const target = this.resolveSpawnTarget(bin, ['usage']);
       const child = spawn(target.command, target.args, {
-        env: buildColabEnv(bin),
+        env,
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
       });
@@ -1126,12 +1317,14 @@ export class ColabComputeDriver {
             message: '已检测到本机已登录 Google Colab 账号。',
           });
         } else {
+          const combinedErr = `${stderrBuf}\n${stdoutBuf}`;
           finish({
             ok: false,
             alreadyAuthenticated: false,
-            message:
-              stripAnsi(stderrBuf || stdoutBuf).trim().slice(-300) ||
-              `colab 登录进程退出 (code ${code ?? 1})`,
+            message: isColabCliBrokenOutput(combinedErr)
+              ? '本机 Google Colab CLI 运行环境已损坏（缺少 colab_cli 模块或证书文件），请先点击上方「修复重装 CLI」，完成后再登录。'
+              : stripAnsi(stderrBuf || stdoutBuf).trim().slice(-300) ||
+                `colab 登录进程退出 (code ${code ?? 1})`,
           });
         }
       });
@@ -1363,19 +1556,23 @@ export class ColabComputeDriver {
     return out;
   }
 
-  getJobLogs(jobId: string, offset = 0): ComputeJobLogsResult {
+  getJobLogs(jobId: string, offset = 0, opts?: { tailBytes?: number }): ComputeJobLogsResult {
     const meta = this.readJobMeta(jobId);
     if (!meta) throw new Error(`未找到 Colab 作业：${jobId}`);
     const safeOffset = Math.max(0, Math.floor(offset));
     let content = '';
+    let actualOffset = safeOffset;
     let nextOffset = safeOffset;
     let truncated = false;
 
     if (fs.existsSync(meta.logFile)) {
       const st = fs.statSync(meta.logFile);
       const maxChunk = 128 * 1024;
-      const start = Math.min(safeOffset, st.size);
-      const len = Math.min(maxChunk, st.size - start);
+      const tailLimit =
+        opts?.tailBytes && opts.tailBytes > 0 ? Math.min(256 * 1024, Math.max(1024, Math.floor(opts.tailBytes))) : 0;
+      const start = tailLimit > 0 ? Math.max(0, st.size - tailLimit) : Math.min(safeOffset, st.size);
+      actualOffset = start;
+      const len = tailLimit > 0 ? Math.min(tailLimit, st.size - start) : Math.min(maxChunk, st.size - start);
       if (len > 0) {
         const fd = fs.openSync(meta.logFile, 'r');
         try {
@@ -1383,7 +1580,7 @@ export class ColabComputeDriver {
           const bytesRead = fs.readSync(fd, buf, 0, len, start);
           content = buf.subarray(0, bytesRead).toString('utf8');
           nextOffset = start + bytesRead;
-          truncated = nextOffset < st.size;
+          truncated = tailLimit > 0 ? false : nextOffset < st.size;
         } finally {
           fs.closeSync(fd);
         }
@@ -1393,7 +1590,7 @@ export class ColabComputeDriver {
     }
 
     const { logFile: _lf, workspaceRoot: _wr, remoteSubdir: _rs, pullPaths: _pp, keepSession: _ks, ...job } = meta;
-    return { job, offset: safeOffset, nextOffset, content, truncated };
+    return { job, offset: actualOffset, nextOffset, content, truncated };
   }
 
   async startJob(input: RunComputeJobInput): Promise<ComputeJobRecord> {
@@ -1440,6 +1637,7 @@ export class ColabComputeDriver {
       keepSession,
     };
     this.writeJobMeta(meta);
+    this.activeJobIds.add(jobId);
 
     // Launch full Colab provisioning + execution + auto-pull + guaranteed auto-stop in background
     void this.executeJobLifecycle(bin, meta, input).catch(() => {});
@@ -1472,11 +1670,23 @@ export class ColabComputeDriver {
         `[Colab] 正在申请云端实例（规格：${acc}${highMem ? ' · 大内存' : ''}，会话：${sessionName}）...\n`,
       );
       const newArgs = buildColabNewArgs(sessionName, acc, highMem);
-      const newRes = await this.runColabSync(bin, newArgs, 90_000);
+      // Bound google-colab-cli's internal 502/503/504 backoff so it finishes and surfaces Google's
+      // real HTTP error well inside our 130s guard (defaults are 3 retries × 10/20/40s backoff,
+      // which previously got killed mid-retry at 90s and hid the true 503 reason!).
+      const assignEnv: Record<string, string> = {
+        COLAB_CLI_ASSIGN_RETRIES: process.env.COLAB_CLI_ASSIGN_RETRIES ?? '1',
+        COLAB_CLI_RETRY_BACKOFF: process.env.COLAB_CLI_RETRY_BACKOFF ?? '5',
+      };
+      const newRes = await this.runColabSync(bin, newArgs, 130_000, assignEnv);
       if (newRes.stdout.trim()) this.appendLog(meta.logFile, `${stripAnsi(newRes.stdout).trim()}\n`);
       if (newRes.exitCode !== 0) {
-        const errOut = stripAnsi(newRes.stderr || newRes.stdout).trim();
-        this.appendLog(meta.logFile, `[Colab Error] 申请云端实例失败：${errOut || `exit ${newRes.exitCode}`}\n`);
+        const formattedErr = formatColabAssignError(
+          newRes.exitCode,
+          `${newRes.stderr}\n${newRes.stdout}`,
+          acc,
+          highMem,
+        );
+        this.appendLog(meta.logFile, `[Colab Error] 申请云端实例失败：${formattedErr}\n`);
         // If `colab new` timed out, Google may still have allocated the session — stop it defensively!
         if (newRes.exitCode === 124) {
           sessionCreated = true;
@@ -1549,13 +1759,14 @@ export class ColabComputeDriver {
 
       this.appendLog(meta.logFile, `[Colab] 开始在云端执行 ${input.kind.toUpperCase()} 任务...\n`);
       let sentinelExit: number | null = null;
+      const execEnv = await buildColabEnvWithProxy(bin);
       const execExit = await new Promise<number>((resolve) => {
         const target = this.resolveSpawnTarget(bin, ['exec', '-s', sessionName, '--timeout', '0', '-f', runnerPath]);
         const child = spawn(
           target.command,
           target.args,
           {
-            env: buildColabEnv(bin),
+            env: execEnv,
             stdio: ['ignore', 'pipe', 'pipe'],
             windowsHide: true,
           },
@@ -1621,15 +1832,19 @@ export class ColabComputeDriver {
       this.activeProcs.delete(meta.id);
       if (sessionCreated && (!meta.keepSession || killedByUser)) {
         let stopRes = await this.runColabSync(bin, ['stop', '-s', sessionName], 25_000);
-        if (stopRes.exitCode !== 0) {
+        const missingFirst = stopRes.exitCode !== 0 && isColabSessionMissingOutput(`${stopRes.stderr}\n${stopRes.stdout}`);
+        if (stopRes.exitCode !== 0 && !missingFirst) {
           await new Promise((r) => setTimeout(r, 3_000));
           stopRes = await this.runColabSync(bin, ['stop', '-s', sessionName], 25_000);
         }
+        const missingFinal = stopRes.exitCode !== 0 && isColabSessionMissingOutput(`${stopRes.stderr}\n${stopRes.stdout}`);
         this.appendLog(
           meta.logFile,
           stopRes.exitCode === 0
             ? `[Colab] 已自动销毁会话 ${sessionName} 并释放云端 GPU，停止计费。\n`
-            : `[Colab Warning] 自动释放会话 ${sessionName} 两次尝试均返回异常（请在 Colab 面板点击「停止全部会话」确认）。\n`,
+            : missingFinal
+              ? `[Colab] 确认云端未生成残留会话 ${sessionName}，不会产生额外计费。\n`
+              : `[Colab Warning] 自动释放会话 ${sessionName} 两次尝试均返回异常（请在 Colab 面板点击「停止全部会话」确认）。\n`,
         );
         this.cachedStatus = null;
       } else if (sessionCreated && meta.keepSession) {
@@ -1639,6 +1854,7 @@ export class ColabComputeDriver {
         );
       }
 
+      this.activeJobIds.delete(meta.id);
       const latest = this.readJobMeta(meta.id) || meta;
       if (latest.status !== 'killed') {
         latest.status = finalExitCode === 0 ? 'completed' : 'failed';
@@ -1748,7 +1964,56 @@ export class ColabComputeDriver {
         failedFiles.push({ remotePath: raw, error: '路径越界' });
         continue;
       }
-      // If auto-pull during executeJobLifecycle already saved the file locally, report it directly!
+      // When a live session is specified, ALWAYS download fresh from Colab so we never hand back
+      // stale artifacts left on disk by an earlier run! Only fall back to an existing local file
+      // when no live session exists (i.e. executeJobLifecycle already auto-pulled and stopped the VM).
+      if (bin && targetSession) {
+        fs.mkdirSync(path.dirname(localDest), { recursive: true });
+        const tmpDest = `${localDest}.theteam-dl-${Date.now()}`;
+        let res = await this.runColabSync(
+          bin,
+          ['download', '-s', targetSession, `/content/workspace/${cleanRel}`, tmpDest],
+          120_000,
+        );
+        if (res.exitCode !== 0 || !fs.existsSync(tmpDest)) {
+          res = await this.runColabSync(
+            bin,
+            ['download', '-s', targetSession, `/content/${cleanRel}`, tmpDest],
+            120_000,
+          );
+        }
+        if (res.exitCode === 0 && fs.existsSync(tmpDest)) {
+          fs.renameSync(tmpDest, localDest);
+          pulledFiles.push({
+            remotePath: cleanRel,
+            localVirtualPath: `/workspace/${destDir.replace(/\\/g, '/')}/${cleanRel}`,
+            size: fs.statSync(localDest).size,
+          });
+          localHostPaths.push(localDest);
+          continue;
+        }
+        try {
+          if (fs.existsSync(tmpDest)) fs.unlinkSync(tmpDest);
+        } catch {
+          // ignore
+        }
+        // If session was already auto-stopped AFTER auto-pull saved the file, allow fallback cleanly
+        if (isColabSessionMissingOutput(`${res.stderr}\n${res.stdout}`) && fs.existsSync(localDest) && fs.statSync(localDest).isFile()) {
+          pulledFiles.push({
+            remotePath: cleanRel,
+            localVirtualPath: `/workspace/${destDir.replace(/\\/g, '/')}/${cleanRel}`,
+            size: fs.statSync(localDest).size,
+          });
+          localHostPaths.push(localDest);
+          continue;
+        }
+        failedFiles.push({
+          remotePath: cleanRel,
+          error: stripAnsi(res.stderr || res.stdout).trim() || `download failed (${res.exitCode})`,
+        });
+        continue;
+      }
+
       if (fs.existsSync(localDest) && fs.statSync(localDest).isFile()) {
         pulledFiles.push({
           remotePath: cleanRel,
@@ -1758,39 +2023,10 @@ export class ColabComputeDriver {
         localHostPaths.push(localDest);
         continue;
       }
-      if (!bin || !targetSession) {
-        failedFiles.push({
-          remotePath: cleanRel,
-          error: 'Colab 临时实例已在任务结束时自动释放（请在提交任务时通过 pullPaths 声明需要自动拉回的文件）',
-        });
-        continue;
-      }
-      fs.mkdirSync(path.dirname(localDest), { recursive: true });
-      let res = await this.runColabSync(
-        bin,
-        ['download', '-s', targetSession, `/content/workspace/${cleanRel}`, localDest],
-        120_000,
-      );
-      if (res.exitCode !== 0 || !fs.existsSync(localDest)) {
-        res = await this.runColabSync(
-          bin,
-          ['download', '-s', targetSession, `/content/${cleanRel}`, localDest],
-          120_000,
-        );
-      }
-      if (res.exitCode === 0 && fs.existsSync(localDest)) {
-        pulledFiles.push({
-          remotePath: cleanRel,
-          localVirtualPath: `/workspace/${destDir.replace(/\\/g, '/')}/${cleanRel}`,
-          size: fs.statSync(localDest).size,
-        });
-        localHostPaths.push(localDest);
-      } else {
-        failedFiles.push({
-          remotePath: cleanRel,
-          error: stripAnsi(res.stderr || res.stdout).trim() || `download failed (${res.exitCode})`,
-        });
-      }
+      failedFiles.push({
+        remotePath: cleanRel,
+        error: 'Colab 临时实例已在任务结束时自动释放（请在提交任务时通过 pullPaths 声明需要自动拉回的文件）',
+      });
     }
 
     return {

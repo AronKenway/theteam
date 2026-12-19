@@ -257,6 +257,7 @@ export class HarnessStore {
         kind TEXT NOT NULL,
         title TEXT NOT NULL,
         local_path TEXT NOT NULL,
+        path_key TEXT,
         mime_type TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
@@ -389,127 +390,163 @@ export class HarnessStore {
       CREATE INDEX IF NOT EXISTS idx_runs_task ON runs(task_id);
       CREATE INDEX IF NOT EXISTS idx_runs_workspace ON runs(workspace_id);
       CREATE INDEX IF NOT EXISTS idx_run_events_run_id ON run_events(run_id, id);
+      CREATE INDEX IF NOT EXISTS idx_run_events_type ON run_events(event_type);
       CREATE INDEX IF NOT EXISTS idx_artifacts_workspace ON artifacts(workspace_id, created_at);
     `);
 
-    // Safe migrations for existing databases
-    const cols = this.db.prepare('PRAGMA table_info(vps_profiles)').all() as Array<{ name: string }>;
-    if (!cols.some((c) => c.name === 'encrypted_password')) {
-      this.db.exec('ALTER TABLE vps_profiles ADD COLUMN encrypted_password TEXT');
-    }
-    const runCols = this.db.prepare('PRAGMA table_info(runs)').all() as Array<{ name: string }>;
-    if (!runCols.some((c) => c.name === 'effort')) {
-      this.db.exec('ALTER TABLE runs ADD COLUMN effort TEXT');
-    }
-    if (!runCols.some((c) => c.name === 'cached_tokens')) {
-      this.db.exec('ALTER TABLE runs ADD COLUMN cached_tokens INTEGER');
-    }
-    if (!runCols.some((c) => c.name === 'context_tokens')) {
-      this.db.exec('ALTER TABLE runs ADD COLUMN context_tokens INTEGER');
-    }
-    if (!runCols.some((c) => c.name === 'attachments_json')) {
-      this.db.exec('ALTER TABLE runs ADD COLUMN attachments_json TEXT');
-    }
+    const CURRENT_DB_SCHEMA_VERSION = 2;
+    const schemaVerRow = this.db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined;
+    const currentSchemaVersion = Number(schemaVerRow?.user_version ?? 0);
 
-    // ---- Research DAG (科研进度树) — purely additive; linear projects never touch these ----
-    const wsCols = this.db.prepare('PRAGMA table_info(workspaces)').all() as Array<{ name: string }>;
-    if (!wsCols.some((c) => c.name === 'research_enabled')) {
-      this.db.exec('ALTER TABLE workspaces ADD COLUMN research_enabled INTEGER NOT NULL DEFAULT 0');
-    }
-    if (!wsCols.some((c) => c.name === 'sort_order')) {
-      this.db.exec('ALTER TABLE workspaces ADD COLUMN sort_order INTEGER');
-    }
-    if (!wsCols.some((c) => c.name === 'extra_root_paths_json')) {
-      this.db.exec('ALTER TABLE workspaces ADD COLUMN extra_root_paths_json TEXT');
-    }
-    const taskCols = this.db.prepare('PRAGMA table_info(tasks)').all() as Array<{ name: string }>;
-    if (!taskCols.some((c) => c.name === 'node_id')) {
-      this.db.exec('ALTER TABLE tasks ADD COLUMN node_id TEXT');
-    }
-    if (!taskCols.some((c) => c.name === 'provider_context_hashes')) {
-      this.db.exec("ALTER TABLE tasks ADD COLUMN provider_context_hashes TEXT NOT NULL DEFAULT '{}'");
-    }
-    if (!taskCols.some((c) => c.name === 'deleted_at')) {
-      this.db.exec('ALTER TABLE tasks ADD COLUMN deleted_at TEXT');
-    }
-    if (!taskCols.some((c) => c.name === 'pinned')) {
-      this.db.exec('ALTER TABLE tasks ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0');
-    }
-    if (!taskCols.some((c) => c.name === 'sort_order')) {
-      this.db.exec('ALTER TABLE tasks ADD COLUMN sort_order INTEGER');
-    }
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS research_stages (
-        id TEXT PRIMARY KEY,
-        workspace_id TEXT NOT NULL,
-        title TEXT NOT NULL,
-        order_index INTEGER NOT NULL,
-        color TEXT
+    // Safe additive migrations gated by PRAGMA user_version so normal daemon restarts skip
+    // 24+ PRAGMA table_info probes and full-table artifact scans.
+    if (currentSchemaVersion < CURRENT_DB_SCHEMA_VERSION) {
+      const cols = this.db.prepare('PRAGMA table_info(vps_profiles)').all() as Array<{ name: string }>;
+      if (!cols.some((c) => c.name === 'encrypted_password')) {
+        this.db.exec('ALTER TABLE vps_profiles ADD COLUMN encrypted_password TEXT');
+      }
+      const runCols = this.db.prepare('PRAGMA table_info(runs)').all() as Array<{ name: string }>;
+      if (!runCols.some((c) => c.name === 'effort')) {
+        this.db.exec('ALTER TABLE runs ADD COLUMN effort TEXT');
+      }
+      if (!runCols.some((c) => c.name === 'cached_tokens')) {
+        this.db.exec('ALTER TABLE runs ADD COLUMN cached_tokens INTEGER');
+      }
+      if (!runCols.some((c) => c.name === 'context_tokens')) {
+        this.db.exec('ALTER TABLE runs ADD COLUMN context_tokens INTEGER');
+      }
+      if (!runCols.some((c) => c.name === 'attachments_json')) {
+        this.db.exec('ALTER TABLE runs ADD COLUMN attachments_json TEXT');
+      }
+
+      // ---- Research DAG (科研进度树) — purely additive; linear projects never touch these ----
+      const wsCols = this.db.prepare('PRAGMA table_info(workspaces)').all() as Array<{ name: string }>;
+      if (!wsCols.some((c) => c.name === 'research_enabled')) {
+        this.db.exec('ALTER TABLE workspaces ADD COLUMN research_enabled INTEGER NOT NULL DEFAULT 0');
+      }
+      if (!wsCols.some((c) => c.name === 'sort_order')) {
+        this.db.exec('ALTER TABLE workspaces ADD COLUMN sort_order INTEGER');
+      }
+      if (!wsCols.some((c) => c.name === 'extra_root_paths_json')) {
+        this.db.exec('ALTER TABLE workspaces ADD COLUMN extra_root_paths_json TEXT');
+      }
+      const taskCols = this.db.prepare('PRAGMA table_info(tasks)').all() as Array<{ name: string }>;
+      if (!taskCols.some((c) => c.name === 'node_id')) {
+        this.db.exec('ALTER TABLE tasks ADD COLUMN node_id TEXT');
+      }
+      if (!taskCols.some((c) => c.name === 'provider_context_hashes')) {
+        this.db.exec("ALTER TABLE tasks ADD COLUMN provider_context_hashes TEXT NOT NULL DEFAULT '{}'");
+      }
+      if (!taskCols.some((c) => c.name === 'deleted_at')) {
+        this.db.exec('ALTER TABLE tasks ADD COLUMN deleted_at TEXT');
+      }
+      if (!taskCols.some((c) => c.name === 'pinned')) {
+        this.db.exec('ALTER TABLE tasks ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0');
+      }
+      if (!taskCols.some((c) => c.name === 'sort_order')) {
+        this.db.exec('ALTER TABLE tasks ADD COLUMN sort_order INTEGER');
+      }
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS research_stages (
+          id TEXT PRIMARY KEY,
+          workspace_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          order_index INTEGER NOT NULL,
+          color TEXT
+        );
+        CREATE TABLE IF NOT EXISTS research_nodes (
+          id TEXT PRIMARY KEY,
+          workspace_id TEXT NOT NULL,
+          stage_id TEXT,
+          title TEXT NOT NULL,
+          summary TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'exploring'
+            CHECK (status IN ('exploring','active','verified','rejected')),
+          card_md TEXT NOT NULL DEFAULT '',
+          published_card_md TEXT NOT NULL DEFAULT '',
+          card_version INTEGER NOT NULL DEFAULT 0,
+          metrics_json TEXT NOT NULL DEFAULT '{}',
+          reject_reason TEXT NOT NULL DEFAULT '',
+          reject_evidence TEXT NOT NULL DEFAULT '',
+          reconsider_when TEXT NOT NULL DEFAULT '',
+          tombstone_confirmed INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS research_edges (
+          workspace_id TEXT NOT NULL,
+          from_id TEXT NOT NULL,
+          to_id TEXT NOT NULL,
+          PRIMARY KEY (from_id, to_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_research_nodes_ws ON research_nodes(workspace_id);
+        CREATE INDEX IF NOT EXISTS idx_research_edges_ws ON research_edges(workspace_id);
+        CREATE INDEX IF NOT EXISTS idx_tasks_node ON tasks(node_id);
+      `);
+      const researchNodeCols = this.db.prepare('PRAGMA table_info(research_nodes)').all() as Array<{ name: string }>;
+      if (!researchNodeCols.some((c) => c.name === 'summary')) {
+        this.db.exec("ALTER TABLE research_nodes ADD COLUMN summary TEXT NOT NULL DEFAULT ''");
+      }
+      const watchCols = this.db.prepare('PRAGMA table_info(compute_watches)').all() as Array<{ name: string }>;
+      if (!watchCols.some((c) => c.name === 'permission')) {
+        this.db.exec('ALTER TABLE compute_watches ADD COLUMN permission TEXT');
+      }
+      if (!watchCols.some((c) => c.name === 'compute_policy')) {
+        this.db.exec('ALTER TABLE compute_watches ADD COLUMN compute_policy TEXT');
+      }
+      if (!watchCols.some((c) => c.name === 'silent')) {
+        this.db.exec('ALTER TABLE compute_watches ADD COLUMN silent INTEGER NOT NULL DEFAULT 0');
+      }
+      const computeNodeCols = this.db.prepare('PRAGMA table_info(compute_nodes)').all() as Array<{ name: string }>;
+      if (!computeNodeCols.some((c) => c.name === 'role')) {
+        this.db.exec("ALTER TABLE compute_nodes ADD COLUMN role TEXT NOT NULL DEFAULT 'admin'");
+      }
+      if (!computeNodeCols.some((c) => c.name === 'member_user_id')) {
+        this.db.exec('ALTER TABLE compute_nodes ADD COLUMN member_user_id TEXT');
+      }
+      if (!computeNodeCols.some((c) => c.name === 'relay_host')) {
+        this.db.exec('ALTER TABLE compute_nodes ADD COLUMN relay_host TEXT');
+      }
+      if (!computeNodeCols.some((c) => c.name === 'relay_ssh_port')) {
+        this.db.exec('ALTER TABLE compute_nodes ADD COLUMN relay_ssh_port INTEGER');
+      }
+      if (!computeNodeCols.some((c) => c.name === 'encrypted_inline_relay_key')) {
+        this.db.exec('ALTER TABLE compute_nodes ADD COLUMN encrypted_inline_relay_key TEXT');
+      }
+      if (!computeNodeCols.some((c) => c.name === 'encrypted_client_relay_private_key')) {
+        this.db.exec('ALTER TABLE compute_nodes ADD COLUMN encrypted_client_relay_private_key TEXT');
+      }
+      if (!computeNodeCols.some((c) => c.name === 'client_relay_public_key')) {
+        this.db.exec('ALTER TABLE compute_nodes ADD COLUMN client_relay_public_key TEXT');
+      }
+
+      // Migrate artifacts to unique (workspace_id, path_key): backfill & prune legacy duplicates once
+      const artCols = this.db.prepare('PRAGMA table_info(artifacts)').all() as Array<{ name: string }>;
+      if (!artCols.some((c) => c.name === 'path_key')) {
+        this.db.exec('ALTER TABLE artifacts ADD COLUMN path_key TEXT');
+      }
+      const existingArts = this.db
+        .prepare('SELECT id, workspace_id, local_path, path_key FROM artifacts ORDER BY created_at DESC')
+        .all() as Array<{ id: string; workspace_id: string; local_path: string; path_key: string | null }>;
+      const seenArtKeys = new Set<string>();
+      const updateKeyStmt = this.db.prepare('UPDATE artifacts SET path_key = ? WHERE id = ?');
+      const deleteDupStmt = this.db.prepare('DELETE FROM artifacts WHERE id = ?');
+      for (const row of existingArts) {
+        const key = normalizeArtifactPathKey(row.local_path);
+        const composite = `${row.workspace_id}::${key}`;
+        if (seenArtKeys.has(composite)) {
+          deleteDupStmt.run(row.id);
+        } else {
+          seenArtKeys.add(composite);
+          if (row.path_key !== key) {
+            updateKeyStmt.run(key, row.id);
+          }
+        }
+      }
+      this.db.exec(
+        'CREATE UNIQUE INDEX IF NOT EXISTS idx_artifacts_ws_path_key ON artifacts(workspace_id, path_key)',
       );
-      CREATE TABLE IF NOT EXISTS research_nodes (
-        id TEXT PRIMARY KEY,
-        workspace_id TEXT NOT NULL,
-        stage_id TEXT,
-        title TEXT NOT NULL,
-        summary TEXT NOT NULL DEFAULT '',
-        status TEXT NOT NULL DEFAULT 'exploring'
-          CHECK (status IN ('exploring','active','verified','rejected')),
-        card_md TEXT NOT NULL DEFAULT '',
-        published_card_md TEXT NOT NULL DEFAULT '',
-        card_version INTEGER NOT NULL DEFAULT 0,
-        metrics_json TEXT NOT NULL DEFAULT '{}',
-        reject_reason TEXT NOT NULL DEFAULT '',
-        reject_evidence TEXT NOT NULL DEFAULT '',
-        reconsider_when TEXT NOT NULL DEFAULT '',
-        tombstone_confirmed INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS research_edges (
-        workspace_id TEXT NOT NULL,
-        from_id TEXT NOT NULL,
-        to_id TEXT NOT NULL,
-        PRIMARY KEY (from_id, to_id)
-      );
-      CREATE INDEX IF NOT EXISTS idx_research_nodes_ws ON research_nodes(workspace_id);
-      CREATE INDEX IF NOT EXISTS idx_research_edges_ws ON research_edges(workspace_id);
-      CREATE INDEX IF NOT EXISTS idx_tasks_node ON tasks(node_id);
-    `);
-    const researchNodeCols = this.db.prepare('PRAGMA table_info(research_nodes)').all() as Array<{ name: string }>;
-    if (!researchNodeCols.some((c) => c.name === 'summary')) {
-      this.db.exec("ALTER TABLE research_nodes ADD COLUMN summary TEXT NOT NULL DEFAULT ''");
-    }
-    const watchCols = this.db.prepare('PRAGMA table_info(compute_watches)').all() as Array<{ name: string }>;
-    if (!watchCols.some((c) => c.name === 'permission')) {
-      this.db.exec('ALTER TABLE compute_watches ADD COLUMN permission TEXT');
-    }
-    if (!watchCols.some((c) => c.name === 'compute_policy')) {
-      this.db.exec('ALTER TABLE compute_watches ADD COLUMN compute_policy TEXT');
-    }
-    if (!watchCols.some((c) => c.name === 'silent')) {
-      this.db.exec('ALTER TABLE compute_watches ADD COLUMN silent INTEGER NOT NULL DEFAULT 0');
-    }
-    const computeNodeCols = this.db.prepare('PRAGMA table_info(compute_nodes)').all() as Array<{ name: string }>;
-    if (!computeNodeCols.some((c) => c.name === 'role')) {
-      this.db.exec("ALTER TABLE compute_nodes ADD COLUMN role TEXT NOT NULL DEFAULT 'admin'");
-    }
-    if (!computeNodeCols.some((c) => c.name === 'member_user_id')) {
-      this.db.exec('ALTER TABLE compute_nodes ADD COLUMN member_user_id TEXT');
-    }
-    if (!computeNodeCols.some((c) => c.name === 'relay_host')) {
-      this.db.exec('ALTER TABLE compute_nodes ADD COLUMN relay_host TEXT');
-    }
-    if (!computeNodeCols.some((c) => c.name === 'relay_ssh_port')) {
-      this.db.exec('ALTER TABLE compute_nodes ADD COLUMN relay_ssh_port INTEGER');
-    }
-    if (!computeNodeCols.some((c) => c.name === 'encrypted_inline_relay_key')) {
-      this.db.exec('ALTER TABLE compute_nodes ADD COLUMN encrypted_inline_relay_key TEXT');
-    }
-    if (!computeNodeCols.some((c) => c.name === 'encrypted_client_relay_private_key')) {
-      this.db.exec('ALTER TABLE compute_nodes ADD COLUMN encrypted_client_relay_private_key TEXT');
-    }
-    if (!computeNodeCols.some((c) => c.name === 'client_relay_public_key')) {
-      this.db.exec('ALTER TABLE compute_nodes ADD COLUMN client_relay_public_key TEXT');
+      this.db.exec(`PRAGMA user_version = ${CURRENT_DB_SCHEMA_VERSION}`);
     }
     this.pruneLegacyStreamingDeltaEvents();
   }
@@ -2163,10 +2200,24 @@ export class HarnessStore {
     for (const task of tasks) {
       const nextTaskDir = path.join(newDir, 'tasks', task.id);
       fs.mkdirSync(nextTaskDir, { recursive: true });
+      const oldTaskDir = path.dirname(task.specPath);
+      if (fs.existsSync(oldTaskDir) && path.resolve(oldTaskDir) !== path.resolve(nextTaskDir)) {
+        for (const file of fs.readdirSync(oldTaskDir)) {
+          const src = path.join(oldTaskDir, file);
+          const dst = path.join(nextTaskDir, file);
+          try {
+            if (fs.statSync(src).isFile()) {
+              fs.copyFileSync(src, dst);
+            }
+          } catch {
+            // ignore individual copy errors
+          }
+        }
+      }
       const nextSpec = path.join(nextTaskDir, 'spec.md');
       const nextHandoff = path.join(nextTaskDir, 'handoff.md');
-      if (fs.existsSync(task.specPath)) fs.copyFileSync(task.specPath, nextSpec);
-      if (fs.existsSync(task.handoffPath)) fs.copyFileSync(task.handoffPath, nextHandoff);
+      if (fs.existsSync(task.specPath) && !fs.existsSync(nextSpec)) fs.copyFileSync(task.specPath, nextSpec);
+      if (fs.existsSync(task.handoffPath) && !fs.existsSync(nextHandoff)) fs.copyFileSync(task.handoffPath, nextHandoff);
       this.db
         .prepare('UPDATE tasks SET spec_path = ?, memory_path = ?, handoff_path = ? WHERE id = ?')
         .run(nextSpec, newMem, nextHandoff, task.id);
@@ -2183,6 +2234,9 @@ export class HarnessStore {
     this.db.prepare('DELETE FROM run_events WHERE run_id IN (SELECT id FROM runs WHERE workspace_id = ?)').run(workspaceId);
     this.db.prepare('DELETE FROM runs WHERE workspace_id = ?').run(workspaceId);
     this.db.prepare('DELETE FROM artifacts WHERE workspace_id = ?').run(workspaceId);
+    this.db.prepare('DELETE FROM compute_watches WHERE workspace_id = ?').run(workspaceId);
+    this.db.prepare('DELETE FROM goal_sessions WHERE workspace_id = ?').run(workspaceId);
+    this.db.prepare('DELETE FROM side_ask_notes WHERE workspace_id = ?').run(workspaceId);
     this.db.prepare('DELETE FROM tasks WHERE workspace_id = ?').run(workspaceId);
     this.db.prepare('DELETE FROM research_edges WHERE workspace_id = ?').run(workspaceId);
     this.db.prepare('DELETE FROM research_nodes WHERE workspace_id = ?').run(workspaceId);
@@ -2913,6 +2967,15 @@ export class HarnessStore {
     this.db
       .prepare('UPDATE runs SET workspace_id = ? WHERE task_id = ?')
       .run(targetWorkspaceId, taskId);
+    this.db
+      .prepare('UPDATE compute_watches SET workspace_id = ? WHERE task_id = ?')
+      .run(targetWorkspaceId, taskId);
+    this.db
+      .prepare('UPDATE goal_sessions SET workspace_id = ? WHERE task_id = ?')
+      .run(targetWorkspaceId, taskId);
+    this.db
+      .prepare('UPDATE side_ask_notes SET workspace_id = ? WHERE task_id = ?')
+      .run(targetWorkspaceId, taskId);
 
     return this.getTask(taskId);
   }
@@ -2949,6 +3012,9 @@ export class HarnessStore {
     const task = this.getTask(taskId);
     this.db.prepare('DELETE FROM run_events WHERE run_id IN (SELECT id FROM runs WHERE task_id = ?)').run(taskId);
     this.db.prepare('DELETE FROM runs WHERE task_id = ?').run(taskId);
+    this.db.prepare('DELETE FROM compute_watches WHERE task_id = ?').run(taskId);
+    this.db.prepare('DELETE FROM goal_sessions WHERE task_id = ?').run(taskId);
+    this.db.prepare('DELETE FROM side_ask_notes WHERE task_id = ?').run(taskId);
     this.db.prepare('DELETE FROM tasks WHERE id = ?').run(taskId);
     if (task?.specPath) {
       try {
@@ -3768,20 +3834,11 @@ export class HarnessStore {
 
   saveArtifact(item: ArtifactItem): ArtifactItem {
     const targetKey = normalizeArtifactPathKey(item.localPath);
-    const existingRows = this.db
-      .prepare('SELECT id, local_path FROM artifacts WHERE workspace_id = ? ORDER BY created_at DESC')
-      .all(item.workspaceId) as Array<{ id: string; local_path: string }>;
+    const existing = this.db
+      .prepare('SELECT id FROM artifacts WHERE workspace_id = ? AND path_key = ? LIMIT 1')
+      .get(item.workspaceId, targetKey) as { id: string } | undefined;
 
-    const matchingIds = existingRows
-      .filter((r) => normalizeArtifactPathKey(r.local_path) === targetKey)
-      .map((r) => r.id);
-
-    const canonicalId = matchingIds[0] ?? item.id;
-    const staleIds = matchingIds.slice(1);
-    for (const staleId of staleIds) {
-      this.db.prepare('DELETE FROM artifacts WHERE id = ?').run(staleId);
-    }
-
+    const canonicalId = existing?.id ?? item.id;
     const saved: ArtifactItem = {
       ...item,
       id: canonicalId,
@@ -3790,8 +3847,8 @@ export class HarnessStore {
 
     this.db
       .prepare(
-        `INSERT OR REPLACE INTO artifacts (id, run_id, workspace_id, kind, title, local_path, mime_type, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT OR REPLACE INTO artifacts (id, run_id, workspace_id, kind, title, local_path, path_key, mime_type, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         saved.id,
@@ -3800,6 +3857,7 @@ export class HarnessStore {
         saved.kind,
         saved.title,
         saved.localPath,
+        targetKey,
         saved.mimeType,
         saved.createdAt,
       );
@@ -3811,31 +3869,7 @@ export class HarnessStore {
     const rows = this.db
       .prepare('SELECT * FROM artifacts WHERE workspace_id = ? ORDER BY created_at DESC')
       .all(workspaceId) as Record<string, unknown>[];
-
-    const seen = new Set<string>();
-    const deduped: ArtifactItem[] = [];
-    const staleIds: string[] = [];
-
-    for (const row of rows) {
-      const art = rowToArtifact(row);
-      const key = normalizeArtifactPathKey(art.localPath);
-      if (seen.has(key)) {
-        staleIds.push(art.id);
-        continue;
-      }
-      seen.add(key);
-      deduped.push(art);
-    }
-
-    // Lazily prune legacy duplicate rows so historical duplicates disappear automatically
-    if (staleIds.length > 0) {
-      const del = this.db.prepare('DELETE FROM artifacts WHERE id = ?');
-      for (const staleId of staleIds) {
-        del.run(staleId);
-      }
-    }
-
-    return deduped;
+    return rows.map(rowToArtifact);
   }
 
   // ---- Daily Work Digests (今日工作总结) ----

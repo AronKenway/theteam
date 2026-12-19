@@ -1798,12 +1798,12 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
       }
       if (method === 'POST' && pathname === '/api/compute/colab/login/start') {
         const result = await computeManager.colab.startLogin();
-        return sendJson(res, result.ok ? 200 : 500, { result });
+        return sendJson(res, result.ok ? 200 : 500, result.ok ? { result } : { result, error: result.message });
       }
       if (method === 'POST' && pathname === '/api/compute/colab/login/submit') {
         const body = await readJsonBody<{ loginId?: string; code?: string }>(req);
         const result = await computeManager.colab.submitLoginCode(String(body.loginId ?? ''), String(body.code ?? ''));
-        return sendJson(res, result.ok ? 200 : 400, { result });
+        return sendJson(res, result.ok ? 200 : 400, result.ok ? { result } : { result, error: result.message });
       }
       if (method === 'POST' && pathname === '/api/compute/colab/login/cancel') {
         computeManager.colab.cancelLogin();
@@ -1820,7 +1820,7 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
           session: b.session,
           all: b.all ?? !b.session,
         });
-        return sendJson(res, result.ok ? 200 : 500, { result });
+        return sendJson(res, result.ok ? 200 : 500, result.ok ? { result } : { result, error: result.message });
       }
       if (method === 'GET' && pathname === '/api/compute/local-prefs') {
         return sendJson(res, 200, { prefs: orchestrator.store.getLocalComputePreferences() });

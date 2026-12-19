@@ -1000,6 +1000,7 @@ def run_daemon(tmp_dir: str) -> int:
                 while True:
                     batch: list[tuple[int, str]] = []
                     send_eof = False
+                    send_hb = False
                     rc_snapshot = 0
                     stderr_snapshot: list[str] = []
 
@@ -1023,9 +1024,12 @@ def run_daemon(tmp_dir: str) -> int:
                             if shutdown_requested or my_gen != attach_gen:
                                 break
                             if cursor == base_seq + len(lines) and not done:
-                                # Send lightweight keepalive frame to prevent idle NAT drops
-                                conn.sendall(b'{"__theteam_hb__":true}\n')
-                                continue
+                                # Flag lightweight keepalive frame; send OUTSIDE lock so slow sockets never block stdout reader
+                                send_hb = True
+
+                    if send_hb:
+                        conn.sendall(b'{"__theteam_hb__":true}\n')
+                        continue
 
                     for seq_num, text in batch:
                         frame = json.dumps({"__theteam_seq__": seq_num, "line": text}, ensure_ascii=False) + "\n"

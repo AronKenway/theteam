@@ -272,8 +272,6 @@ export interface RunRequest {
   connectorPrompt?: string;
   /** Compact zero-bloat hint describing on-demand FTS5 context_search & project_memory_search tools. */
   contextMemoryPrompt?: string;
-  /** Local mid-turn interactive question HTTP bridge instructions for Gemini/Codex runs. */
-  questionBridgePrompt?: string;
   /** Optional invisible runtime instructions injected into the model prompt without appearing in chat bubbles. */
   hiddenContext?: string;
   /**
@@ -623,6 +621,8 @@ export interface ColabSessionInfo {
 
 export interface ColabStatusSnapshot {
   cliInstalled: boolean;
+  /** True when the colab binary exists on disk but its Python runtime/venv is broken (e.g. ModuleNotFoundError). */
+  cliBroken?: boolean;
   cliVersion?: string | null;
   cliPath?: string | null;
   authenticated: boolean;

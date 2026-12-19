@@ -737,6 +737,7 @@ export class ComputeManager {
   private readonly store: HarnessStore;
   private readonly tunnels = new Map<string, ActiveForwardTunnel>();
   private readonly tunnelOpenLocks = new Map<string, Promise<ActiveForwardTunnel>>();
+  private readonly directRouteCache = new Map<string, { route: 'direct' | 'vps-relay'; checkedAt: number }>();
   private readonly metricsCache = new Map<string, { ts: number; metrics: ComputeNodeMetrics }>();
   private readonly localJobProcs = new Map<string, ChildProcess>();
   private readonly localManagedActiveJobs = new Set<string>();
@@ -1503,7 +1504,11 @@ export class ComputeManager {
     return record;
   }
 
-  private getLocalJobLogsSync(jobId: string, offset = 0): ComputeJobLogsResult {
+  private getLocalJobLogsSync(
+    jobId: string,
+    offset = 0,
+    opts?: { tailBytes?: number },
+  ): ComputeJobLogsResult {
     const job = this.readLocalJobMeta(jobId);
     if (!job) throw new Error(`未找到本机作业 #${jobId}`);
     const logPath = path.join(this.getLocalJobDir(jobId), 'output.log');
@@ -1514,6 +1519,40 @@ export class ComputeManager {
     }
     const stat = fs.statSync(logPath);
     const total = stat.size;
+    const tailLimit =
+      opts?.tailBytes && opts.tailBytes > 0
+        ? Math.min(256 * 1024, Math.max(1024, Math.floor(opts.tailBytes)))
+        : 0;
+    if (tailLimit > 0) {
+      const start = Math.max(0, total - tailLimit);
+      const readLen = total - start;
+      if (readLen <= 0) {
+        return { job, offset: start, nextOffset: total, content: '', truncated: false };
+      }
+      const buf = Buffer.allocUnsafe(readLen);
+      const fd = fs.openSync(logPath, 'r');
+      try {
+        fs.readSync(fd, buf, 0, readLen, start);
+      } finally {
+        fs.closeSync(fd);
+      }
+      let slice = buf;
+      let actualStart = start;
+      if (start > 0) {
+        const firstNl = buf.indexOf(0x0a);
+        if (firstNl >= 0 && firstNl < Math.floor(buf.length / 2)) {
+          actualStart = start + firstNl + 1;
+          slice = buf.subarray(firstNl + 1);
+        }
+      }
+      return {
+        job,
+        offset: actualStart,
+        nextOffset: actualStart + slice.length,
+        content: decodeMixedBuffer(slice),
+        truncated: false,
+      };
+    }
     if (safeOffset >= total) {
       return { job, offset: safeOffset, nextOffset: total, content: '', truncated: false };
     }
@@ -1641,6 +1680,7 @@ export class ComputeManager {
   }
 
   closeNodeTunnel(nodeId: string): void {
+    this.directRouteCache.delete(nodeId);
     const existing = this.tunnels.get(nodeId);
     if (!existing) return;
     existing.closed = true;
@@ -2291,39 +2331,94 @@ export class ComputeManager {
     const secrets = this.store.getComputeNodeSecrets(nodeId);
     if (!secrets?.authToken) throw new Error('节点认证 Token 缺失');
 
-    // 1. Optional direct path first (fast 1.2s probe for LAN / Tailscale / public IP)
+    // 1. Optional direct path first.
+    // For dual-mode (`vps-relay` + `directHost`) nodes, probe idempotent `GET /health` with a
+    // short 1.2s timeout and cache the result (120s positive / 60s negative) so:
+    //  a) off-campus callers never waste 1.5s per request retrying an unreachable LAN IP, AND
+    //  b) non-idempotent POSTs (like /jobs/run or /nas/transfers/start) are NEVER blindly replayed
+    //     over the VPS relay after a mid-flight direct timeout.
     const localDeviceId = this.getOrCreateLocalDeviceId();
+    const isDirectConnectRefusal = (err: unknown): boolean => {
+      const code = (err as NodeJS.ErrnoException)?.code ?? '';
+      if (/^(ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|ENOTFOUND)$/i.test(code)) return true;
+      const msg = err instanceof Error ? err.message : String(err);
+      return /ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|ENOTFOUND/i.test(msg);
+    };
+
     if (node.directHost) {
-      const t0 = Date.now();
-      try {
-        const res = await httpJsonRequest<T & { error?: string }>({
-          host: node.directHost,
-          port: node.agentPort,
-          method,
-          urlPath,
-          token: secrets.authToken,
-          deviceId: localDeviceId,
-          body,
-          timeoutMs: node.connectionMode === 'direct' ? timeoutMs : Math.min(1500, timeoutMs),
-        });
-        if (res.status >= 200 && res.status < 300) {
-          return { route: 'direct', latencyMs: Date.now() - t0, data: res.data };
+      let useDirect = node.connectionMode === 'direct';
+      if (!useDirect && node.connectionMode === 'vps-relay') {
+        const cached = this.directRouteCache.get(nodeId);
+        const now = Date.now();
+        if (cached) {
+          const ttl = cached.route === 'direct' ? 120_000 : 60_000;
+          if (now - cached.checkedAt < ttl) {
+            useDirect = cached.route === 'direct';
+          }
         }
-        if (res.status === 401) {
-          const detail =
-            res.data?.error && res.data.error !== 'Invalid token' && res.data.error !== 'Unauthorized'
-              ? `${res.data.error}（HTTP 401）`
-              : '算力机认证 Token 不匹配（HTTP 401）';
-          throw new Error(detail);
+        if (!cached || Date.now() - cached.checkedAt >= (cached.route === 'direct' ? 120_000 : 60_000)) {
+          try {
+            const probe = await httpJsonRequest<{ ok?: boolean }>({
+              host: node.directHost,
+              port: node.agentPort,
+              method: 'GET',
+              urlPath: '/health',
+              token: secrets.authToken,
+              deviceId: localDeviceId,
+              timeoutMs: 1200,
+            });
+            useDirect = probe.status >= 200 && probe.status < 300;
+          } catch {
+            useDirect = false;
+          }
+          this.directRouteCache.set(nodeId, {
+            route: useDirect ? 'direct' : 'vps-relay',
+            checkedAt: Date.now(),
+          });
         }
-        if (node.connectionMode === 'direct') {
-          throw new Error(res.data?.error || `算力机返回 HTTP ${res.status}`);
+      }
+
+      if (useDirect) {
+        const t0 = Date.now();
+        try {
+          const res = await httpJsonRequest<T & { error?: string }>({
+            host: node.directHost,
+            port: node.agentPort,
+            method,
+            urlPath,
+            token: secrets.authToken,
+            deviceId: localDeviceId,
+            body,
+            timeoutMs,
+          });
+          if (res.status >= 200 && res.status < 300) {
+            return { route: 'direct', latencyMs: Date.now() - t0, data: res.data };
+          }
+          if (res.status === 401) {
+            const detail =
+              res.data?.error && res.data.error !== 'Invalid token' && res.data.error !== 'Unauthorized'
+                ? `${res.data.error}（HTTP 401）`
+                : '算力机认证 Token 不匹配（HTTP 401）';
+            throw new Error(detail);
+          }
+          // Non-2xx application error from a live direct agent: do NOT replay non-idempotent POST on relay!
+          if (node.connectionMode === 'direct' || method !== 'GET' || (res.status >= 400 && res.status < 500)) {
+            throw new Error(res.data?.error || `算力机返回 HTTP ${res.status}`);
+          }
+          this.directRouteCache.set(nodeId, { route: 'vps-relay', checkedAt: Date.now() });
+        } catch (err) {
+          if (node.connectionMode === 'direct') {
+            throw err;
+          }
+          if (err instanceof Error && /HTTP 401|认证 Token|算力机返回 HTTP 4\d\d/.test(err.message)) {
+            throw err;
+          }
+          this.directRouteCache.set(nodeId, { route: 'vps-relay', checkedAt: Date.now() });
+          // Only fall back to VPS relay if the request is idempotent GET OR direct connect was refused before sending
+          if (method !== 'GET' && !isDirectConnectRefusal(err)) {
+            throw err;
+          }
         }
-      } catch (err) {
-        if (node.connectionMode === 'direct') {
-          throw err;
-        }
-        // Fallback smoothly to VPS encrypted relay!
       }
     }
 
@@ -2913,21 +3008,34 @@ export class ComputeManager {
     return { ...res.data.job, nodeId };
   }
 
-  async getNodeJobLogs(nodeId: string, jobId: string, offset = 0): Promise<ComputeJobLogsResult> {
+  async getNodeJobLogs(
+    nodeId: string,
+    jobId: string,
+    offset = 0,
+    opts?: { tailBytes?: number },
+  ): Promise<ComputeJobLogsResult> {
     if (nodeId === 'local') {
-      return this.getLocalJobLogsSync(jobId, offset);
+      return this.getLocalJobLogsSync(jobId, offset, opts);
     }
     if (nodeId === COLAB_COMPUTE_NODE_ID) {
-      return this.colab.getJobLogs(jobId, offset);
+      return this.colab.getJobLogs(jobId, offset, opts);
     }
     const safeOffset = Math.max(0, Math.floor(offset));
+    const tailLimit =
+      opts?.tailBytes && opts.tailBytes > 0
+        ? Math.min(256 * 1024, Math.max(1024, Math.floor(opts.tailBytes)))
+        : 0;
+    const qs =
+      tailLimit > 0
+        ? `offset=0&tail=1&limit=${tailLimit}`
+        : `offset=${safeOffset}`;
     const res = await this.callNode<{
       job: Omit<ComputeJobRecord, 'nodeId'>;
       offset: number;
       nextOffset: number;
       content: string;
       truncated?: boolean;
-    }>(nodeId, 'GET', `/jobs/${encodeURIComponent(jobId)}/logs?offset=${safeOffset}`, undefined, 8_000);
+    }>(nodeId, 'GET', `/jobs/${encodeURIComponent(jobId)}/logs?${qs}`, undefined, 8_000);
     return {
       job: { ...res.data.job, nodeId },
       offset: res.data.offset,
@@ -3145,7 +3253,7 @@ export class ComputeManager {
         `restarter = base64.b64decode("${restarterB64}").decode("utf-8")`,
         'kw = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "close_fds": True}',
         'kw.update({"creationflags": 0x08000000 | 0x00000200} if os.name == "nt" else {"start_new_session": True})',
-        `subprocess.Popen([sys.executable, "-c", restarter, str(os.getppid()), str(agent_py), "${bindHost}", "${node.agentPort}", str(work_root), str(token_file), str(staging)], **kw)`,
+        `subprocess.Popen([sys.executable, "-c", restarter, os.environ.get("THETEAM_AGENT_PID") or str(os.getppid()), str(agent_py), "${bindHost}", "${node.agentPort}", str(work_root), str(token_file), str(staging)], **kw)`,
         'print("UPGRADE_TRIGGERED_OK")',
       ].join('\n');
 

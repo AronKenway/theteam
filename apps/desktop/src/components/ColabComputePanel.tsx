@@ -41,6 +41,7 @@ const ACCELERATOR_OPTIONS: Array<{ id: ColabAccelerator; label: string; hint: st
   { id: 'CPU', label: 'CPU', hint: '轻量脚本' },
   { id: 'T4', label: 'T4', hint: '15G 显存' },
   { id: 'L4', label: 'L4', hint: '24G · 推荐' },
+  { id: 'G4', label: 'G4', hint: 'Blackwell' },
   { id: 'A100', label: 'A100', hint: '40G · 重度' },
   { id: 'H100', label: 'H100', hint: '80G · 旗舰' },
   { id: 'V5E1', label: 'TPU v5e', hint: 'JAX / 矩阵' },
@@ -478,6 +479,10 @@ export const ColabComputePanel: React.FC<ColabComputePanelProps> = ({
                   ? ` · ${status.usage.balanceUnits.toFixed(2)} CCU`
                   : ''}
               </span>
+            ) : status?.cliBroken ? (
+              <span className="rounded-full bg-rose-500/18 px-2 py-0.5 text-[11px] font-medium text-rose-300">
+                CLI 环境损坏
+              </span>
             ) : status?.cliInstalled ? (
               <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-300">
                 待登录 Google 账号
@@ -543,13 +548,20 @@ export const ColabComputePanel: React.FC<ColabComputePanelProps> = ({
 
       {notice && (
         <div
-          className={`rounded-xl border px-3 py-2 text-xs ${
+          className={`rounded-xl border px-3 py-2 text-xs whitespace-pre-wrap ${
             notice.ok
               ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
               : 'border-rose-500/35 bg-rose-500/12 text-rose-300'
           }`}
         >
           {notice.text}
+        </div>
+      )}
+
+      {!notice && status?.error && !status.authenticated && (
+        <div className="flex items-start gap-2 rounded-xl border border-rose-500/35 bg-rose-500/12 px-3 py-2 text-xs text-rose-300 whitespace-pre-wrap">
+          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <span>{status.error}</span>
         </div>
       )}
 
@@ -574,7 +586,11 @@ export const ColabComputePanel: React.FC<ColabComputePanelProps> = ({
               <div>
                 <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
                   <span>1. Google 官方 Colab CLI</span>
-                  {status?.cliInstalled ? (
+                  {status?.cliBroken ? (
+                    <span className="rounded-full bg-rose-500/18 px-2 py-0.5 text-[10px] text-rose-300">
+                      运行环境损坏（需修复重装）
+                    </span>
+                  ) : status?.cliInstalled ? (
                     <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] text-emerald-400">
                       已安装 {status.cliVersion ? `v${status.cliVersion}` : ''}
                     </span>
@@ -592,10 +608,22 @@ export const ColabComputePanel: React.FC<ColabComputePanelProps> = ({
                 type="button"
                 disabled={installingCli}
                 onClick={() => void handleInstallCli()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-50 ${
+                  status?.cliBroken
+                    ? 'border border-rose-500/50 bg-rose-500/20 text-rose-200 hover:bg-rose-500/30'
+                    : 'border border-[var(--border-strong)] bg-[var(--bg-canvas)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
+                }`}
               >
                 {installingCli ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
-                <span>{installingCli ? '正在安装...' : status?.cliInstalled ? '升级 CLI' : '一键安装 Colab CLI'}</span>
+                <span>
+                  {installingCli
+                    ? '正在安装...'
+                    : status?.cliBroken
+                      ? '修复重装 CLI'
+                      : status?.cliInstalled
+                        ? '升级 CLI'
+                        : '一键安装 Colab CLI'}
+                </span>
               </button>
             </div>
             {installProgress?.state === 'running' && (
@@ -647,7 +675,7 @@ export const ColabComputePanel: React.FC<ColabComputePanelProps> = ({
                       <span>退出登录</span>
                     </button>
                   </div>
-                ) : !loginSession ? (
+                ) : !loginSession && !status.cliBroken ? (
                   <button
                     type="button"
                     disabled={startingLogin}
@@ -695,14 +723,16 @@ export const ColabComputePanel: React.FC<ColabComputePanelProps> = ({
                   {status.sessions.length > 0 && (
                     <div className="space-y-1.5">
                       <div className="text-[11px] font-medium text-[var(--text-secondary)]">正在运行的云端 VM</div>
-                      {status.sessions.map((s) => (
+                      {status.sessions.map((s) => {
+                        const stopTarget = s.name === '?' ? s.endpoint : s.name;
+                        return (
                         <div
-                          key={s.name}
+                          key={`${s.name}-${s.endpoint}`}
                           className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/8 px-3 py-2 text-xs"
                         >
                           <div className="min-w-0">
                             <div className="flex items-center gap-2">
-                              <span className="font-mono font-semibold text-[var(--text-primary)]">{s.name}</span>
+                              <span className="font-mono font-semibold text-[var(--text-primary)]">{s.name === '?' ? s.endpoint : s.name}</span>
                               <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
                                 {s.hardware}{s.shape ? ` · ${s.shape}` : ''}
                               </span>
@@ -713,11 +743,11 @@ export const ColabComputePanel: React.FC<ColabComputePanelProps> = ({
                           </div>
                           <button
                             type="button"
-                            disabled={stoppingSession === s.name}
-                            onClick={() => void handleStopSessions(s.name)}
+                            disabled={stoppingSession === stopTarget}
+                            onClick={() => void handleStopSessions(stopTarget)}
                             className="inline-flex shrink-0 items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/12 px-2 py-1 text-[11px] text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
                           >
-                            {stoppingSession === s.name ? (
+                            {stoppingSession === stopTarget ? (
                               <Loader2 className="h-3 w-3 animate-spin" />
                             ) : (
                               <Square className="h-3 w-3" />
@@ -725,7 +755,8 @@ export const ColabComputePanel: React.FC<ColabComputePanelProps> = ({
                             <span>销毁</span>
                           </button>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </>
@@ -783,6 +814,10 @@ export const ColabComputePanel: React.FC<ColabComputePanelProps> = ({
                     </button>
                   </div>
                 </form>
+              ) : status.cliBroken ? (
+                <div className="text-xs text-rose-300">
+                  请先点击上方第 1 步的「修复重装 CLI」恢复运行环境；你的登录令牌仍保存在系统凭据库中，修复完成后点「刷新余额与会话」即可恢复连接。
+                </div>
               ) : (
                 <div className="text-xs text-[var(--text-muted)]">
                   点击右上角「登录我的 Google 账号」，通过 Google 官方 OAuth2 授权页面绑定你的个人 Colab 会员额度。
@@ -809,7 +844,7 @@ export const ColabComputePanel: React.FC<ColabComputePanelProps> = ({
 
             <div>
               <div className="mb-1.5 text-[11px] text-[var(--text-muted)]">默认云端加速卡（AI 或试跑时也可按次覆盖）：</div>
-              <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4 lg:grid-cols-7">
+              <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4 lg:grid-cols-8">
                 {ACCELERATOR_OPTIONS.map((opt) => {
                   const active = prefs.defaultAccelerator === opt.id;
                   return (

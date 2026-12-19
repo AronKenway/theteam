@@ -8,6 +8,9 @@ import {
   buildColabNewArgs,
   buildColabRemoteRunnerScript,
   extractColabOAuthUrl,
+  formatColabAssignError,
+  isColabCliBrokenOutput,
+  isColabSessionMissingOutput,
   parseColabSessionsOutput,
   parseColabUsageOutput,
   stripAnsi,
@@ -493,6 +496,163 @@ describe('Colab orphan-session reconciliation & run_events delta pruning', () =>
     } finally {
       store2.close();
       fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Colab error diagnosis, broken-venv detection & upgrade safety guard', () => {
+  it('classifies broken CLI venv, missing session, and HTTP 503/412/400/timeout assign errors', () => {
+    expect(isColabCliBrokenOutput("ModuleNotFoundError: No module named 'colab_cli'")).toBe(true);
+    expect(
+      isColabCliBrokenOutput(
+        'OSError: Could not find a suitable TLS CA certificate bundle, invalid path: ...\\certifi\\cacert.pem',
+      ),
+    ).toBe(true);
+    expect(isColabCliBrokenOutput('Current balance: 100.00 compute units')).toBe(false);
+
+    expect(isColabSessionMissingOutput("[colab] Session 'tt-r-b2fa94' not found.")).toBe(true);
+    expect(isColabSessionMissingOutput('Stopped session')).toBe(false);
+
+    const err503 = formatColabAssignError(
+      1,
+      '[colab] Backend returned HTTP 503 while allocating L4. Service Unavailable',
+      'L4',
+      false,
+    );
+    expect(err503).toContain('HTTP 503');
+    expect(err503).toContain('colab.research.google.com');
+    expect(err503).toContain('T4');
+
+    const err412 = formatColabAssignError(1, '[colab] Allocation refused (precondition failed)', 'A100', true);
+    expect(err412).toContain('412');
+
+    const err400 = formatColabAssignError(1, "[colab] Backend rejected accelerator 'H100'", 'H100', false);
+    expect(err400).toContain('400');
+
+    const errTimeout = formatColabAssignError(124, "[colab] Creating session 'tt-1'...", 'G4', false);
+    expect(errTimeout).toContain('超时');
+    expect(errTimeout).toContain('130');
+
+    const errBroken = formatColabAssignError(1, "ModuleNotFoundError: No module named 'colab_cli'", 'L4', false);
+    expect(errBroken).toContain('修复重装 CLI');
+  });
+
+  it('detects broken CLI venv, recovers version after repair, passes bounded assign retry env, and blocks CLI upgrade while a job is running', async () => {
+    const dataDir = makeTempDir('theteam-colab-guard-');
+    const fakeDir = makeTempDir('theteam-colab-guard-bin-');
+    const store = new HarnessStore(dataDir);
+
+    try {
+      const modeFile = path.join(fakeDir, 'mode.json');
+      const scriptPath = path.join(fakeDir, 'fake-colab-diag.mjs');
+      fs.writeFileSync(modeFile, JSON.stringify({ mode: 'broken', recordedEnv: null }), 'utf8');
+      fs.writeFileSync(
+        scriptPath,
+        `
+import fs from 'node:fs';
+const modeFile = ${JSON.stringify(modeFile)};
+const cfg = JSON.parse(fs.readFileSync(modeFile, 'utf8'));
+const cmd = process.argv[2] || '';
+
+if (cfg.mode === 'broken') {
+  fs.writeSync(2, "ModuleNotFoundError: No module named 'colab_cli'\\n");
+  process.exit(1);
+}
+
+if (cmd === 'version') {
+  console.log('Version: 0.8.1');
+  process.exit(0);
+}
+if (cmd === 'usage') {
+  console.log('Current balance: 1107.91 compute units');
+  console.log('Usage rate: 0.00/hr');
+  console.log('Active assignments: 0');
+  process.exit(0);
+}
+if (cmd === 'new') {
+  cfg.recordedEnv = {
+    retries: process.env.COLAB_CLI_ASSIGN_RETRIES || '',
+    backoff: process.env.COLAB_CLI_RETRY_BACKOFF || '',
+  };
+  fs.writeFileSync(modeFile, JSON.stringify(cfg), 'utf8');
+  console.log("[colab] Creating session 'tt-test'...");
+  if (cfg.mode === 'slow-503') {
+    setTimeout(() => {
+      fs.writeSync(2, '[colab] Backend returned HTTP 503 while allocating L4.\\n');
+      process.exit(1);
+    }, 350);
+  } else {
+    console.log('[colab] Session READY.');
+    process.exit(0);
+  }
+} else if (cmd === 'stop') {
+  fs.writeSync(2, "[colab] Session 'tt-test' not found.\\n");
+  process.exit(1);
+} else {
+  process.exit(0);
+}
+`,
+        'utf8',
+      );
+
+      store.setColabComputePreferences({ colabBinPath: scriptPath, defaultAccelerator: 'L4' });
+      const driver = new ColabComputeDriver(store, {
+        resolveSpawn: (_bin, args) => ({ command: process.execPath, args: [scriptPath, ...args] }),
+      });
+
+      // 1. Broken venv sets cliBroken=true and surfaces actionable error (NOT stuck caching version=null!)
+      const brokenSnap = await driver.getStatus({ force: true });
+      expect(brokenSnap.cliInstalled).toBe(true);
+      expect(brokenSnap.cliBroken).toBe(true);
+      expect(brokenSnap.authenticated).toBe(false);
+      expect(brokenSnap.cliVersion).toBeNull();
+      expect(brokenSnap.error).toContain('修复重装 CLI');
+
+      const loginBroken = await driver.startLogin();
+      expect(loginBroken.ok).toBe(false);
+      expect(loginBroken.message).toContain('修复重装 CLI');
+
+      // 2. After external repair, forced refresh MUST re-probe version (not stay null!)
+      fs.writeFileSync(modeFile, JSON.stringify({ mode: 'slow-503', recordedEnv: null }), 'utf8');
+      const healthySnap = await driver.getStatus({ force: true });
+      expect(healthySnap.cliBroken).toBeUndefined();
+      expect(healthySnap.authenticated).toBe(true);
+      expect(healthySnap.cliVersion).toBe('0.8.1');
+
+      // 3. Start a job that stalls briefly during `colab new` and returns HTTP 503:
+      //    while running, installCli() MUST refuse to upgrade so Windows venv cannot be corrupted!
+      const exitPromise = new Promise<string>((resolve) => {
+        const unsub = driver.onJobExit((id) => {
+          unsub();
+          resolve(id);
+        });
+      });
+      const job = await driver.startJob({
+        kind: 'python',
+        command: 'print(1)',
+        colabAccelerator: 'L4',
+      });
+
+      const blockedInstall = await driver.installCli();
+      expect(blockedInstall.ok).toBe(false);
+      expect(blockedInstall.message).toContain('正在运行');
+
+      await exitPromise;
+      const logs = driver.getJobLogs(job.id, 0);
+      expect(logs.job.status).toBe('failed');
+      expect(logs.content).toContain('HTTP 503');
+      expect(logs.content).toContain('colab.research.google.com');
+
+      const recorded = JSON.parse(fs.readFileSync(modeFile, 'utf8')) as {
+        recordedEnv: { retries: string; backoff: string } | null;
+      };
+      expect(recorded.recordedEnv).toEqual({ retries: '1', backoff: '5' });
+
+      driver.dispose();
+    } finally {
+      store.close();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+      fs.rmSync(fakeDir, { recursive: true, force: true });
     }
   });
 });

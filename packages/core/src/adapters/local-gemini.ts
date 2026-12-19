@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import type { NormalizedEvent, ProviderHealth, RunRequest } from '@theteam/shared';
+import { normalizeProviderModelId, type NormalizedEvent, type ProviderHealth, type RunRequest } from '@theteam/shared';
 import { buildEnrichedCliEnv, detectAntigravityDesktopInstalled, killProcessTree, probeCliVersion, resolveCliBinary, spawnCli } from '../process-utils.js';
 import { readAgyLocalQuota } from '../runtime/quota-reader.js';
 import { ensureAgyAskHookInstalled } from './agy-ask-hook.js';
@@ -77,7 +77,7 @@ export function buildAgyArgs(
     '--dangerously-skip-permissions',
   ];
 
-  const rawModel = (request.model?.trim() || '').replace(/^gemini-4-helium(?=-|$)/i, 'gemini-helium');
+  const rawModel = normalizeProviderModelId('gemini-local', request.model);
   const clampedEffort =
     request.effort === 'persistent' || request.effort === 'ultra' || request.effort === 'max'
       ? 'xhigh'

@@ -24,6 +24,39 @@ export function isVideoFilePath(filePath: string): boolean {
   return VIDEO_EXTENSIONS.has(path.extname(filePath).toLowerCase());
 }
 
+/**
+ * Distinguishes real MPEG-TS transport stream videos from TypeScript `.ts` source files
+ * by inspecting up to the first 4 KB. Non-`.ts` video extensions return true immediately;
+ * `.ts` files are treated as video only when they contain binary NUL bytes or MPEG-TS
+ * 0x47 sync-byte packet cadence (188-byte TS or 192-byte M2TS).
+ */
+export async function isActualVideoFile(filePath: string, hintName?: string): Promise<boolean> {
+  const ext1 = path.extname(filePath).toLowerCase();
+  const ext2 = hintName ? path.extname(hintName).toLowerCase() : '';
+  const match1 = VIDEO_EXTENSIONS.has(ext1);
+  const match2 = Boolean(ext2 && VIDEO_EXTENSIONS.has(ext2));
+  if (!match1 && !match2) return false;
+  const isNonTsVideo = (match1 && ext1 !== '.ts') || (match2 && ext2 !== '.ts');
+  if (isNonTsVideo) return true;
+  let fh: fs.FileHandle | null = null;
+  try {
+    fh = await fs.open(filePath, 'r');
+    const buf = Buffer.allocUnsafe(4096);
+    const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+    if (bytesRead === 0) return false;
+    const head = buf.subarray(0, bytesRead);
+    if (head.includes(0)) return true;
+    // MPEG-TS packets start with 0x47 every 188 bytes (or offset +4 every 192 bytes for M2TS)
+    if (bytesRead >= 376 && head[0] === 0x47 && head[188] === 0x47) return true;
+    if (bytesRead >= 388 && head[4] === 0x47 && head[196] === 0x47) return true;
+    return false;
+  } catch {
+    return false;
+  } finally {
+    await fh?.close().catch(() => {});
+  }
+}
+
 export interface VideoInspectOptions {
   frameCount?: number;
   startSec?: number;

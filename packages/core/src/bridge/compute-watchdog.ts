@@ -181,32 +181,41 @@ export class ComputeWatchdog {
 
     const nowIso = new Date().toISOString();
     try {
-      const logRes = await this.compute.getNodeJobLogs(watch.nodeId, watch.jobId, 0);
+      // Request true tail bytes (supported natively by local, Colab, and compute-agent >= 1.7.7).
+      let logRes = await this.compute.getNodeJobLogs(watch.nodeId, watch.jobId, 0, { tailBytes: 16_384 });
       const remoteStatus = logRes.job.status;
+
+      // Compatibility fallback for older remote agents (< 1.7.7) that ignore `tail=1` and return
+      // truncated chunks starting from offset 0: advance forward in bounded hops so we capture the
+      // actual end of large logs instead of only bytes 0..256KB.
+      let fullTail = logRes.content;
+      if (logRes.truncated && logRes.nextOffset > 0) {
+        let curOffset = logRes.nextOffset;
+        let hops = 0;
+        while (logRes.truncated && curOffset > 0 && hops < 12) {
+          hops += 1;
+          try {
+            const nextRes = await this.compute.getNodeJobLogs(watch.nodeId, watch.jobId, curOffset);
+            if (nextRes.nextOffset <= curOffset) break;
+            logRes = nextRes;
+            fullTail = nextRes.content || fullTail;
+            curOffset = nextRes.nextOffset;
+          } catch {
+            break;
+          }
+        }
+      }
 
       if (remoteStatus === 'running') {
         this.store.updateComputeWatch(watch.id, {
           lastCheckedAt: nowIso,
           lastError: null,
-          logTail: logRes.content.slice(-4_000),
+          logTail: fullTail.slice(-4_000),
         });
         return;
       }
 
       // Definitive completion (completed / failed / killed)!
-      let fullTail = logRes.content;
-      if (logRes.truncated && logRes.nextOffset > 0) {
-        try {
-          const tailRes = await this.compute.getNodeJobLogs(
-            watch.nodeId,
-            watch.jobId,
-            Math.max(0, logRes.nextOffset),
-          );
-          fullTail = `${fullTail}\n${tailRes.content}`;
-        } catch {
-          // keep initial chunk if second tail read fails
-        }
-      }
 
       let pulledVirtualPaths: string[] = [];
       if (watch.pullPaths.length > 0 && remoteStatus === 'completed') {

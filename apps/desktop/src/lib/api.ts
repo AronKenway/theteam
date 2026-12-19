@@ -339,7 +339,18 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
     notifyRemoteUnauthorized();
   }
   if (!resp.ok) {
-    throw new Error((data as { error?: string }).error || `HTTP ${resp.status}`);
+    const payload = data as {
+      error?: string;
+      message?: string;
+      result?: { message?: string; error?: string };
+    };
+    const msg =
+      payload.error ||
+      payload.result?.message ||
+      payload.result?.error ||
+      payload.message ||
+      `HTTP ${resp.status}`;
+    throw new Error(msg);
   }
   return data as T;
 }

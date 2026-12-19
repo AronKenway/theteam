@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-AGENT_VERSION = "1.7.6"
+AGENT_VERSION = "1.7.7"
 USER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
 ADMIN_IDENTITY: Dict[str, str] = {"userId": "admin", "role": "admin", "label": "管理员"}
 IS_WINDOWS = os.name == "nt"
@@ -982,7 +982,22 @@ class ComputeAgentState:
         except OSError:
             return False
 
+    def _exit_code_path(self, job_id: str) -> Path:
+        return self.jobs_dir / job_id / "exit.code"
+
+    def _read_exit_code_file(self, job_id: str) -> Optional[int]:
+        ep = self._exit_code_path(job_id)
+        if not ep.is_file():
+            return None
+        try:
+            return int(ep.read_text(encoding="utf-8").strip())
+        except Exception:
+            return None
+
     def _infer_exit_code_from_log(self, job_id: str) -> Optional[int]:
+        file_rc = self._read_exit_code_file(job_id)
+        if file_rc is not None:
+            return file_rc
         lp = self._log_path(job_id)
         if not lp.exists():
             return None
@@ -1023,9 +1038,20 @@ class ComputeAgentState:
                     and jid not in self._procs
                     and self._nas_transfers.get(jid, {}).get("status") != "running"
                 ):
-                    rc = inferred_rc if inferred_rc is not None else (cur.get("exitCode") if cur.get("exitCode") is not None else 0)
-                    cur["exitCode"] = rc
-                    cur["status"] = "completed" if rc == 0 else "failed"
+                    # Never silently mark an exited job with an exit-wrapper and no verified exit code as
+                    # completed (0): if neither exit.code nor [EXIT] footer exists, the process died unexpectedly.
+                    # Legacy pre-1.7.7 adopted jobs (hasExitWrapper=False) had no wrapper across hot-upgrade.
+                    known_rc = inferred_rc if inferred_rc is not None else cur.get("exitCode")
+                    if known_rc is None:
+                        if cur.get("hasExitWrapper"):
+                            cur["exitCode"] = -1
+                            cur["status"] = "failed"
+                        else:
+                            cur["exitCode"] = 0
+                            cur["status"] = "completed"
+                    else:
+                        cur["exitCode"] = int(known_rc)
+                        cur["status"] = "completed" if int(known_rc) == 0 else "failed"
                     cur["finishedAt"] = cur.get("finishedAt") or utc_now_iso()
                     self._persist_job_locked(cur)
 
@@ -1043,9 +1069,17 @@ class ComputeAgentState:
                     pid = int(meta.get("pid") or 0)
                     if not self._is_pid_alive(pid):
                         inferred_rc = self._infer_exit_code_from_log(meta["id"])
-                        rc = inferred_rc if inferred_rc is not None else (meta.get("exitCode") if meta.get("exitCode") is not None else 0)
-                        meta["exitCode"] = rc
-                        meta["status"] = "completed" if rc == 0 else "failed"
+                        known_rc = inferred_rc if inferred_rc is not None else meta.get("exitCode")
+                        if known_rc is None:
+                            if meta.get("hasExitWrapper"):
+                                meta["exitCode"] = -1
+                                meta["status"] = "failed"
+                            else:
+                                meta["exitCode"] = 0
+                                meta["status"] = "completed"
+                        else:
+                            meta["exitCode"] = int(known_rc)
+                            meta["status"] = "completed" if int(known_rc) == 0 else "failed"
                         meta["finishedAt"] = meta.get("finishedAt") or utc_now_iso()
                         self._persist_job_locked(meta)
                     else:
@@ -1184,6 +1218,7 @@ class ComputeAgentState:
         env["THETEAM_WORK_ROOT"] = str(self.work_root)
         env["THETEAM_DATASETS_DIR"] = str(self.datasets_dir)
         env["THETEAM_JOB_ID"] = job_id
+        env["THETEAM_AGENT_PID"] = str(os.getpid())
         env["THETEAM_USER_ID"] = str(identity.get("userId") or "admin")
         if extra_env:
             for k, v in extra_env.items():
@@ -1214,8 +1249,18 @@ class ComputeAgentState:
         else:
             popen_kwargs["start_new_session"] = True
 
+        exit_code_path = self._exit_code_path(job_id)
+        wrapper_code = (
+            "import pathlib, subprocess, sys; "
+            "ep = pathlib.Path(sys.argv[1]); "
+            "rc = subprocess.call(sys.argv[2:]); "
+            "ep.write_text(str(rc), encoding='utf-8'); "
+            "sys.exit(rc)"
+        )
+        wrapped_argv = [sys.executable, "-u", "-c", wrapper_code, str(exit_code_path), *argv]
+
         try:
-            proc = subprocess.Popen(argv, **popen_kwargs)
+            proc = subprocess.Popen(wrapped_argv, **popen_kwargs)
         except Exception:
             log_fh.close()
             raise
@@ -1231,6 +1276,7 @@ class ComputeAgentState:
             "status": "running",
             "pid": proc.pid,
             "exitCode": None,
+            "hasExitWrapper": True,
             "startedAt": utc_now_iso(),
             "finishedAt": None,
         }
@@ -1242,6 +1288,10 @@ class ComputeAgentState:
 
         def waiter() -> None:
             rc = proc.wait()
+            try:
+                self._exit_code_path(job_id).write_text(str(rc), encoding="utf-8")
+            except Exception:
+                pass
             try:
                 footer = f"\n" + ("-" * 60) + f"\n[EXIT] code={rc} at {utc_now_iso()}\n"
                 log_fh.write(footer.encode("utf-8"))
@@ -1271,6 +1321,7 @@ class ComputeAgentState:
         job_id: str,
         offset: int = 0,
         limit: int = 65536,
+        tail: bool = False,
         auth: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         self._reconcile_adopted_jobs()
@@ -1286,8 +1337,26 @@ class ComputeAgentState:
             return {"job": meta_copy, "offset": 0, "nextOffset": 0, "content": ""}
 
         file_size = lp.stat().st_size
-        safe_offset = max(0, min(offset, file_size))
         safe_limit = max(1024, min(limit, 262144))
+        if tail or offset < 0:
+            safe_offset = max(0, file_size - safe_limit)
+            with open(lp, "rb") as fh:
+                fh.seek(safe_offset)
+                chunk = fh.read(safe_limit)
+            if safe_offset > 0 and chunk:
+                first_nl = chunk.find(b"\n")
+                if 0 <= first_nl < len(chunk) // 2:
+                    safe_offset += first_nl + 1
+                    chunk = chunk[first_nl + 1 :]
+            return {
+                "job": meta_copy,
+                "offset": safe_offset,
+                "nextOffset": safe_offset + len(chunk),
+                "content": decode_mixed_bytes(chunk),
+                "truncated": False,
+            }
+
+        safe_offset = max(0, min(offset, file_size))
         with open(lp, "rb") as fh:
             fh.seek(safe_offset)
             chunk = fh.read(safe_limit)
@@ -1688,10 +1757,10 @@ class ComputeAgentState:
                 if IS_WINDOWS:
                     owner_principal = ""
                     try:
-                        w_res = run_hidden(["whoami", "/user", "/fo", "csv", "/nh"], timeout=4.0)
-                        if w_res.returncode == 0 and w_res.stdout:
+                        w_rc, w_out, _w_err = run_hidden(["whoami", "/user", "/fo", "csv", "/nh"], timeout=4.0)
+                        if w_rc == 0 and w_out:
                             # Output format: "nt authority\system","S-1-5-18"
-                            parts = [p.strip().strip('"') for p in w_res.stdout.strip().split(",")]
+                            parts = [p.strip().strip('"') for p in w_out.strip().split(",")]
                             if len(parts) >= 2 and parts[-1].startswith("S-1-"):
                                 owner_principal = f"*{parts[-1]}"
                     except Exception:
@@ -2265,6 +2334,17 @@ class ComputeAgentState:
 
         return remote_dir, base_dir, job_meta, job_log_path, candidates[:5000]
 
+    def _prune_finished_nas_transfers_locked(self, max_finished: int = 200) -> None:
+        finished_ids = [
+            tid for tid, rec in self._nas_transfers.items() if rec.get("status") != "running"
+        ]
+        overflow = len(finished_ids) - max_finished
+        if overflow > 0:
+            for tid in finished_ids[:overflow]:
+                self._nas_transfers.pop(tid, None)
+                self._nas_transfer_cancels.pop(tid, None)
+                self._nas_transfer_procs.pop(tid, None)
+
     def get_nas_transfer(
         self,
         transfer_id: str,
@@ -2398,6 +2478,7 @@ class ComputeAgentState:
                 job_record["finishedAt"] = utc_now_iso()
                 self._persist_job_locked(job_record)
                 self._nas_transfer_cancels.pop(transfer_id, None)
+                self._nas_transfer_procs.pop(transfer_id, None)
                 transfer_state.update({
                     "ok": ok,
                     "status": status_val,
@@ -2417,6 +2498,7 @@ class ComputeAgentState:
                         "totalBytes": total_bytes_final,
                     },
                 })
+                self._prune_finished_nas_transfers_locked()
             done_event.set()
 
         def worker() -> None:
@@ -3156,8 +3238,11 @@ class ComputeAgentState:
                 job_record["exitCode"] = exit_code
                 job_record["finishedAt"] = utc_now_iso()
                 self._persist_job_locked(job_record)
+                self._nas_transfer_cancels.pop(transfer_id, None)
+                self._nas_transfer_procs.pop(transfer_id, None)
                 transfer_state["ok"] = ok
                 transfer_state["status"] = status_val
+                self._prune_finished_nas_transfers_locked()
                 transfer_state["transferredFiles"] = transferred[:500]
                 transfer_state["skippedFiles"] = skipped[:500]
                 transfer_state["failedFiles"] = failed[:200]
@@ -3458,9 +3543,10 @@ def make_handler(state: ComputeAgentState):
                         job_id = parts[2]
                         offset = int(qs.get("offset", ["0"])[0])
                         limit = int(qs.get("limit", ["65536"])[0])
+                        tail_flag = qs.get("tail", ["0"])[0].lower() in ("1", "true", "yes")
                         self._send_json(
                             HTTPStatus.OK,
-                            state.read_job_logs(job_id, offset=offset, limit=limit, auth=identity),
+                            state.read_job_logs(job_id, offset=offset, limit=limit, tail=tail_flag, auth=identity),
                         )
                         return
                 if path.startswith("/nas/transfers/"):

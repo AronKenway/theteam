@@ -1,4 +1,4 @@
-import type { ProviderId, ReasoningEffort } from '@theteam/shared';
+import { normalizeProviderModelId, type ProviderId, type ReasoningEffort } from '@theteam/shared';
 
 export interface EffortMeta {
   value: ReasoningEffort;
@@ -258,36 +258,13 @@ export const PROVIDER_MODELS: Record<ProviderId, ModelSpec[]> = {
   ],
 };
 
-const CLAUDE_EXPLICIT_TO_ALIAS: Record<string, string> = {
-  'claude-opus-5-5': 'opus',
-  'claude-fable-5-2': 'fable',
-  'claude-sonnet-5-5': 'sonnet',
-  'claude-haiku-4-5': 'haiku',
-};
-
 /**
  * Normalizes legacy variant IDs saved earlier (e.g. `gemini-4-neon-high` -> `gemini-4-neon`,
- * or explicit Claude VPS IDs like `claude-opus-5-5` -> `opus`)
- * so the dropdown and per-model effort slider always stay synchronized.
+ * or explicit Claude VPS IDs like `claude-opus-5-5` -> `opus`) using `@theteam/shared`'s
+ * single runtime source of truth so dropdowns and per-model effort sliders stay synchronized.
  */
 export function normalizeModelId(provider: ProviderId, modelId: string): string {
-  const trimmed = modelId.trim();
-  if (!trimmed) return '';
-  if (provider === 'claude-vps') {
-    const alias = CLAUDE_EXPLICIT_TO_ALIAS[trimmed.toLowerCase()];
-    if (alias) return alias;
-  }
-  if (provider === 'gemini-local') {
-    const stripped = trimmed.replace(/-(low|medium|high|xhigh)$/i, '');
-    const lower = stripped.toLowerCase();
-    if (lower === 'gemini-3.8-flash' || lower === 'gemini-4-argon' || lower === 'gemini-4-helium') {
-      return 'gemini-helium';
-    }
-    if (PROVIDER_MODELS['gemini-local'].some((m) => m.id === stripped)) {
-      return stripped;
-    }
-  }
-  return trimmed;
+  return normalizeProviderModelId(provider, modelId);
 }
 
 export function getModelSpec(provider: ProviderId, modelId: string): ModelSpec {

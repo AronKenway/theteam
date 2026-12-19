@@ -1,11 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { spawn, type ChildProcess } from 'node:child_process';
-import type {
-  ConsumeResetCreditOutcome,
-  NormalizedEvent,
-  ProviderQuota,
-  QuotaResetCredit,
-  RunRequest,
+import { StringDecoder } from 'node:string_decoder';
+import {
+  normalizeInteractiveQuestions,
+  type ConsumeResetCreditOutcome,
+  type NormalizedEvent,
+  type ProviderQuota,
+  type QuotaResetCredit,
+  type RunRequest,
 } from '@theteam/shared';
 import { buildEnrichedCliEnv, killProcessTree, resolveCliBinary } from '../process-utils.js';
 import { separatorBeforeNewTextSegment } from './text-segment.js';
@@ -60,37 +62,21 @@ export interface ParsedCodexQuestionItem {
 export function parseCodexQuestions(rawQuestions: unknown): ParsedCodexQuestionItem[] {
   const rawList = Array.isArray(rawQuestions) ? rawQuestions : [];
   const items: ParsedCodexQuestionItem[] = [];
-  for (const rawQ of rawList.slice(0, 4)) {
+  for (const rawQ of rawList) {
+    if (items.length >= 4) break;
     if (!rawQ || typeof rawQ !== 'object') continue;
     const rec = rawQ as Record<string, unknown>;
+    const normalized = normalizeInteractiveQuestions([rec], { maxQuestions: 1, maxOptions: 6 });
+    if (normalized.length === 0) continue;
+    const q = normalized[0];
     const qId = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : `q${items.length + 1}`;
-    const qText = String(rec.question ?? rec.title ?? '').trim();
     const header = typeof rec.header === 'string' && rec.header.trim() ? rec.header.trim() : undefined;
-    const rawOpts = Array.isArray(rec.options) ? rec.options : [];
-    const opts = rawOpts
-      .map((o) => {
-        if (typeof o === 'string') {
-          const s = o.trim();
-          return /^(其他|其它|other)$/i.test(s) ? '' : s;
-        }
-        if (o && typeof o === 'object') {
-          const obj = o as Record<string, unknown>;
-          const label = String(obj.label ?? obj.text ?? obj.title ?? '').trim();
-          if (!label || /^(其他|其它|other)$/i.test(label)) return '';
-          const desc = String(obj.description ?? '').trim();
-          return desc && !label.includes(desc) ? `${label} — ${desc}` : label;
-        }
-        return '';
-      })
-      .filter(Boolean)
-      .slice(0, 6);
-    if (!qText || opts.length < 2) continue;
     items.push({
       id: qId,
       header,
-      question: qText,
-      options: opts,
-      isMultiSelect: Boolean(rec.isMultiSelect ?? rec.multiSelect ?? rec.is_multi_select),
+      question: q.question,
+      options: q.options,
+      isMultiSelect: q.isMultiSelect,
     });
   }
   return items;
@@ -241,12 +227,27 @@ export function hasEphemeralExternalMcps(enabledMcpNames?: string[]): boolean {
   });
 }
 
+/**
+ * Thrown ONLY when `codex app-server` fails before `turn/start` is sent (launch/init/thread creation).
+ * Mid-turn errors MUST NEVER use this class so `local-codex.ts` never replays an already-started turn.
+ */
+export class CodexAppServerStartupError extends Error {
+  constructor(message: string, cause?: unknown) {
+    super(message);
+    this.name = 'CodexAppServerStartupError';
+    if (cause !== undefined) {
+      (this as { cause?: unknown }).cause = cause;
+    }
+  }
+}
+
 export class CodexAppServerClient {
   private child: ChildProcess | null = null;
   private initializedPromise: Promise<void> | null = null;
   private mcpSignature = '';
   private nextId = 1;
   private stdoutBuf = '';
+  private stdoutDecoder = new StringDecoder('utf8');
   private readonly pending = new Map<number, RpcPending>();
   private readonly activeByThread = new Map<string, ActiveTurnHandler>();
   private readonly loadedThreads = new Set<string>();
@@ -384,6 +385,8 @@ export class CodexAppServerClient {
       if (this.child !== child) return;
       this.child = null;
       this.initializedPromise = null;
+      this.stdoutBuf = '';
+      this.stdoutDecoder = new StringDecoder('utf8');
       this.loadedThreads.clear();
       const err = new Error(reason);
       for (const p of this.pending.values()) p.reject(err);
@@ -455,7 +458,7 @@ export class CodexAppServerClient {
   }
 
   private handleStdout(chunk: Buffer): void {
-    this.stdoutBuf += chunk.toString('utf8');
+    this.stdoutBuf += this.stdoutDecoder.write(chunk);
     const lines = this.stdoutBuf.split(/\r?\n/);
     this.stdoutBuf = lines.pop() ?? '';
     for (const rawLine of lines) {
@@ -1001,7 +1004,11 @@ export class CodexAppServerClient {
     if (hasEphemeralExternalMcps(ctx.enabledMcpNames)) {
       this.hasEphemeralExternalMcpsLoaded = true;
     }
-    await this.ensureReady(disabledMcpNames, ctx.workspace.rootPath);
+    try {
+      await this.ensureReady(disabledMcpNames, ctx.workspace.rootPath);
+    } catch (err) {
+      throw new CodexAppServerStartupError(err instanceof Error ? err.message : String(err), err);
+    }
     if (ctx.abortSignal.aborted) {
       return { sessionId: ctx.previousSessionId, finalText: '', exitCode: 130 };
     }
@@ -1039,23 +1046,42 @@ export class CodexAppServerClient {
           })) as { thread?: { id?: string }; threadId?: string };
           threadId = resumed?.thread?.id || resumed?.threadId || ctx.previousSessionId;
           this.loadedThreads.add(threadId);
-        } catch {
-          // Session may be expired or corrupted; transparently start a clean thread
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          // Only fall back to a fresh thread when Codex explicitly reports the old thread is missing/expired;
+          // surface transient RPC/auth/timeout errors instead of silently spawning an amnesiac blank thread.
+          const isMissingThread =
+            /not found|no such thread|unknown thread|expired|does not exist|invalid thread|corrupt|rollout/i.test(
+              errMsg,
+            );
+          if (!isMissingThread) {
+            throw new Error(`恢复 Codex 历史会话 (${ctx.previousSessionId}) 失败：${errMsg}`);
+          }
+          ctx.emit({
+            type: 'status.updated',
+            runId: request.runId,
+            status: '历史 Codex 会话已过期，已自动开启新线程续接...',
+            ts: Date.now(),
+          });
           threadId = undefined;
         }
       }
     }
 
     if (!threadId) {
-      const started = (await this.request('thread/start', {
-        cwd: ctx.workspace.rootPath,
-        ...(model ? { model } : {}),
-        approvalPolicy,
-        sandbox,
-      })) as { thread?: { id?: string }; threadId?: string };
-      threadId = started?.thread?.id || started?.threadId;
-      if (!threadId) throw new Error('Codex app-server did not return a threadId');
-      this.loadedThreads.add(threadId);
+      try {
+        const started = (await this.request('thread/start', {
+          cwd: ctx.workspace.rootPath,
+          ...(model ? { model } : {}),
+          approvalPolicy,
+          sandbox,
+        })) as { thread?: { id?: string }; threadId?: string };
+        threadId = started?.thread?.id || started?.threadId;
+        if (!threadId) throw new Error('Codex app-server did not return a threadId');
+        this.loadedThreads.add(threadId);
+      } catch (err) {
+        throw new CodexAppServerStartupError(err instanceof Error ? err.message : String(err), err);
+      }
     }
 
     ctx.emit({

@@ -40,6 +40,7 @@ const ACCELERATOR_OPTIONS: Array<{ id: ColabAccelerator; label: string; hint: st
   { id: 'CPU', label: 'CPU', hint: '轻量脚本' },
   { id: 'T4', label: 'T4', hint: '15G 显存' },
   { id: 'L4', label: 'L4', hint: '24G · 推荐' },
+  { id: 'G4', label: 'G4', hint: 'Blackwell' },
   { id: 'A100', label: 'A100', hint: '40G · 重度' },
   { id: 'H100', label: 'H100', hint: '80G · 旗舰' },
   { id: 'V5E1', label: 'TPU v5e', hint: 'JAX / 矩阵' },
@@ -472,6 +473,10 @@ export const ColabBridgeView: React.FC<ColabBridgeViewProps> = ({
                     ? ` · ${status.usage.balanceUnits.toFixed(2)} CCU`
                     : ''}
                 </span>
+              ) : status?.cliBroken ? (
+                <span className="rounded-full bg-rose-500/18 px-2 py-0.5 text-[11px] font-medium text-rose-600 dark:text-rose-300">
+                  CLI 环境损坏
+                </span>
               ) : (
                 <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] text-amber-600 dark:text-amber-300">
                   {status?.cliInstalled ? '待登录' : '未安装 CLI'}
@@ -530,13 +535,20 @@ export const ColabBridgeView: React.FC<ColabBridgeViewProps> = ({
       <div className="flex-1 overflow-y-auto p-5 space-y-4">
         {notice && (
           <div
-            className={`rounded-md border px-3 py-2 text-xs ${
+            className={`rounded-md border px-3 py-2 text-xs whitespace-pre-wrap ${
               notice.ok
                 ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
                 : 'border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300'
             }`}
           >
             {notice.text}
+          </div>
+        )}
+
+        {!notice && status?.error && !status.authenticated && (
+          <div className="flex items-start gap-2 rounded-md border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300 whitespace-pre-wrap">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>{status.error}</span>
           </div>
         )}
 
@@ -560,7 +572,11 @@ export const ColabBridgeView: React.FC<ColabBridgeViewProps> = ({
                 <div>
                   <div className="flex items-center gap-2 text-xs font-semibold text-[var(--tm-text)]">
                     <span>1. Google 官方 Colab CLI</span>
-                    {status?.cliInstalled ? (
+                    {status?.cliBroken ? (
+                      <span className="rounded-full bg-rose-500/18 px-2 py-0.5 text-[10px] text-rose-600 dark:text-rose-300">
+                        运行环境损坏（需修复重装）
+                      </span>
+                    ) : status?.cliInstalled ? (
                       <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
                         已安装 {status.cliVersion ? `v${status.cliVersion}` : ''}
                       </span>
@@ -578,10 +594,22 @@ export const ColabBridgeView: React.FC<ColabBridgeViewProps> = ({
                   type="button"
                   disabled={installingCli}
                   onClick={() => void handleInstallCli()}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-[var(--tm-border-strong)] bg-[var(--tm-surface)] px-3 py-1.5 text-xs font-medium text-[var(--tm-text)] hover:bg-[var(--tm-hover)] disabled:opacity-50"
+                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium disabled:opacity-50 ${
+                    status?.cliBroken
+                      ? 'border border-rose-500/50 bg-rose-500/15 text-rose-600 dark:text-rose-200 hover:bg-rose-500/25'
+                      : 'border border-[var(--tm-border-strong)] bg-[var(--tm-surface)] text-[var(--tm-text)] hover:bg-[var(--tm-hover)]'
+                  }`}
                 >
                   {installingCli ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
-                  <span>{installingCli ? '正在安装...' : status?.cliInstalled ? '升级 CLI' : '一键安装 Colab CLI'}</span>
+                  <span>
+                    {installingCli
+                      ? '正在安装...'
+                      : status?.cliBroken
+                        ? '修复重装 CLI'
+                        : status?.cliInstalled
+                          ? '升级 CLI'
+                          : '一键安装 Colab CLI'}
+                  </span>
                 </button>
               </div>
               {installProgress?.state === 'running' && (
@@ -632,7 +660,7 @@ export const ColabBridgeView: React.FC<ColabBridgeViewProps> = ({
                         <span>退出登录</span>
                       </button>
                     </div>
-                  ) : !loginSession ? (
+                  ) : !loginSession && !status.cliBroken ? (
                     <button
                       type="button"
                       disabled={startingLogin}
@@ -675,13 +703,15 @@ export const ColabBridgeView: React.FC<ColabBridgeViewProps> = ({
                     {status.sessions.length > 0 && (
                       <div className="space-y-1.5">
                         <div className="text-[11px] font-medium text-[var(--tm-text-secondary)]">活跃云端实例</div>
-                        {status.sessions.map((s) => (
+                        {status.sessions.map((s) => {
+                          const stopTarget = s.name === '?' ? s.endpoint : s.name;
+                          return (
                           <div
-                            key={s.name}
+                            key={`${s.name}-${s.endpoint}`}
                             className="flex items-center justify-between gap-2 rounded-md border border-amber-500/35 bg-amber-500/8 px-3 py-2 text-xs"
                           >
                             <div className="flex flex-wrap items-center gap-2">
-                              <span className="font-mono font-semibold text-[var(--tm-text)]">{s.name}</span>
+                              <span className="font-mono font-semibold text-[var(--tm-text)]">{s.name === '?' ? s.endpoint : s.name}</span>
                               <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10.5px] text-amber-700 dark:text-amber-300">
                                 {s.hardware}{s.shape ? ` · ${s.shape}` : ''}
                               </span>
@@ -689,15 +719,16 @@ export const ColabBridgeView: React.FC<ColabBridgeViewProps> = ({
                             </div>
                             <button
                               type="button"
-                              disabled={stoppingSession === s.name}
-                              onClick={() => void handleStopSessions(s.name)}
+                              disabled={stoppingSession === stopTarget}
+                              onClick={() => void handleStopSessions(stopTarget)}
                               className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[11px] text-rose-600 dark:text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
                             >
-                              {stoppingSession === s.name ? <Loader2 className="h-3 w-3 animate-spin" /> : <Square className="h-3 w-3" />}
+                              {stoppingSession === stopTarget ? <Loader2 className="h-3 w-3 animate-spin" /> : <Square className="h-3 w-3" />}
                               <span>销毁</span>
                             </button>
                           </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
                   </>
@@ -755,6 +786,10 @@ export const ColabBridgeView: React.FC<ColabBridgeViewProps> = ({
                       </button>
                     </div>
                   </form>
+                ) : status.cliBroken ? (
+                  <div className="text-xs text-rose-600 dark:text-rose-300">
+                    请先点击上方第 1 步的「修复重装 CLI」恢复运行环境；系统凭据库里的登录令牌不会丢失，修复后点击「刷新」即可恢复连接。
+                  </div>
                 ) : (
                   <div className="text-xs text-[var(--tm-text-secondary)]">
                     点击右上角「登录我的 Google 账号」，通过 Google 官方 OAuth2 绑定你的个人 Colab 会员额度。
@@ -779,7 +814,7 @@ export const ColabBridgeView: React.FC<ColabBridgeViewProps> = ({
                 </label>
               </div>
 
-              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-8">
                 {ACCELERATOR_OPTIONS.map((opt) => {
                   const active = prefs.defaultAccelerator === opt.id;
                   return (

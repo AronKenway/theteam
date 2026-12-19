@@ -107,10 +107,19 @@ async function apiFetch<T>(urlPath: string, init?: RequestInit): Promise<T> {
     throw new Error(`HTTP ${res.status}: ${text.slice(0, 180)}`);
   }
   if (!res.ok) {
-    const errMsg =
-      parsed && typeof parsed === 'object' && 'error' in parsed
-        ? String((parsed as { error: unknown }).error)
-        : `HTTP ${res.status}`;
+    let errMsg = `HTTP ${res.status}`;
+    if (parsed && typeof parsed === 'object') {
+      const obj = parsed as {
+        error?: unknown;
+        message?: unknown;
+        result?: { message?: unknown; error?: unknown };
+      };
+      const candidate =
+        obj.error ?? obj.result?.message ?? obj.result?.error ?? obj.message;
+      if (candidate !== undefined && candidate !== null && String(candidate).trim()) {
+        errMsg = String(candidate);
+      }
+    }
     throw new Error(errMsg);
   }
   return parsed as T;
