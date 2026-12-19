@@ -1060,7 +1060,7 @@ prompt = (
 
 client = genai.Client(api_key=os.environ["MIRACLE_VISION_KEY"])
 text = ""
-for model in ("gemini-4-hydrogen", "gemini-3.5-flash-lite"):
+for model in ("gemini-helium", "gemini-4-hydrogen", "gemini-3.5-flash-lite"):
     try:
         resp = client.interactions.create(
             model=model,
@@ -1075,7 +1075,8 @@ for model in ("gemini-4-hydrogen", "gemini-3.5-flash-lite"):
         if text:
             break
     except Exception as exc:
-        if "503" in str(exc) or "UNAVAILABLE" in str(exc):
+        err_s = str(exc)
+        if any(k in err_s for k in ("503", "UNAVAILABLE", "404", "NOT_FOUND")):
             continue
         raise
 

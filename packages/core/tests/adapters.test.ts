@@ -9,7 +9,7 @@ import {
   parseCodexAccountRateLimits,
 } from '../src/adapters/codex-app-server.js';
 import { buildCodexArgs, createCodexStreamState, normalizeCodexEvent } from '../src/adapters/local-codex.js';
-import { createGeminiStreamState, normalizeGeminiEvent } from '../src/adapters/local-gemini.js';
+import { buildAgyArgs, createGeminiStreamState, normalizeGeminiEvent } from '../src/adapters/local-gemini.js';
 import {
   buildRemoteClaudeLaunch,
   buildVpsAttemptLaunchPlan,
@@ -755,5 +755,35 @@ describe('Adapter Event Normalizers', () => {
     expect(planAfterMidTurnCrash.attemptPrompt).toContain('<current_user_message>');
     expect(planAfterMidTurnCrash.attemptPrompt).toContain(req.userMessage);
     expect(planAfterMidTurnCrash.attemptPrevSession).toBe('sess-prev-123');
+  });
+
+  it('builds agy CLI args for Gemini Helium and normalizes gemini-4-helium alias', () => {
+    const baseReq = {
+      runId: 'r-helium',
+      workspaceId: 'ws-1',
+      taskId: 't-1',
+      provider: 'gemini-local',
+      permission: 'full-auto',
+      sessionStrategy: 'fresh',
+      userMessage: 'hi',
+      contextPack: { taskId: 't-1', items: [], totalEstimatedTokens: 0, renderedPromptPrefix: '' },
+      requireStructuredHandoff: false,
+    } as RunRequest;
+
+    const highArgs = buildAgyArgs({ ...baseReq, model: 'gemini-helium', effort: 'high' });
+    expect(highArgs).toContain('gemini-helium-high');
+    expect(highArgs).toContain('--effort');
+    expect(highArgs[highArgs.indexOf('--effort') + 1]).toBe('high');
+
+    const lowArgs = buildAgyArgs({ ...baseReq, model: 'gemini-helium', effort: 'low' });
+    expect(lowArgs).toContain('gemini-helium-low');
+
+    // max clamps to xhigh for agy
+    const xhighArgs = buildAgyArgs({ ...baseReq, model: 'gemini-helium', effort: 'max' });
+    expect(xhighArgs).toContain('gemini-helium-xhigh');
+
+    // Legacy / guessed alias `gemini-4-helium` normalizes cleanly to `gemini-helium-<effort>`
+    const aliasArgs = buildAgyArgs({ ...baseReq, model: 'gemini-4-helium', effort: 'medium' });
+    expect(aliasArgs).toContain('gemini-helium-medium');
   });
 });

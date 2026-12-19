@@ -2,13 +2,15 @@ import { describe, expect, it } from 'vitest';
 import type { ProviderId } from '@theteam/shared';
 import {
   clampEffortForModel,
+  normalizeModelId,
+  PROVIDER_MODELS,
   resolveTaskMemberConfigs,
   type ProviderModelChoice,
 } from '../src/lib/modelCatalog';
 
 const GLOBAL_DEFAULTS: Record<ProviderId, ProviderModelChoice> = {
   'claude-vps': { model: 'sonnet', effort: 'medium' },
-  'gemini-local': { model: 'gemini-4-hydrogen', effort: 'low' },
+  'gemini-local': { model: 'gemini-helium', effort: 'low' },
   'codex-local': { model: 'gpt-6.2-sol', effort: 'medium' },
 };
 
@@ -21,7 +23,7 @@ describe('Per-Conversation Model & Effort Persistence', () => {
       taskRuns: [],
     });
     expect(resolved['claude-vps']).toEqual({ model: 'sonnet', effort: 'medium' });
-    expect(resolved['gemini-local']).toEqual({ model: 'gemini-4-hydrogen', effort: 'low' });
+    expect(resolved['gemini-local']).toEqual({ model: 'gemini-helium', effort: 'low' });
     expect(resolved['codex-local']).toEqual({ model: 'gpt-6.2-sol', effort: 'medium' });
   });
 
@@ -34,7 +36,7 @@ describe('Per-Conversation Model & Effort Persistence', () => {
       },
       'task-light': {
         'claude-vps': { model: 'haiku', effort: 'low' },
-        'gemini-local': { model: 'gemini-4-hydrogen', effort: 'low' },
+        'gemini-local': { model: 'gemini-helium', effort: 'low' },
         'codex-local': { model: 'gpt-6.2-sol', effort: 'low' },
       },
     };
@@ -71,7 +73,7 @@ describe('Per-Conversation Model & Effort Persistence', () => {
     // Uses latest run for claude-vps in task-old, ignores task-other, falls back to global for unused providers
     expect(resolved['claude-vps']).toEqual({ model: 'sonnet', effort: 'low' });
     expect(resolved['codex-local']).toEqual({ model: 'gpt-6.2-sol', effort: 'medium' });
-    expect(resolved['gemini-local']).toEqual({ model: 'gemini-4-hydrogen', effort: 'low' });
+    expect(resolved['gemini-local']).toEqual({ model: 'gemini-helium', effort: 'low' });
   });
 
   it('supports GPT-6.3-Astra persistent effort and safely clamps for other models', () => {
@@ -79,5 +81,16 @@ describe('Per-Conversation Model & Effort Persistence', () => {
     expect(clampEffortForModel('codex-local', 'gpt-6.2-sol', 'persistent')).toBe('ultra');
     expect(clampEffortForModel('claude-vps', 'opus', 'persistent')).toBe('max');
     expect(clampEffortForModel('gemini-local', 'gemini-4-neon', 'persistent')).toBe('xhigh');
+    expect(clampEffortForModel('gemini-local', 'gemini-helium', 'max')).toBe('xhigh');
+  });
+
+  it('registers Gemini Helium and normalizes helium/retired aliases cleanly', () => {
+    const helium = PROVIDER_MODELS['gemini-local'].find((m) => m.id === 'gemini-helium');
+    expect(helium).toBeDefined();
+    expect(helium?.efforts).toEqual(['low', 'medium', 'high', 'xhigh']);
+    expect(normalizeModelId('gemini-local', 'gemini-helium-high')).toBe('gemini-helium');
+    expect(normalizeModelId('gemini-local', 'gemini-4-helium')).toBe('gemini-helium');
+    expect(normalizeModelId('gemini-local', 'gemini-4-argon')).toBe('gemini-helium');
+    expect(normalizeModelId('gemini-local', 'gemini-3.8-flash')).toBe('gemini-helium');
   });
 });

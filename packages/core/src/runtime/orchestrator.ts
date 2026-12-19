@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -94,7 +94,12 @@ import {
   formatVpsMemorySection,
   listVpsClaudeSessions,
 } from '../bridge/claudeweb-importer.js';
-import { ContextEngine, GRILL_ME_PROTOCOL_PROMPT } from '../context/context-engine.js';
+import {
+  ContextEngine,
+  GRILL_ME_PROTOCOL_PROMPT,
+  extractHandoffBlock,
+  stripHandoffBlock,
+} from '../context/context-engine.js';
 import { ContextMemoryIndex } from '../context/context-memory-index.js';
 import { VirtualPathMapper } from '../bridge/virtual-fs.js';
 import {
@@ -568,6 +573,8 @@ export class HarnessOrchestrator extends EventEmitter {
     }
   >();
   private readonly dispatchedChildrenByParent = new Map<string, Set<string>>();
+  private readonly consultChildrenByParent = new Map<string, Set<string>>();
+  private readonly sessionGuidanceHashes = new Map<string, Map<string, string>>();
   private readonly peerCancelledReasons = new Map<string, string>();
   private readonly runDispatchChains = new Map<string, DispatchChainState>();
   private readonly runLaneMeta = new Map<
@@ -2165,13 +2172,13 @@ export class HarnessOrchestrator extends EventEmitter {
     let chosenModel = explicitModel;
     let chosenEffort: ReasoningEffort | undefined;
     if (chosenProvider === 'gemini-local') {
-      // Default & retired agy model IDs normalize to the lightest/fastest Gemini 4 Hydrogen tier
+      // Default & retired agy model IDs normalize to the new lightweight Gemini Helium tier
       if (
         !chosenModel ||
         chosenModel.toLowerCase().startsWith('gemini-3.8-flash') ||
         chosenModel.toLowerCase().startsWith('gemini-4-argon')
       ) {
-        chosenModel = 'gemini-4-hydrogen';
+        chosenModel = 'gemini-helium';
       }
       chosenEffort = 'low';
     } else if (chosenProvider === 'claude-vps') {
@@ -3618,6 +3625,13 @@ export class HarnessOrchestrator extends EventEmitter {
       { noSessionPersistence: true },
     );
 
+    let consultOwned = this.consultChildrenByParent.get(parentRequest.runId);
+    if (!consultOwned) {
+      consultOwned = new Set<string>();
+      this.consultChildrenByParent.set(parentRequest.runId, consultOwned);
+    }
+    consultOwned.add(record.id);
+
     const onParentAbort = () => abortController.abort();
     parentAbort.addEventListener('abort', onParentAbort, { once: true });
 
@@ -3716,6 +3730,7 @@ export class HarnessOrchestrator extends EventEmitter {
     void this.executeRun(request, adapter, abortController, {
       acquireLock: true,
       enablePeerConsult: false,
+      persistSession: req.sessionStrategy === 'resume',
       dispatchChain: chain,
       dispatchDepth: nextDepth,
     });
@@ -3838,6 +3853,7 @@ export class HarnessOrchestrator extends EventEmitter {
     void this.executeRun(request, adapter, abortController, {
       acquireLock: true,
       enablePeerConsult: false,
+      persistSession: false,
       dispatchChain: confirmedChain,
       dispatchDepth: 1,
     });
@@ -4078,7 +4094,9 @@ export class HarnessOrchestrator extends EventEmitter {
       // Smart Resume Prompt Caching Strategy:
       // When resuming an existing provider session, avoid re-injecting static <myharness_context>
       // on consecutive turns so the provider's prefix cache stays 100% intact (85-95% cache hit).
-      // If other models spoke in between, append only a compact <peer_updates> delta!
+      // If other models (or isolated fresh peer-dispatched runs) spoke in between, append only a
+      // compact <peer_updates> delta — never re-injecting same-turn peer_consult calls the model
+      // already received inline as tool results!
       let resumeMode: 'full' | 'same-model-delta' | 'peer-delta' = 'full';
       let peerUpdates: string | undefined;
       if (request.sessionStrategy === 'resume' && previousSessionId) {
@@ -4093,21 +4111,38 @@ export class HarnessOrchestrator extends EventEmitter {
           }
         }
         if (lastOwnIdx >= 0) {
-          const intervening = taskRuns.slice(lastOwnIdx + 1).filter((r) => r.provider !== request.provider);
+          const lastOwnRun = taskRuns[lastOwnIdx];
+          const ownConsultIds = this.consultChildrenByParent.get(lastOwnRun.id);
+          const ownDisplay = PROVIDER_DISPLAY[request.provider];
+          const ownConsultPrefixes = [
+            `[跨模型实时协商 · 来自 ${ownDisplay}`,
+            `[背靠背盲评求助 · 来自 ${ownDisplay}`,
+          ];
+          const isOwnSameTurnConsult = (r: RunRecord): boolean => {
+            if (ownConsultIds?.has(r.id)) return true;
+            const trimmed = r.userMessage.trimStart();
+            if (!ownConsultPrefixes.some((p) => trimmed.startsWith(p))) return false;
+            return Boolean(lastOwnRun.finishedAt && r.startedAt <= lastOwnRun.finishedAt);
+          };
+
+          const intervening = taskRuns.slice(lastOwnIdx + 1).filter((r) => {
+            if (isOwnSameTurnConsult(r)) return false;
+            return r.provider !== request.provider || Boolean(r.sessionId && r.sessionId !== previousSessionId);
+          });
           if (intervening.length === 0) {
             resumeMode = 'same-model-delta';
           } else {
             resumeMode = 'peer-delta';
             const recentIntervening = intervening.slice(-4);
-            const perReplyLimit = recentIntervening.length === 1 ? 32_000 : 16_000;
-            const totalBudget = 48_000;
-            const maxUserChars = 1_200;
+            const perReplyLimit = recentIntervening.length === 1 ? 24_000 : 12_000;
+            const totalBudget = 32_000;
+            const maxUserChars = 1_000;
             const blocks: string[] = [];
             let usedChars = 0;
             // Prioritize newest peer turns so the most recent teammate reply is preserved intact
             for (let idx = recentIntervening.length - 1; idx >= 0; idx--) {
               const r = recentIntervening[idx];
-              const remaining = Math.max(4_000, totalBudget - usedChars);
+              const remaining = Math.max(3_000, totalBudget - usedChars);
               const replyCap = Math.min(perReplyLimit, remaining);
               const rawUser = r.userMessage.trim();
               const userPart =
@@ -4115,11 +4150,36 @@ export class HarnessOrchestrator extends EventEmitter {
                   ? `${rawUser.slice(0, maxUserChars)}\n[...用户原话过长，已保留前 ${maxUserChars} 字符]`
                   : rawUser;
               const rawReply = r.finalText.trim();
-              const replyPart =
-                rawReply.length > replyCap
-                  ? `${rawReply.slice(0, replyCap)}\n\n[...内容过长，已保留前 ${replyCap} 字符，原全文共 ${rawReply.length} 字符]`
-                  : rawReply;
-              const block = `### ${PROVIDER_DISPLAY[r.provider]}\n用户问：${userPart}\n回复内容：\n${replyPart}`;
+              let replyPart: string;
+              if (rawReply.length > 6_000) {
+                const handoff = extractHandoffBlock(rawReply);
+                if (handoff) {
+                  const bodyExcerpt = stripHandoffBlock(rawReply).slice(0, 1_800).trim();
+                  const combined = [
+                    bodyExcerpt ? `${bodyExcerpt}\n[...正文已精简]` : '',
+                    `#### 交接摘要\n${handoff}`,
+                    `[...完整长回复共 ${rawReply.length} 字符，如需细节请调用 project_memory_search 或查看对应输出文件]`,
+                  ]
+                    .filter(Boolean)
+                    .join('\n\n');
+                  replyPart = combined.length > replyCap ? `${combined.slice(0, replyCap)}…` : combined;
+                } else {
+                  replyPart =
+                    rawReply.length > replyCap
+                      ? `${rawReply.slice(0, replyCap)}\n\n[...内容过长，已保留前 ${replyCap} 字符，原全文共 ${rawReply.length} 字符；如需细节请用 project_memory_search]`
+                      : rawReply;
+                }
+              } else {
+                replyPart =
+                  rawReply.length > replyCap
+                    ? `${rawReply.slice(0, replyCap)}\n\n[...内容过长，已保留前 ${replyCap} 字符，原全文共 ${rawReply.length} 字符]`
+                    : rawReply;
+              }
+              const heading =
+                r.provider === request.provider
+                  ? `${PROVIDER_DISPLAY[r.provider]}（独立派发子会话）`
+                  : PROVIDER_DISPLAY[r.provider];
+              const block = `### ${heading}\n用户问：${userPart}\n回复内容：\n${replyPart}`;
               if (blocks.length > 0 && usedChars + block.length > totalBudget) break;
               blocks.push(block);
               usedChars += block.length + 4;
@@ -4221,6 +4281,46 @@ export class HarnessOrchestrator extends EventEmitter {
         request.peerBridgePrompt = lines.join('\n');
       }
 
+      // Session-scoped guidance hash deduplication: on resumed turns, skip re-injecting static
+      // tool/storage/literature/connector/memory manuals that this provider session has already seen
+      // unchanged (~7.6k chars saved per resumed turn!).
+      const hashGuidance = (text: string): string =>
+        createHash('sha256').update(text).digest('hex').slice(0, 16);
+      const normalizeComputeFingerprint = (text: string): string => {
+        const structuralLines = text
+          .split(/\r?\n/)
+          .filter((l) => l.startsWith('Routing policy:') || l.startsWith('- nodeId='))
+          .map((l) =>
+            l
+              .replace(/^Routing policy:\s*([a-z-]+).*$/i, 'Routing policy:$1')
+              .replace(/\d+(?:\.\d+)?%\s*busy/g, '?% busy')
+              .replace(/util\s*\d+(?:\.\d+)?%/g, 'util ?%')
+              .replace(/\d+(?:\.\d+)?\/\d+(?:\.\d+)?GB\s*(?:RAM|VRAM)\s*free/g, '?GB free')
+              .replace(/activeJobs=\d+/g, 'activeJobs=?')
+              .replace(/balance=[\d.]+\s*CCU/g, 'balance=? CCU')
+              .replace(/burn=[\d.]+\/hr/g, 'burn=?/hr')
+              .replace(/activeSessions=\d+/g, 'activeSessions=?')
+              .replace(/\s+/g, ' ')
+              .trim(),
+          );
+        return structuralLines.join('\n');
+      };
+
+      const isResumedSession = resumeMode !== 'full' && Boolean(previousSessionId);
+      const prevGuidanceKey = isResumedSession
+        ? `${request.taskId}:${request.provider}:${previousSessionId}`
+        : null;
+      const seenGuidance = prevGuidanceKey ? this.sessionGuidanceHashes.get(prevGuidanceKey) : undefined;
+      const pendingGuidanceHashes = new Map<string, string>(seenGuidance ?? []);
+      const shouldInjectGuidance = (slot: string, content: string, hashBasis = content): boolean => {
+        const h = hashGuidance(hashBasis);
+        if (isResumedSession && seenGuidance?.get(slot) === h) {
+          return false;
+        }
+        pendingGuidanceHashes.set(slot, h);
+        return true;
+      };
+
       // Always build strictly sanitized <compute_nodes> overview (covers local background queue + optional remote nodes)
       const effectiveComputePolicy: ComputePolicy =
         request.computePolicy ??
@@ -4235,6 +4335,7 @@ export class HarnessOrchestrator extends EventEmitter {
               daemonPort,
               runId: request.runId,
               workspaceId: request.workspaceId,
+              compact: isResumedSession,
             })) ?? undefined;
           const nasSummary = this.nasStorage.buildSanitizedPromptSummary();
           const gdriveSummary = this.gdriveStorage.buildSanitizedPromptSummary(
@@ -4242,9 +4343,23 @@ export class HarnessOrchestrator extends EventEmitter {
             Boolean(nasSummary),
           );
           const summaryParts: string[] = [];
-          if (computeSummary) summaryParts.push(computeSummary);
-          if (nasSummary) summaryParts.push(`<nas_storage>\n${nasSummary}\n</nas_storage>`);
-          if (gdriveSummary) summaryParts.push(`<gdrive_storage>\n${gdriveSummary}\n</gdrive_storage>`);
+          if (computeSummary) {
+            const computeFp = normalizeComputeFingerprint(computeSummary);
+            // Local Gemini/Codex need the fresh per-run `runId` endpoint line (already compact on resume),
+            // whereas VPS Claude uses MCP tools directly and can skip unchanged <compute_nodes> completely!
+            if (request.provider !== 'claude-vps') {
+              pendingGuidanceHashes.set('compute', hashGuidance(computeFp));
+              summaryParts.push(computeSummary);
+            } else if (shouldInjectGuidance('compute', computeSummary, computeFp)) {
+              summaryParts.push(computeSummary);
+            }
+          }
+          if (nasSummary && shouldInjectGuidance('nas', nasSummary)) {
+            summaryParts.push(`<nas_storage>\n${nasSummary}\n</nas_storage>`);
+          }
+          if (gdriveSummary && shouldInjectGuidance('gdrive', gdriveSummary)) {
+            summaryParts.push(`<gdrive_storage>\n${gdriveSummary}\n</gdrive_storage>`);
+          }
           if (summaryParts.length > 0) {
             request.computeContextSummary = summaryParts.join('\n\n');
           }
@@ -4260,7 +4375,7 @@ export class HarnessOrchestrator extends EventEmitter {
           daemonPort,
           workspaceId: request.workspaceId,
         });
-        if (litPrompt) {
+        if (litPrompt && shouldInjectGuidance('literature', litPrompt)) {
           request.literaturePrompt = litPrompt;
         }
         literatureBridge = {
@@ -4309,7 +4424,7 @@ export class HarnessOrchestrator extends EventEmitter {
           provider: request.provider,
           daemonPort,
         });
-        if (connectorPrompt) {
+        if (connectorPrompt && shouldInjectGuidance('connectors', connectorPrompt)) {
           request.connectorPrompt = connectorPrompt;
         }
         if (this.connectors.getEnabledConnectorIds().length > 0) {
@@ -4343,11 +4458,14 @@ export class HarnessOrchestrator extends EventEmitter {
 
       let contextMemoryBridge: ContextMemoryBridge | undefined;
       if (!request.noSessionPersistence) {
-        request.contextMemoryPrompt = this.contextMemory.buildPromptGuidance({
+        const cmPrompt = this.contextMemory.buildPromptGuidance({
           provider: request.provider,
           daemonPort,
           workspaceId: request.workspaceId,
         });
+        if (cmPrompt && shouldInjectGuidance('contextMemory', cmPrompt)) {
+          request.contextMemoryPrompt = cmPrompt;
+        }
         contextMemoryBridge = {
           virtualizeOutput: (req) =>
             this.contextMemory.virtualizeOutput({
@@ -4570,6 +4688,17 @@ export class HarnessOrchestrator extends EventEmitter {
         // This session has now seen the current research layers (via full context or <context_update>).
         // null clears the entry for linear tasks.
         this.store.setTaskContextHash(request.taskId, request.provider, researchHash ?? null);
+        // Record the guidance block hashes delivered to this session so subsequent resumed turns skip duplicates
+        if (pendingGuidanceHashes.size > 0) {
+          if (this.sessionGuidanceHashes.size >= 400) {
+            const oldestKey = this.sessionGuidanceHashes.keys().next().value;
+            if (oldestKey) this.sessionGuidanceHashes.delete(oldestKey);
+          }
+          this.sessionGuidanceHashes.set(
+            `${request.taskId}:${request.provider}:${result.sessionId}`,
+            pendingGuidanceHashes,
+          );
+        }
       }
 
       if (result.finalText) {

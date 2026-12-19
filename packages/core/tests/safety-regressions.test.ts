@@ -7,7 +7,7 @@ import { FileCheckpointManager } from '../src/runtime/file-checkpoint.js';
 import { readLabNotebook, saveLabNotebook } from '../src/storage/lab-notebook-store.js';
 import { JsonLineParser } from '../src/adapters/jsonl-parser.js';
 import { LocalMcpBridgeHandler } from '../src/bridge/local-mcp-server.js';
-import { validateReleaseDownloadUrl } from '../src/runtime/updater.js';
+import { validateReleaseDownloadUrl, verifyUpdateFeedSignature } from '../src/runtime/updater.js';
 import { isAllowedLocalOrigin, isAllowedLoopbackHost, startDaemonServer } from '../src/server/index.js';
 import WebSocket from 'ws';
 import { extractClientIp } from '../src/server/remote-gateway.js';
@@ -191,7 +191,7 @@ describe('Data-safety & security regression suite (v0.1.40)', () => {
   });
 
   it('blocks path-traversal in updater URL validation and enforces strict loopback CORS / Host / Content-Type guards', async () => {
-    // 1. Updater URL traversal blocked
+    // 1. Updater URL traversal, credential injection, and forged signature blocked
     expect(() =>
       validateReleaseDownloadUrl(
         'https://github.com/AronKenway/theteam/releases/download/../../../../attacker/repo/releases/download/v1/evil.exe',
@@ -204,6 +204,30 @@ describe('Data-safety & security regression suite (v0.1.40)', () => {
         'evil.exe',
       ),
     ).toThrow();
+    expect(() =>
+      validateReleaseDownloadUrl(
+        'https://dl.aronkenway.win/releases/0.1.53/../../evil/payload.exe',
+        'payload.exe',
+      ),
+    ).toThrow();
+    expect(() =>
+      validateReleaseDownloadUrl(
+        'https://dl.aronkenway.win/releases/%2e%2e/evil.exe',
+        'evil.exe',
+      ),
+    ).toThrow();
+    expect(() =>
+      validateReleaseDownloadUrl(
+        'https://user:pass@dl.aronkenway.win/releases/0.1.53/The.Team_0.1.53_x64-setup.exe',
+        'The.Team_0.1.53_x64-setup.exe',
+      ),
+    ).toThrow();
+    expect(
+      verifyUpdateFeedSignature(
+        Buffer.from('{"schema":1,"version":"9.9.9"}', 'utf8'),
+        Buffer.alloc(64, 0xaa).toString('base64'),
+      ),
+    ).toBe(false);
 
     // 2. Origin & Host allowlist helpers
     expect(isAllowedLocalOrigin('http://tauri.localhost')).toBe(true);

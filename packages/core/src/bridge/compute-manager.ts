@@ -2445,6 +2445,8 @@ export class ComputeManager {
     daemonPort?: number;
     runId?: string;
     workspaceId?: string;
+    /** Compact mode for resumed turns: omits static multi-line Guidelines manual, keeps live nodes + endpoint. */
+    compact?: boolean;
   }): Promise<string | null> {
     const nodes = params.policy === 'local-only' ? [] : this.store.listComputeNodes();
     const localPrefs = this.store.getLocalComputePreferences();
@@ -2544,10 +2546,29 @@ export class ComputeManager {
           ? `prefer-remote (auto-dispatch compute_run to preferred remote compute node; pass recommendedTarget="local" with estimatedMinutes < 30 to run quietly on local; nodeId="colab" always requires manual confirmation)`
           : `ask (local jobs estimated < 30 min with recommendedTarget="local" run quietly with ZERO card/popup; jobs estimated >= 30 min or targeting remote show an inline Compute Routing Card highlighting your recommendedTarget with a 40s auto-confirm countdown; nodeId="colab" always requires manual confirmation)`;
 
+    const localLine = `- nodeId="local" name="本机设备": ${local.cpuCores ?? '?'} CPU cores (${local.cpuPercent ?? '?'}% busy), ${local.memoryTotalMB && local.memoryUsedMB !== undefined ? `${((local.memoryTotalMB - local.memoryUsedMB) / 1024).toFixed(1)}/${(local.memoryTotalMB / 1024).toFixed(0)}GB RAM free` : ''}, GPU: ${localGpuStr}${localRuntimes ? `, runtimes: ${localRuntimes}` : ''}, activeJobs=${local.activeJobsCount}.`;
+
+    if (params.compact) {
+      const compactLines = [
+        '<compute_nodes>',
+        `Routing policy: ${params.policy === 'local-only' || !hasAnyRemote ? 'local-only' : params.policy}.`,
+        localLine,
+        ...remoteLines,
+      ];
+      if (params.provider !== 'claude-vps') {
+        const apiBase = `http://127.0.0.1:${params.daemonPort ?? 47821}`;
+        compactLines.push(
+          `Dispatch endpoint (this turn): POST ${apiBase}/api/compute/ai-dispatch with runId="${params.runId ?? ''}", workspaceId="${params.workspaceId ?? ''}", waitSeconds=${syncWait}.`,
+        );
+      }
+      compactLines.push('</compute_nodes>');
+      return compactLines.join('\n');
+    }
+
     const lines = [
       '<compute_nodes>',
       `Routing policy: ${policyDesc}.`,
-      `- nodeId="local" name="本机设备": ${local.cpuCores ?? '?'} CPU cores (${local.cpuPercent ?? '?'}% busy), ${local.memoryTotalMB && local.memoryUsedMB !== undefined ? `${((local.memoryTotalMB - local.memoryUsedMB) / 1024).toFixed(1)}/${(local.memoryTotalMB / 1024).toFixed(0)}GB RAM free` : ''}, GPU: ${localGpuStr}${localRuntimes ? `, runtimes: ${localRuntimes}` : ''}, activeJobs=${local.activeJobsCount}.`,
+      localLine,
       ...remoteLines,
       'Guidelines:',
       '1. Keep code editing, reading, git, and quick 1–5s dev checks in workspace_shell.',

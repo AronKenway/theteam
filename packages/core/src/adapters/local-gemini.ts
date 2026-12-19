@@ -37,6 +37,7 @@ export function createGeminiStreamState(initialSessionId?: string): GeminiStream
 
 const AGY_VARIANT_EFFORTS: Record<string, string[]> = {
   'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'],
+  'gemini-helium': ['low', 'medium', 'high', 'xhigh'],
   'gemini-4-hydrogen': ['low', 'medium', 'high', 'xhigh'],
   'gemini-4-carbon': ['low', 'medium', 'high'],
   'gemini-4-argon': ['low', 'medium', 'high'],
@@ -76,7 +77,7 @@ export function buildAgyArgs(
     '--dangerously-skip-permissions',
   ];
 
-  const rawModel = request.model?.trim() || '';
+  const rawModel = (request.model?.trim() || '').replace(/^gemini-4-helium(?=-|$)/i, 'gemini-helium');
   const clampedEffort =
     request.effort === 'persistent' || request.effort === 'ultra' || request.effort === 'max'
       ? 'xhigh'

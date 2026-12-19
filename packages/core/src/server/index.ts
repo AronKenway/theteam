@@ -479,13 +479,17 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         if (opts.isRemote) {
           return sendJson(res, 403, { error: '远程设备不可触发宿主机安装包下载与升级，请在电脑桌面端操作。' });
         }
-        // Always resolve the official installer URL authoritatively on the server from latest GitHub release
-        // rather than blindly trusting a client-supplied downloadUrl.
+        // Always resolve the official installer URL, size, and SHA-256 authoritatively on the server
+        // from the verified update manifest (or GitHub transition fallback) rather than trusting client input.
         const latest = await checkForAppUpdate({ product: 'desktop' });
         if (!latest.downloadUrl || !latest.assetName) {
-          return sendJson(res, 400, { error: '当前没有可用的官方 Windows 安装包' });
+          return sendJson(res, 400, { error: '当前没有可用的官方 Windows 安装包（或更新清单验签未通过）' });
         }
-        const progress = startDownloadAndInstallUpdate(latest.downloadUrl, latest.assetName);
+        const progress = startDownloadAndInstallUpdate(latest.downloadUrl, latest.assetName, {
+          expectedSha256: latest.sha256,
+          expectedSize: latest.assetSize,
+          product: 'desktop',
+        });
         return sendJson(res, 202, progress);
       }
 

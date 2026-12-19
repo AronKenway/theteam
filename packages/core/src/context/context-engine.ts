@@ -101,7 +101,7 @@ export function extractHandoffBlock(text: string): string | null {
   return inner || null;
 }
 
-function stripHandoffBlock(text: string): string {
+export function stripHandoffBlock(text: string): string {
   const startIdx = text.indexOf(HANDOFF_START_MARKER);
   if (startIdx === -1) return text.trim();
   const endIdx = text.indexOf(HANDOFF_END_MARKER, startIdx + HANDOFF_START_MARKER.length);
@@ -763,19 +763,21 @@ export class ContextEngine {
 
     if (request.requireStructuredHandoff) {
       parts.push(
-        [
-          '<handoff_protocol>',
-          '完成本次任务后，请在回复末尾附上一段简明的结构化交接摘要（供下一轮其他模型接手），严格包裹在如下标记之间：',
-          HANDOFF_START_MARKER,
-          '## 本轮完成',
-          '- ...',
-          '## 关键改动与决策',
-          '- ...',
-          '## 待办与风险',
-          '- ...',
-          HANDOFF_END_MARKER,
-          '</handoff_protocol>',
-        ].join('\n'),
+        mode === 'full'
+          ? [
+              '<handoff_protocol>',
+              '完成本次任务后，请在回复末尾附上一段简明的结构化交接摘要（供下一轮其他模型接手），严格包裹在如下标记之间：',
+              HANDOFF_START_MARKER,
+              '## 本轮完成',
+              '- ...',
+              '## 关键改动与决策',
+              '- ...',
+              '## 待办与风险',
+              '- ...',
+              HANDOFF_END_MARKER,
+              '</handoff_protocol>',
+            ].join('\n')
+          : `<handoff_protocol>回复末尾继续附简明交接摘要，包裹在 ${HANDOFF_START_MARKER} 与 ${HANDOFF_END_MARKER} 之间。</handoff_protocol>`,
       );
     }
 

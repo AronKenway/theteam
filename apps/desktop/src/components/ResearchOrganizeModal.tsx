@@ -41,7 +41,8 @@ interface ModelOption {
 }
 
 const MODEL_OPTIONS: ModelOption[] = [
-  { id: 'gemini-hydrogen', label: 'Gemini 4 Hydrogen（默认 · 轻快省额度）', provider: 'gemini-local', model: 'gemini-4-hydrogen' },
+  { id: 'gemini-helium', label: 'Gemini Helium（默认 · 新一代轻快省额度）', provider: 'gemini-local', model: 'gemini-helium' },
+  { id: 'gemini-hydrogen', label: 'Gemini 4 Hydrogen（本地 · 轻量旧版）', provider: 'gemini-local', model: 'gemini-4-hydrogen' },
   { id: 'gemini-neon', label: 'Gemini 4 Neon（本地 · 均衡梳理）', provider: 'gemini-local', model: 'gemini-4-neon' },
   { id: 'gemini-carbon', label: 'Gemini 4 Carbon（本地 · 深度架构）', provider: 'gemini-local', model: 'gemini-4-carbon' },
   { id: 'claude-haiku', label: 'Claude Haiku（VPS · 轻量快速）', provider: 'claude-vps', model: 'haiku' },
@@ -56,7 +57,7 @@ const STATUS_LABEL: Record<ResearchNodeStatus, string> = {
   rejected: '已淘汰',
 };
 
-const STORAGE_KEY = 'theteam_research_org_model_v1';
+const STORAGE_KEY = 'theteam_research_org_model_v2';
 
 export const ResearchOrganizeModal: React.FC<ResearchOrganizeModalProps> = ({
   open,
@@ -87,7 +88,7 @@ export const ResearchOrganizeModal: React.FC<ResearchOrganizeModalProps> = ({
     } catch {
       // ignore
     }
-    return 'gemini-hydrogen';
+    return 'gemini-helium';
   });
   const [userHint, setUserHint] = useState('');
   const [proposing, setProposing] = useState(false);

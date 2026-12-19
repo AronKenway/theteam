@@ -956,9 +956,8 @@ export class VpsClaudeAdapter implements WorkerAdapter {
       ctx.dispatchPeer && request.permission !== 'read-only'
         ? 'When the user wants another model to actually do work (write code, run tests, package), call `mcp__myharness__peer_dispatch` instead of asking the user to @-mention it; it starts a real run for that model with your permission level and returns a runId (check it with `mcp__myharness__peer_dispatch_status`, and if your plan changes you may cancel only your own dispatched sub-run with `mcp__myharness__peer_dispatch_cancel`). Writing "@gemini" or "@codex" in your reply does NOT dispatch anything.'
         : '',
-      request.attachments?.length
-        ? 'The user attached local files/screenshots/videos/documents in <attached_files>. Office/PDF documents (DOCX/PPTX/XLSX/PDF) are auto-extracted; call `mcp__myharness__workspace_read_attachment` with the given filename to inspect images, video keyframes, or full/paginated document text (works even in read-only mode).'
-        : '',
+      'The user may attach local files/screenshots/videos/documents in <attached_files>. Office/PDF documents (DOCX/PPTX/XLSX/PDF) are auto-extracted; call `mcp__myharness__workspace_read_attachment` with the given filename to inspect images, video keyframes, or full/paginated document text (works even in read-only mode).',
+      'When calling tools, invoke them directly without preamble or keep any transition note to one short line; never write a full opening greeting/acknowledgment before tool calls and then repeat it again in your final answer.',
       ctx.computeBridge
         ? 'Unified local + remote compute tools (`mcp__myharness__compute_status`, `compute_run`, `compute_job_logs`, `compute_kill_job`, `compute_sync_pull`) are available per <compute_nodes>. Use `compute_run` for MATLAB/Python/heavy simulations so short runs return inline (~60s) and longer runs automatically detach to the zero-token background watchdog without timing out.'
         : '',

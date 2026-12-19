@@ -65,8 +65,15 @@ interface SummaryModelOption {
 
 const SUMMARY_MODEL_OPTIONS: SummaryModelOption[] = [
   {
+    id: 'gemini-helium-low',
+    label: 'Gemini Helium · Low（默认 · 新一代最轻最省额度）',
+    shortLabel: 'Gemini Helium',
+    provider: 'gemini-local',
+    model: 'gemini-helium',
+  },
+  {
     id: 'gemini-hydrogen-low',
-    label: 'Gemini 4 Hydrogen · Low（默认 · 最轻最省额度）',
+    label: 'Gemini 4 Hydrogen · Low（本地 · 轻量旧版）',
     shortLabel: 'Gemini 4 Hydrogen',
     provider: 'gemini-local',
     model: 'gemini-4-hydrogen',
@@ -152,7 +159,7 @@ function triggerFileDownload(filename: string, content: string, mimeType: string
   window.setTimeout(() => URL.revokeObjectURL(url), 1500);
 }
 
-const STORAGE_MODEL_PREF_KEY = 'theteam_journal_summary_model_v2';
+const STORAGE_MODEL_PREF_KEY = 'theteam_journal_summary_model_v3';
 
 export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
   open,
@@ -173,7 +180,7 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
     } catch {
       // ignore
     }
-    return 'gemini-hydrogen-low';
+    return 'gemini-helium-low';
   });
   const selectedModelOpt = useMemo(
     () => SUMMARY_MODEL_OPTIONS.find((o) => o.id === modelOptionId) ?? SUMMARY_MODEL_OPTIONS[0],
@@ -1296,7 +1303,7 @@ export const WorkJournalModal: React.FC<WorkJournalModalProps> = ({
                       {digestDate} 还没有工作日记
                     </h3>
                     <p className="text-xs leading-relaxed text-[var(--text-muted)]">
-                      默认使用本地 <span className="font-medium text-[var(--text-primary)]">Gemini 4 Hydrogen (Low)</span>{' '}
+                      默认使用本地 <span className="font-medium text-[var(--text-primary)]">Gemini Helium (Low)</span>{' '}
                       用轻松自然的第一人称日记帮你简短回顾今天真正推进的事，不写长篇 AI 汇报（详细公式和数据表留给「科研实验记录本」）。每晚 21:00 后三剑客也会轻声提醒你记一笔。
                     </p>
                   </div>

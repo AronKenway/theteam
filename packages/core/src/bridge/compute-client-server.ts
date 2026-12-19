@@ -956,11 +956,20 @@ export async function startComputeClientServer(
         return sendJson(res, 200, info);
       }
       if (method === 'POST' && pathname === '/api/app/update/start') {
-        const body = await readJsonBody<{ downloadUrl?: string; assetName?: string }>(req);
-        if (!body.downloadUrl || !body.assetName) {
-          return sendJson(res, 400, { error: 'downloadUrl 和 assetName 不能为空' });
+        // Resolve installer URL, size, and SHA-256 authoritatively from verified update feed
+        // (with GitHub Releases transition fallback) rather than trusting client-supplied URLs.
+        const latest = await checkForAppUpdate({
+          product: 'compute-client',
+          currentVersion: options.version,
+        });
+        if (!latest.downloadUrl || !latest.assetName) {
+          return sendJson(res, 400, { error: '当前没有可用的算力客户端安装包（或更新清单验签未通过）' });
         }
-        const progress = startDownloadAndInstallUpdate(body.downloadUrl, body.assetName);
+        const progress = startDownloadAndInstallUpdate(latest.downloadUrl, latest.assetName, {
+          expectedSha256: latest.sha256,
+          expectedSize: latest.assetSize,
+          product: 'compute-client',
+        });
         return sendJson(res, 200, progress);
       }
       if (method === 'GET' && pathname === '/api/app/update/status') {

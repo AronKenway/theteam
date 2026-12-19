@@ -786,4 +786,169 @@ describe('peer_dispatch end to end', () => {
     // User's own Codex run finished completely untouched!
     expect(store.getRun(userCodex.id)?.status).toBe('completed');
   });
+
+  it('deduplicates same-turn peer_consult & unchanged tool guidance on resume, and isolates fresh peer_dispatch sessions', async () => {
+    const dataDir = makeTempDir('myharness-rotfix-data-');
+    const repoDir = makeTempDir('myharness-rotfix-repo-');
+    const store = new HarnessStore(dataDir);
+    stores.push(store);
+    const events: NormalizedEvent[] = [];
+
+    const claudePrompts: string[] = [];
+    const claudePrevSessions: Array<string | undefined> = [];
+    let claudeCallIdx = 0;
+
+    const claude: WorkerAdapter = {
+      id: 'claude-vps',
+      async checkHealth(): Promise<ProviderHealth> {
+        return { provider: 'claude-vps', available: true };
+      },
+      async run(request: RunRequest, ctx: RunExecutionContext): Promise<WorkerRunResult> {
+        claudeCallIdx += 1;
+        claudePrompts.push(ctx.renderedPrompt);
+        claudePrevSessions.push(ctx.previousSessionId);
+
+        if (claudeCallIdx === 1) {
+          // Turn 1: establish main session and call peer_consult to Gemini mid-turn
+          const consult = await ctx.consultPeer!({
+            peer: 'gemini-local',
+            question: '请帮我复核公式 A',
+          });
+          expect(consult.ok).toBe(true);
+          expect(consult.response).toContain('SAME_TURN_CONSULT_SECRET_PAYLOAD');
+          return {
+            sessionId: 'sess-claude-main',
+            finalText: '已根据 Gemini 建议完成初稿。',
+            exitCode: 0,
+          };
+        }
+
+        if (request.dispatch) {
+          // Isolated fresh worker run dispatched back to Claude: huge body + concise Handoff
+          const noisyBody = 'RAW_TOOL_LOG_LINE\n'.repeat(500);
+          return {
+            sessionId: 'sess-claude-dirty-worker',
+            finalText: `${noisyBody}\n<!-- MYHARNESS_HANDOFF_START -->\n## 本轮完成\n- 独立复核 42 个脚本全部通过\n<!-- MYHARNESS_HANDOFF_END -->`,
+            exitCode: 0,
+          };
+        }
+
+        return {
+          sessionId: ctx.previousSessionId ?? 'sess-claude-main',
+          finalText: '收到，继续推进。',
+          exitCode: 0,
+        };
+      },
+    };
+
+    const gemini: WorkerAdapter = {
+      id: 'gemini-local',
+      async checkHealth(): Promise<ProviderHealth> {
+        return { provider: 'gemini-local', available: true };
+      },
+      async run(request: RunRequest, ctx: RunExecutionContext): Promise<WorkerRunResult> {
+        if (request.userMessage.includes('复核公式 A')) {
+          return { finalText: 'SAME_TURN_CONSULT_SECRET_PAYLOAD: 公式无误。', exitCode: 0 };
+        }
+        // User asks Gemini to dispatch a heavy fresh verification task back to Claude
+        const child = await ctx.dispatchPeer!({
+          peer: 'claude-vps',
+          instruction: '核对全部 42 个脚本并输出复核报告',
+        });
+        await waitUntil(() => ctx.getPeerRunStatus!(child.runId)?.status === 'completed', 5000);
+        return { sessionId: 'sess-gemini-1', finalText: '已派发给 Claude 核对完毕。', exitCode: 0 };
+      },
+    };
+
+    const orchestrator = new HarnessOrchestrator(store, [claude, gemini]);
+    orchestrator.on('event', (ev: NormalizedEvent) => events.push(ev));
+    // Stub local metrics with changing CPU% between turns to prove structural fingerprint ignores jitter
+    let cpuTick = 10;
+    orchestrator.compute.getLocalMetrics = async () => {
+      cpuTick += 7;
+      return {
+        nodeId: 'local',
+        name: 'Local',
+        online: true,
+        os: 'win32',
+        cpuCores: 16,
+        cpuPercent: cpuTick,
+        memoryTotalMB: 65536,
+        memoryUsedMB: 20000 + cpuTick * 10,
+        gpus: [],
+        runtimes: { python: 'Python 3.12' },
+        activeJobsCount: 0,
+        collectedAt: new Date().toISOString(),
+      };
+    };
+
+    const ws = store.createWorkspace({ name: 'RotFixRepo', rootPath: repoDir });
+    const task = store.createTask(ws.id, 'Context Rot Regression');
+
+    // Turn 1 (fresh): full guidance blocks emitted + mid-turn peer_consult
+    const r1 = await orchestrator.startRun({
+      workspaceId: ws.id,
+      taskId: task.id,
+      provider: 'claude-vps',
+      permission: 'full-auto',
+      sessionStrategy: 'fresh',
+      userMessage: '先出第一版方案',
+      requireStructuredHandoff: true,
+    });
+    await waitUntil(() => events.some((e) => e.type === 'run.completed' && e.runId === r1.id), 5000);
+    expect(claudePrompts[0]).toContain('<compute_nodes>');
+    expect(claudePrompts[0]).toContain('<context_memory_tools>');
+    expect(claudePrompts[0]).toContain('## 本轮完成');
+
+    // Turn 2 (resume): MUST NOT re-inject Turn 1's same-turn peer_consult OR repeat unchanged tool manuals!
+    const r2 = await orchestrator.startRun({
+      workspaceId: ws.id,
+      taskId: task.id,
+      provider: 'claude-vps',
+      permission: 'full-auto',
+      sessionStrategy: 'resume',
+      userMessage: '所以最后让我读哪份文件',
+      requireStructuredHandoff: true,
+    });
+    await waitUntil(() => events.some((e) => e.type === 'run.completed' && e.runId === r2.id), 5000);
+    expect(claudePrevSessions[1]).toBe('sess-claude-main');
+    expect(claudePrompts[1]).not.toContain('SAME_TURN_CONSULT_SECRET_PAYLOAD');
+    expect(claudePrompts[1]).not.toContain('<peer_updates>');
+    expect(claudePrompts[1]).not.toContain('<compute_nodes>');
+    expect(claudePrompts[1]).not.toContain('<context_memory_tools>');
+    expect(claudePrompts[1]).not.toContain('## 本轮完成'); // compact 1-line handoff reminder
+    expect(claudePrompts[1]).toContain('<handoff_protocol>');
+
+    // Turn 3 (Gemini -> fresh peer_dispatch to Claude): dirty worker session MUST NOT hijack main session!
+    const r3 = await orchestrator.startRun({
+      workspaceId: ws.id,
+      taskId: task.id,
+      provider: 'gemini-local',
+      permission: 'full-auto',
+      sessionStrategy: 'fresh',
+      userMessage: '让 Claude 去核对 42 个脚本',
+      requireStructuredHandoff: false,
+    });
+    await waitUntil(() => events.some((e) => e.type === 'run.completed' && e.runId === r3.id), 5000);
+    expect(store.getTask(task.id)?.providerSessions['claude-vps']).toBe('sess-claude-main');
+
+    // Turn 4 (resume Claude): still resumes clean `sess-claude-main`, and receives concise Handoff summary of dirty worker!
+    const r4 = await orchestrator.startRun({
+      workspaceId: ws.id,
+      taskId: task.id,
+      provider: 'claude-vps',
+      permission: 'full-auto',
+      sessionStrategy: 'resume',
+      userMessage: '总结一下核对结论',
+      requireStructuredHandoff: true,
+    });
+    await waitUntil(() => events.some((e) => e.type === 'run.completed' && e.runId === r4.id), 5000);
+    const turn4Prompt = claudePrompts[claudePrompts.length - 1];
+    expect(claudePrevSessions[claudePrevSessions.length - 1]).toBe('sess-claude-main');
+    expect(turn4Prompt).toContain('<peer_updates>');
+    expect(turn4Prompt).toContain('独立复核 42 个脚本全部通过');
+    expect(turn4Prompt).toContain('交接摘要');
+    // Compacted instead of dumping all 9000+ chars of RAW_TOOL_LOG_LINE!
+    expect(turn4Prompt.length).toBeLessThan(4500);
+  });
 });
