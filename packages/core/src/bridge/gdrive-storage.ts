@@ -203,7 +203,7 @@ export function resolveSharedStorageBackend(params: {
   explicit?: SharedStorageSelector;
   nodeId: string;
   node?: ComputeNode | null;
-  nasConfig: Pick<NasStorageConfig, 'enabled' | 'host'>;
+  nasConfig: Pick<NasStorageConfig, 'enabled' | 'host' | 'fallbackHost'>;
   gdriveConfig: Pick<GDriveStorageConfig, 'enabled' | 'authenticated' | 'nodePreferredStorage'>;
 }): SharedStorageBackend | null {
   const nasReady = Boolean(params.nasConfig.enabled && params.nasConfig.host?.trim());
@@ -222,13 +222,15 @@ export function resolveSharedStorageBackend(params: {
     return nasReady ? 'nas' : null;
   }
 
-  // Private off-campus compute node (Tailscale 100.x direct host while NAS is campus-only RFC1918)
+  // Private off-campus compute node (Tailscale 100.x direct host while NAS is campus-only RFC1918
+  // with NO external/Tailscale fallbackHost configured)
   if (
     gdriveReady &&
     params.node &&
     params.node.connectionMode === 'direct' &&
     isTailscaleCgnatHost(params.node.directHost) &&
-    isRfc1918Host(params.nasConfig.host)
+    isRfc1918Host(params.nasConfig.host) &&
+    !params.nasConfig.fallbackHost?.trim()
   ) {
     return 'gdrive';
   }

@@ -13,6 +13,7 @@ import {
   normalizeNasPath,
   parseSftpLsLongOutput,
   parseSftpLsSizes,
+  resolveNasEffectiveHost,
   sanitizeNasSlug,
 } from '../src/bridge/nas-storage.js';
 import { HarnessStore } from '../src/storage/workspace-store.js';
@@ -426,6 +427,90 @@ describe('NAS Shared Transfer & Archive Storage Hub (SFTP datatransfer)', () => 
     expect(exitedIds).toContain('nas-testjob02');
 
     unsub();
+    store.close();
+  });
+
+  it('prefers LAN primary host when reachable, falls back to Tailscale fallbackHost when unreachable, and forwards fallbackHost to remote nodes', async () => {
+    // 1. Primary LAN host reachable -> stays on 10.101.8.6 (never touches fallback!)
+    const probedLan: string[] = [];
+    const lanRes = await resolveNasEffectiveHost({
+      host: '10.101.8.6',
+      fallbackHost: '100.94.54.115',
+      port: 2222,
+      probeFn: async (h) => {
+        probedLan.push(h);
+        return h === '10.101.8.6';
+      },
+    });
+    expect(lanRes).toEqual({ host: '10.101.8.6', usedFallback: false });
+    expect(probedLan).toEqual(['10.101.8.6']);
+
+    // 2. Off-campus node: primary LAN host unreachable -> falls back seamlessly to 100.94.54.115
+    const probedOffCampus: string[] = [];
+    const fbRes = await resolveNasEffectiveHost({
+      host: '10.101.8.6',
+      fallbackHost: '100.94.54.115',
+      port: 2222,
+      probeFn: async (h) => {
+        probedOffCampus.push(h);
+        return h === '100.94.54.115';
+      },
+    });
+    expect(fbRes).toEqual({ host: '100.94.54.115', usedFallback: true });
+    expect(probedOffCampus).toEqual(['10.101.8.6', '100.94.54.115']);
+
+    // 3. Store persistence + forwarding fallbackHost in /nas/test payload
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'theteam-nas-fallback-'));
+    tempDirs.push(dataDir);
+    const store = new HarnessStore(dataDir);
+    const node = store.saveComputeNode({
+      name: '私人 5070 算力机',
+      connectionMode: 'direct',
+      directHost: '100.89.149.71',
+      agentPort: 47921,
+      workRoot: 'D:\\theteam-compute',
+      authToken: 'tok-5070',
+    });
+
+    const mockCompute = {
+      requestNode: vi.fn(async (_nodeId: string, _method: string, route: string, body: Record<string, unknown>) => {
+        expect(route).toBe('/nas/test');
+        const nasPayload = body.nas as Record<string, unknown>;
+        expect(nasPayload.host).toBe('10.101.8.6');
+        expect(nasPayload.fallbackHost).toBe('100.94.54.115');
+        return {
+          status: 200,
+          data: {
+            ok: true,
+            resolvedHost: '100.94.54.115',
+            usedFallback: true,
+            latencyMs: 320,
+            uploadMBps: 14.5,
+            directories: ['_inbox', 'projects', '_staging'],
+            detail: '直连 NAS SFTP 正常（备用地址 100.94.54.115 · 实测 14.5 MB/s）',
+          },
+        };
+      }),
+    } as unknown as ComputeManager;
+
+    const nasMgr = new NasStorageManager(store, mockCompute);
+    const saved = nasMgr.saveConfig({
+      enabled: true,
+      host: '10.101.8.6',
+      fallbackHost: '100.94.54.115',
+      port: 2222,
+      username: 'datatransfer',
+      authMethod: 'password',
+      password: 'demo-password',
+    });
+    expect(saved.fallbackHost).toBe('100.94.54.115');
+
+    const testRes = await nasMgr.testConnection(node.id);
+    expect(testRes.ok).toBe(true);
+    expect(testRes.resolvedHost).toBe('100.94.54.115');
+    expect(testRes.usedFallback).toBe(true);
+    expect(testRes.uploadMBps).toBe(14.5);
+
     store.close();
   });
 });

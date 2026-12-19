@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import type { NormalizedEvent } from '@theteam/shared';
 import { QuestionGate } from '../src/runtime/question-gate.js';
+import { HarnessOrchestrator, looksLikeDroppedAskCardPromise } from '../src/runtime/orchestrator.js';
+import { HarnessStore } from '../src/storage/workspace-store.js';
+import type { WorkerAdapter } from '../src/adapters/types.js';
 import { LocalMcpBridgeHandler } from '../src/bridge/local-mcp-server.js';
 import {
   AGY_ASK_HOOK_ENTRY_NAME,
@@ -474,6 +477,92 @@ describe('Mid-turn Interactive Question Gate & MCP ask_user_question', () => {
     } finally {
       await bridge.close();
       fs.rmSync(wsRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('auto-recovers when Gemini promises an interactive choice card in prose without emitting ask_question', async () => {
+    expect(looksLikeDroppedAskCardPromise('完整设计书已落盘。\n\n请直接在下方弹出的交互选择卡中拍板推进细节：')).toBe(true);
+    expect(looksLikeDroppedAskCardPromise('现在我调用原生交互选择卡，请你拍板以下 4 个关键决策：')).toBe(true);
+    expect(looksLikeDroppedAskCardPromise('本轮重构已完成，全部 207 个单测通过。')).toBe(false);
+
+    const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'theteam-q-recover-data-'));
+    const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'theteam-q-recover-ws-'));
+    const store = new HarnessStore(tmpData);
+    try {
+      const ws = store.createWorkspace({ name: 'RecoverWs', rootPath: tmpWs });
+      const task = store.createTask(ws.id, 'Gemini Ask Recovery');
+
+      let calls = 0;
+      let resumedSid: string | undefined;
+      let receivedRecoveryPrompt = '';
+      const fakeGemini: WorkerAdapter = {
+        id: 'gemini-local',
+        checkHealth: async () => ({ provider: 'gemini-local', available: true, detail: 'ok' }),
+        run: async (req, ctx) => {
+          calls++;
+          if (calls === 1) {
+            const text = '方案已经整理完毕。\n\n请直接在下方弹出的交互选择卡中拍板推进细节：';
+            ctx.emit({ type: 'text.delta', runId: req.runId, delta: text, ts: Date.now() });
+            return { sessionId: 'agy-sess-recover-1', finalText: text, exitCode: 0 };
+          }
+          resumedSid = ctx.previousSessionId;
+          receivedRecoveryPrompt = ctx.renderedPrompt;
+          const answer = await ctx.askUserQuestion!({
+            runId: req.runId,
+            provider: 'gemini-local',
+            title: '拍板细节',
+            questions: [{ question: '先做哪一项？', options: ['(推荐) A', 'B'] }],
+          });
+          const reply = `已收到选择：${answer.answers[0]?.selectedOptions[0]}`;
+          ctx.emit({ type: 'text.delta', runId: req.runId, delta: reply, ts: Date.now() });
+          return { sessionId: 'agy-sess-recover-1', finalText: reply, exitCode: 0 };
+        },
+      };
+
+      const orch = new HarnessOrchestrator(store, [fakeGemini]);
+      let questionFired = 0;
+      let resolveDone!: () => void;
+      const donePromise = new Promise<void>((r) => {
+        resolveDone = r;
+      });
+      orch.on('event', (ev: NormalizedEvent) => {
+        if (ev.type === 'question.required') {
+          questionFired++;
+          orch.questions.resolve(ev.request.questionId, {
+            cancelled: false,
+            answers: [
+              {
+                questionIndex: 0,
+                question: ev.request.questions[0].question,
+                selectedOptions: ['(推荐) A'],
+              },
+            ],
+          });
+        } else if (ev.type === 'run.completed' || ev.type === 'run.error') {
+          resolveDone();
+        }
+      });
+
+      const run = await orch.startRun({
+        workspaceId: ws.id,
+        taskId: task.id,
+        provider: 'gemini-local',
+        permission: 'full-auto',
+        sessionStrategy: 'fresh',
+        userMessage: '帮我设计新架构并让我拍板',
+      });
+      await donePromise;
+
+      expect(calls).toBe(2);
+      expect(resumedSid).toBe('agy-sess-recover-1');
+      expect(receivedRecoveryPrompt).toContain('ask_question');
+      expect(questionFired).toBe(1);
+      const savedRun = store.getRun(run.id);
+      expect(savedRun?.finalText).toContain('已收到选择：(推荐) A');
+    } finally {
+      store.close();
+      fs.rmSync(tmpData, { recursive: true, force: true });
+      fs.rmSync(tmpWs, { recursive: true, force: true });
     }
   });
 });

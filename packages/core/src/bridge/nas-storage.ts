@@ -1,6 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -186,7 +187,60 @@ async function computeFileSha256(filePath: string): Promise<string> {
   });
 }
 
+const NAS_HOST_CACHE_TTL_MS = 60_000;
+
+/**
+ * Fast non-blocking TCP reachability probe used to pick LAN primary vs Tailscale/external fallback.
+ * On campus Gigabit LAN, primary responds in ~1-3 ms; off-campus fails/times out in <= 1.5s and
+ * immediately switches to the fallback host.
+ */
+export async function probeTcpReachable(host: string, port: number, timeoutMs = 1500): Promise<boolean> {
+  const cleanHost = host.trim();
+  if (!cleanHost) return false;
+  return await new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(ok);
+    };
+    const socket = net.createConnection({ host: cleanHost, port });
+    socket.setTimeout(Math.max(200, timeoutMs));
+    socket.once('connect', () => finish(true));
+    socket.once('timeout', () => finish(false));
+    socket.once('error', () => finish(false));
+  });
+}
+
+export async function resolveNasEffectiveHost(params: {
+  host: string;
+  fallbackHost?: string;
+  port: number;
+  probeFn?: (host: string, port: number, timeoutMs: number) => Promise<boolean>;
+  primaryTimeoutMs?: number;
+  fallbackTimeoutMs?: number;
+}): Promise<{ host: string; usedFallback: boolean }> {
+  const primary = params.host.trim();
+  const fallback = params.fallbackHost?.trim() || '';
+  if (!fallback || fallback === primary) {
+    return { host: primary, usedFallback: false };
+  }
+  const probe = params.probeFn ?? probeTcpReachable;
+  const primaryOk = await probe(primary, params.port, params.primaryTimeoutMs ?? 1500);
+  if (primaryOk) {
+    return { host: primary, usedFallback: false };
+  }
+  const fallbackOk = await probe(fallback, params.port, params.fallbackTimeoutMs ?? 4500);
+  if (fallbackOk) {
+    return { host: fallback, usedFallback: true };
+  }
+  return { host: primary, usedFallback: false };
+}
+
 export class NasStorageManager {
+  private readonly localHostCache = new Map<string, { host: string; usedFallback: boolean; expiresAt: number }>();
+
   constructor(
     private readonly store: HarnessStore,
     private readonly compute: ComputeManager,
@@ -204,8 +258,9 @@ export class NasStorageManager {
     const cfg = this.store.getNasStorageConfig();
     if (!cfg.enabled || !cfg.host) return null;
     const smbHint = cfg.smbBrowsePath ? ` (Windows SMB browse: ${cfg.smbBrowsePath})` : '';
+    const fallbackHint = cfg.fallbackHost ? `, auto-fallback: ${cfg.fallbackHost}` : '';
     const lines = [
-      `NAS Shared Transfer Hub "${cfg.name}" is ENABLED via SFTP (${cfg.username}@${cfg.host}:${cfg.port}${smbHint}).`,
+      `NAS Shared Transfer Hub "${cfg.name}" is ENABLED via SFTP (${cfg.username}@${cfg.host}:${cfg.port}${fallbackHint}${smbHint}).`,
       '  - Directory conventions inside chroot:',
       '    * /_inbox/<project>/ : shared input datasets/meshes uploaded for cross-machine access',
       '    * /projects/<project>/<member>/<YYYYMMDD_HHMM>_<label>_<node>/ : archived compute outputs + manifest.json',
@@ -219,6 +274,7 @@ export class NasStorageManager {
   }
 
   saveConfig(input: SaveNasStorageInput): NasStorageConfig {
+    this.localHostCache.clear();
     return this.store.saveNasStorageConfig(input);
   }
 
@@ -230,6 +286,7 @@ export class NasStorageManager {
 
   private getRequiredNasPayload(): {
     host: string;
+    fallbackHost?: string;
     port: number;
     username: string;
     authMethod: 'key' | 'password';
@@ -250,6 +307,7 @@ export class NasStorageManager {
     }
     return {
       host: cfg.host,
+      fallbackHost: cfg.fallbackHost,
       port: cfg.port || 2222,
       username: cfg.username || 'datatransfer',
       authMethod: cfg.authMethod,
@@ -259,12 +317,37 @@ export class NasStorageManager {
     };
   }
 
+  private async resolveLocalHost(
+    nas: { host: string; fallbackHost?: string; port: number },
+    forceFresh = false,
+  ): Promise<{ host: string; usedFallback: boolean }> {
+    const cacheKey = `${nas.host}|${nas.fallbackHost ?? ''}|${nas.port}`;
+    if (!forceFresh) {
+      const cached = this.localHostCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        return { host: cached.host, usedFallback: cached.usedFallback };
+      }
+    }
+    const resolved = await resolveNasEffectiveHost({
+      host: nas.host,
+      fallbackHost: nas.fallbackHost,
+      port: nas.port,
+    });
+    this.localHostCache.set(cacheKey, {
+      ...resolved,
+      expiresAt: Date.now() + NAS_HOST_CACHE_TTL_MS,
+    });
+    return resolved;
+  }
+
   private async runLocalSftpBatch(
     batchLines: string[],
     timeoutMs = 180_000,
     cancelSignal?: AbortSignal,
-  ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+    opts?: { forceFreshHost?: boolean },
+  ): Promise<{ exitCode: number; stdout: string; stderr: string; resolvedHost: string; usedFallback: boolean }> {
     const nas = this.getRequiredNasPayload();
+    const resolved = await this.resolveLocalHost(nas, Boolean(opts?.forceFreshHost));
     const sftpBin = findLocalSftpBin();
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'theteam-nas-local-'));
 
@@ -274,6 +357,10 @@ export class NasStorageManager {
 
       const env: NodeJS.ProcessEnv = { ...process.env };
       const args: string[] = [
+        '-B',
+        '262144',
+        '-R',
+        '64',
         '-P',
         String(nas.port),
         '-o',
@@ -296,11 +383,30 @@ export class NasStorageManager {
           });
           if (process.platform === 'win32') {
             try {
-              await execFileAsync(
-                'icacls',
-                [keyPath, '/inheritance:r', '/grant:r', `${process.env.USERNAME || ''}:(R,W)`],
-                { timeout: 6000, windowsHide: true },
-              );
+              let principal = '';
+              try {
+                const { stdout: whoOut } = await execFileAsync('whoami', ['/user', '/fo', 'csv', '/nh'], {
+                  timeout: 4000,
+                  windowsHide: true,
+                });
+                const parts = whoOut
+                  .trim()
+                  .split(',')
+                  .map((p) => p.trim().replace(/^"|"$/g, ''));
+                if (parts.length >= 2 && parts[parts.length - 1].startsWith('S-1-')) {
+                  principal = `*${parts[parts.length - 1]}`;
+                }
+              } catch {
+                // fallback below
+              }
+              if (!principal) {
+                const uname = process.env.USERNAME || '';
+                principal = !uname || uname.endsWith('$') ? '*S-1-5-18' : uname;
+              }
+              await execFileAsync('icacls', [keyPath, '/inheritance:r', '/grant:r', `${principal}:(R,W)`], {
+                timeout: 6000,
+                windowsHide: true,
+              });
             } catch {
               // ignore icacls error on non-NTFS temp
             }
@@ -332,11 +438,23 @@ export class NasStorageManager {
         );
       }
 
-      args.push('-b', batchFile, `${nas.username}@${nas.host}`);
+      args.push('-b', batchFile, `${nas.username}@${resolved.host}`);
 
-      return await new Promise<{ exitCode: number; stdout: string; stderr: string }>((resolve, reject) => {
+      return await new Promise<{
+        exitCode: number;
+        stdout: string;
+        stderr: string;
+        resolvedHost: string;
+        usedFallback: boolean;
+      }>((resolve, reject) => {
         if (cancelSignal?.aborted) {
-          resolve({ exitCode: 137, stdout: '', stderr: 'NAS transfer cancelled by user' });
+          resolve({
+            exitCode: 137,
+            stdout: '',
+            stderr: 'NAS transfer cancelled by user',
+            resolvedHost: resolved.host,
+            usedFallback: resolved.usedFallback,
+          });
           return;
         }
         const child = spawn(sftpBin, args, {
@@ -352,7 +470,13 @@ export class NasStorageManager {
           if (!settled) {
             settled = true;
             clearTimeout(timer);
-            resolve({ exitCode: 137, stdout, stderr: `${stderr}\nNAS transfer cancelled by user`.trim() });
+            resolve({
+              exitCode: 137,
+              stdout,
+              stderr: `${stderr}\nNAS transfer cancelled by user`.trim(),
+              resolvedHost: resolved.host,
+              usedFallback: resolved.usedFallback,
+            });
           }
         };
         cancelSignal?.addEventListener('abort', onAbort, { once: true });
@@ -383,7 +507,17 @@ export class NasStorageManager {
           settled = true;
           clearTimeout(timer);
           cancelSignal?.removeEventListener('abort', onAbort);
-          resolve({ exitCode: code ?? 1, stdout, stderr });
+          const exitCode = code ?? 1;
+          if (exitCode !== 0 && nas.fallbackHost) {
+            this.localHostCache.delete(`${nas.host}|${nas.fallbackHost}|${nas.port}`);
+          }
+          resolve({
+            exitCode,
+            stdout,
+            stderr,
+            resolvedHost: resolved.host,
+            usedFallback: resolved.usedFallback,
+          });
         });
       });
     } finally {
@@ -414,6 +548,8 @@ export class NasStorageManager {
         const nas = this.getRequiredNasPayload();
         const res = await this.compute.requestNode<{
           ok: boolean;
+          resolvedHost?: string;
+          usedFallback?: boolean;
           latencyMs?: number;
           uploadMBps?: number;
           directories?: string[];
@@ -426,6 +562,7 @@ export class NasStorageManager {
           {
             nas: {
               host: nas.host,
+              ...(nas.fallbackHost ? { fallbackHost: nas.fallbackHost } : {}),
               port: nas.port,
               username: nas.username,
               authMethod: nas.authMethod,
@@ -433,12 +570,14 @@ export class NasStorageManager {
               password: nas.password,
             },
           },
-          55_000,
+          70_000,
         );
         return {
           ok: Boolean(res.data.ok),
           nodeId: node.id,
           nodeName: node.name,
+          resolvedHost: res.data.resolvedHost,
+          usedFallback: res.data.usedFallback,
           latencyMs: res.data.latencyMs,
           uploadMBps: res.data.uploadMBps,
           directories: res.data.directories,
@@ -460,11 +599,12 @@ export class NasStorageManager {
       }
     }
 
-    // Local PC -> NAS real 8 MiB atomic upload + rename + cleanup speedtest
+    // Local PC -> NAS real atomic upload + rename + cleanup speedtest (8 MiB LAN / 1 MiB fallback)
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'theteam-nas-bench-'));
     try {
       const nas = this.getRequiredNasPayload();
-      const blobSize = 8 * 1024 * 1024;
+      const probed = await this.resolveLocalHost(nas, true);
+      const blobSize = (probed.usedFallback ? 2 : 32) * 1024 * 1024;
       const blobFile = path.join(tmpDir, 'probe.bin');
       fs.writeFileSync(blobFile, randomBytes(blobSize));
       const tag = `.tt_probe_${randomBytes(5).toString('hex')}`;
@@ -472,25 +612,27 @@ export class NasStorageManager {
       const finalRemote = `/_staging/${tag}.bin`;
 
       const t0 = Date.now();
-      const { exitCode, stdout, stderr } = await this.runLocalSftpBatch(
+      const { exitCode, stdout, stderr, resolvedHost, usedFallback } = await this.runLocalSftpBatch(
         [
           'ls -1 /',
           `put ${sftpQuote(blobFile)} ${sftpQuote(partRemote)}`,
           `rename ${sftpQuote(partRemote)} ${sftpQuote(finalRemote)}`,
           `-rm ${sftpQuote(finalRemote)}`,
         ],
-        45_000,
+        probed.usedFallback ? 60_000 : 45_000,
       );
       const elapsedMs = Math.max(1, Date.now() - t0);
       if (exitCode !== 0) {
         const tail = (stderr || stdout || `sftp exit ${exitCode}`).trim().split(/\r?\n/).slice(-3).join(' | ');
         const vpnHint = /timed out|unreachable|refused|closed/i.test(tail)
-          ? await detectWindowsVpnRouteHint(nas.host)
+          ? await detectWindowsVpnRouteHint(resolvedHost)
           : undefined;
         return {
           ok: false,
           nodeId: 'local',
           nodeName: '本机设备',
+          resolvedHost,
+          usedFallback,
           latencyMs: elapsedMs,
           detail: tail,
           vpnRouteHint: vpnHint,
@@ -506,14 +648,17 @@ export class NasStorageManager {
         }
       }
       const uploadMBps = Math.round(((blobSize / (1024 * 1024)) / Math.max(0.05, elapsedMs / 1000)) * 100) / 100;
+      const routeTag = usedFallback ? `备用地址 ${resolvedHost}` : `局域网 ${resolvedHost}`;
       return {
         ok: true,
         nodeId: 'local',
         nodeName: '本机设备',
+        resolvedHost,
+        usedFallback,
         latencyMs: elapsedMs,
         uploadMBps,
         directories: dirs,
-        detail: `本机直连 NAS SFTP 正常（实测写入 ${uploadMBps} MB/s，目录：${dirs.join(', ') || '已验证'}）`,
+        detail: `本机直连 NAS SFTP 正常（${routeTag} · 实测写入 ${uploadMBps} MB/s，目录：${dirs.join(', ') || '已验证'}）`,
         checkedAt,
       };
     } catch (err) {
@@ -635,6 +780,7 @@ export class NasStorageManager {
           });
       const nasBody = {
         host: nas.host,
+        ...(nas.fallbackHost ? { fallbackHost: nas.fallbackHost } : {}),
         port: nas.port,
         username: nas.username,
         authMethod: nas.authMethod,
@@ -1238,6 +1384,7 @@ export class NasStorageManager {
       if (!node) throw new Error('算力节点不存在');
       const nasBody = {
         host: nas.host,
+        ...(nas.fallbackHost ? { fallbackHost: nas.fallbackHost } : {}),
         port: nas.port,
         username: nas.username,
         authMethod: nas.authMethod,

@@ -18,6 +18,7 @@ import type {
   GoalUpdatedEvent,
   ImportVpsSessionInput,
   ImportVpsSessionResult,
+  InteractiveQuestionRequest,
   InteractiveQuestionResolution,
   LabEntryStatus,
   LabNotebookDocument,
@@ -488,6 +489,21 @@ export function extractSyncedBothDocs(raw: string): { spec: string | null; memor
 
 const HEAVY_CODEX_EFFORTS = new Set<ReasoningEffort>(['high', 'xhigh', 'max', 'ultra', 'persistent']);
 const EXPLICIT_DEEP_REASONING_RE = /(?:深度推理|极限思考|严格证明|高强度推理|xhigh|ultra|max\s*effort)/i;
+
+const DROPPED_ASK_CARD_TAIL_RE =
+  /(?:下方|弹出|点击|在).{0,18}(?:交互选择卡|交互式选择|选择卡片|选项卡片|交互卡片|原生.{0,8}选择卡|卡片中(?:拍板|选择|确认))|(?:现在|下面|接下来).{0,12}调用.{0,12}(?:交互选择卡|原生.{0,8}卡|ask_question)/i;
+
+/**
+ * Detects when Gemini (`agy`) finished a long text response promising a docked interactive
+ * choice card below, yet dropped the trailing `ask_question` tool call.
+ */
+export function looksLikeDroppedAskCardPromise(finalText: string): boolean {
+  const trimmed = (finalText || '').trim();
+  if (trimmed.length < 12) return false;
+  const tail = trimmed.slice(-260);
+  if (/```ask-user\b/i.test(trimmed)) return false;
+  return DROPPED_ASK_CARD_TAIL_RE.test(tail);
+}
 
 /**
  * Resolves the reasoning effort for a `peer_dispatch` run.
@@ -4418,7 +4434,13 @@ export class HarnessOrchestrator extends EventEmitter {
         preExtractedAttachments,
       });
 
-      const emit = (ev: NormalizedEvent) => this.emitEvent(ev);
+      let askedQuestionInRun = false;
+      const emit = (ev: NormalizedEvent) => {
+        if (ev.type === 'question.required') {
+          askedQuestionInRun = true;
+        }
+        this.emitEvent(ev);
+      };
       emit({
         type: 'run.started',
         runId: request.runId,
@@ -4457,7 +4479,7 @@ export class HarnessOrchestrator extends EventEmitter {
         });
       }
 
-      const result = await adapter.run(request, {
+      const runExecCtx = {
         workspace: ws,
         attachmentsDir: this.store.getWorkspaceAttachmentsDir(ws.id),
         extraHttpMcps,
@@ -4468,8 +4490,10 @@ export class HarnessOrchestrator extends EventEmitter {
         renderedPrompt,
         abortSignal: abortController.signal,
         emit,
-        requestApproval: (req) => this.approvals.request(req, emit, abortController.signal),
-        askUserQuestion: (req) => this.questions.request(req, emit, abortController.signal),
+        requestApproval: (req: Omit<ApprovalRequest, 'approvalId' | 'createdAt'>) =>
+          this.approvals.request(req, emit, abortController.signal),
+        askUserQuestion: (req: Omit<InteractiveQuestionRequest, 'questionId' | 'createdAt'>) =>
+          this.questions.request(req, emit, abortController.signal),
         askBridgeEnv,
         consultPeer: consultPeerFn,
         // Bounded multi-hop relay: top-level and intermediate dispatched runs can hand off up to maxDepth (3)
@@ -4481,7 +4505,56 @@ export class HarnessOrchestrator extends EventEmitter {
         literatureBridge,
         connectorBridge,
         contextMemoryBridge,
-      });
+      };
+
+      let result = await adapter.run(request, runExecCtx);
+
+      // Automatic single-shot recovery when Gemini (`agy`) writes a long report promising a popup
+      // choice card below but drops the trailing `ask_question` tool call.
+      if (
+        request.provider === 'gemini-local' &&
+        !request.noSessionPersistence &&
+        !abortController.signal.aborted &&
+        result.exitCode === 0 &&
+        result.sessionId &&
+        !askedQuestionInRun &&
+        looksLikeDroppedAskCardPromise(result.finalText)
+      ) {
+        emit({
+          type: 'status.updated',
+          runId: request.runId,
+          status: '检测到模型未发出交互选择卡，正在自动补发原生提问...',
+          ts: Date.now(),
+        });
+        const nudgePrompt = [
+          '<system_recovery_notice>',
+          '你刚才在正文末尾提到已弹出交互选择卡，但实际上未发出任何 `ask_question` 工具调用（用户界面未收到卡片）。',
+          '请不要重复刚才的长篇正文，立刻直接调用一次 `ask_question` 工具（正文留空或仅写极简过渡）提出你需要用户拍板的 1~4 个关键选择；拿到用户选择后直接继续推进或给出简洁回应。',
+          '</system_recovery_notice>',
+        ].join('\n');
+        const recoveryReq: RunRequest = {
+          ...request,
+          sessionStrategy: 'resume',
+        };
+        const recovery = await adapter.run(recoveryReq, {
+          ...runExecCtx,
+          previousSessionId: result.sessionId,
+          renderedPrompt: nudgePrompt,
+        });
+        const mergedText = recovery.finalText.trim()
+          ? `${result.finalText.trimEnd()}\n\n${recovery.finalText.trimStart()}`
+          : result.finalText;
+        result = {
+          ...result,
+          sessionId: recovery.sessionId || result.sessionId,
+          finalText: mergedText,
+          exitCode: recovery.exitCode === 0 ? 0 : result.exitCode,
+          inputTokens: (result.inputTokens ?? 0) + (recovery.inputTokens ?? 0) || undefined,
+          outputTokens: (result.outputTokens ?? 0) + (recovery.outputTokens ?? 0) || undefined,
+          cachedTokens: recovery.cachedTokens ?? result.cachedTokens,
+          contextTokens: recovery.contextTokens ?? result.contextTokens,
+        };
+      }
 
       this.fileCheckpoints.finalizeAfterRun(request.runId);
       const finalStatus = abortController.signal.aborted
@@ -5817,14 +5890,14 @@ export class HarnessOrchestrator extends EventEmitter {
     }
     const rawList = Array.isArray(body.questions) ? body.questions : [];
     const questions: Array<{ question: string; options: string[]; isMultiSelect?: boolean }> = [];
-    for (const item of rawList.slice(0, 4)) {
+    for (const item of rawList.slice(0, 6)) {
       if (!item || typeof item !== 'object') continue;
       const q = String(item.question ?? '').trim();
       const opts = Array.isArray(item.options)
         ? item.options
             .map((o) => String(o ?? '').trim())
             .filter((o) => Boolean(o) && !/^(其他|其它|other)$/i.test(o))
-            .slice(0, 6)
+            .slice(0, 8)
         : [];
       if (!q || opts.length < 2) continue;
       questions.push({

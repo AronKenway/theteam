@@ -109,6 +109,16 @@ describe('Google Drive rclone parsers & smart routing', () => {
     expect(
       resolveSharedStorageBackend({ explicit: 'gdrive', nodeId: 'lab-node', node: labNode, nasConfig, gdriveConfig }),
     ).toBe('gdrive');
+
+    // Once NAS configures a Tailscale/external fallbackHost, off-campus Tailscale nodes auto-route to NAS
+    // (while Colab still routes to Google Drive).
+    const nasWithFallback = { ...nasConfig, fallbackHost: '100.94.54.115' };
+    expect(
+      resolveSharedStorageBackend({ nodeId: 'private-5070', node: private5070, nasConfig: nasWithFallback, gdriveConfig }),
+    ).toBe('nas');
+    expect(
+      resolveSharedStorageBackend({ nodeId: COLAB_COMPUTE_NODE_ID, nasConfig: nasWithFallback, gdriveConfig }),
+    ).toBe('gdrive');
   });
 });
 

@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-AGENT_VERSION = "1.7.2"
+AGENT_VERSION = "1.7.6"
 USER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
 ADMIN_IDENTITY: Dict[str, str] = {"userId": "admin", "role": "admin", "label": "管理员"}
 IS_WINDOWS = os.name == "nt"
@@ -474,6 +474,7 @@ class ComputeAgentState:
         self._nas_transfers: Dict[str, Dict[str, Any]] = {}
         self._nas_transfer_cancels: Dict[str, threading.Event] = {}
         self._nas_transfer_procs: Dict[str, subprocess.Popen[bytes]] = {}
+        self._nas_host_cache: Dict[Tuple[str, str, int], Tuple[str, bool, float]] = {}
         self._last_reconcile_ts: float = 0.0
         self._server: Optional[ThreadingHTTPServer] = None
         self._load_users()
@@ -1589,6 +1590,48 @@ class ComputeAgentState:
         clean = str(val).replace('"', "")
         return f'"{clean}"'
 
+    @staticmethod
+    def _probe_tcp_reachable(host: str, port: int, timeout: float = 1.5) -> bool:
+        try:
+            sock = socket.create_connection((host, port), timeout=timeout)
+            try:
+                sock.close()
+            except Exception:
+                pass
+            return True
+        except Exception:
+            return False
+
+    def _resolve_nas_host(
+        self,
+        nas_cfg: Dict[str, Any],
+        force_fresh: bool = False,
+    ) -> Tuple[str, bool]:
+        primary = str(nas_cfg.get("host") or "").strip()
+        fallback = str(nas_cfg.get("fallbackHost") or "").strip()
+        port = int(nas_cfg.get("port") or 2222)
+        if not primary or not re.match(r"^[A-Za-z0-9._-]+$", primary):
+            raise ValueError(f"无效的 NAS 主机地址: {primary}")
+        if fallback and not re.match(r"^[A-Za-z0-9._-]+$", fallback):
+            raise ValueError(f"无效的 NAS 备用主机地址: {fallback}")
+        if not fallback or fallback == primary:
+            return primary, False
+
+        cache_key = (primary, fallback, port)
+        now = time.monotonic()
+        if not force_fresh:
+            cached = self._nas_host_cache.get(cache_key)
+            if cached and cached[2] > now:
+                return cached[0], cached[1]
+
+        if self._probe_tcp_reachable(primary, port, timeout=1.5):
+            self._nas_host_cache[cache_key] = (primary, False, now + 60.0)
+            return primary, False
+        if self._probe_tcp_reachable(fallback, port, timeout=6.0):
+            self._nas_host_cache[cache_key] = (fallback, True, now + 60.0)
+            return fallback, True
+        return primary, False
+
     def _run_sftp_batch(
         self,
         nas_cfg: Dict[str, Any],
@@ -1596,8 +1639,12 @@ class ComputeAgentState:
         timeout: float = 300.0,
         cancel_event: Optional[threading.Event] = None,
         job_id: Optional[str] = None,
+        resolved_host: Optional[str] = None,
     ) -> Tuple[int, str, str]:
-        host = str(nas_cfg.get("host") or "").strip()
+        if resolved_host:
+            host = str(resolved_host).strip()
+        else:
+            host, _used_fb = self._resolve_nas_host(nas_cfg, force_fresh=False)
         port = int(nas_cfg.get("port") or 2222)
         username = str(nas_cfg.get("username") or "datatransfer").strip()
         auth_method = str(nas_cfg.get("authMethod") or "key").strip().lower()
@@ -1618,6 +1665,10 @@ class ComputeAgentState:
             env = dict(os.environ)
             args: List[str] = [
                 sftp_bin,
+                "-B",
+                "262144",
+                "-R",
+                "64",
                 "-P",
                 str(port),
                 "-o",
@@ -1635,8 +1686,21 @@ class ComputeAgentState:
                 key_text = private_key_pem.replace("\r\n", "\n").strip() + "\n"
                 key_file.write_bytes(key_text.encode("utf-8"))
                 if IS_WINDOWS:
+                    owner_principal = ""
+                    try:
+                        w_res = run_hidden(["whoami", "/user", "/fo", "csv", "/nh"], timeout=4.0)
+                        if w_res.returncode == 0 and w_res.stdout:
+                            # Output format: "nt authority\system","S-1-5-18"
+                            parts = [p.strip().strip('"') for p in w_res.stdout.strip().split(",")]
+                            if len(parts) >= 2 and parts[-1].startswith("S-1-"):
+                                owner_principal = f"*{parts[-1]}"
+                    except Exception:
+                        pass
+                    if not owner_principal:
+                        uname = os.environ.get("USERNAME", "")
+                        owner_principal = "*S-1-5-18" if uname.endswith("$") or not uname else uname
                     run_hidden(
-                        ["icacls", str(key_file), "/inheritance:r", "/grant:r", f"{os.environ.get('USERNAME', '')}:(R,W)"],
+                        ["icacls", str(key_file), "/inheritance:r", "/grant:r", f"{owner_principal}:(R,W)"],
                         timeout=6.0,
                     )
                 else:
@@ -1805,7 +1869,10 @@ class ComputeAgentState:
     def nas_test(self, nas_cfg: Dict[str, Any]) -> Dict[str, Any]:
         tmp_dir = Path(tempfile.mkdtemp(prefix="theteam-nas-bench-"))
         try:
-            blob_size = 8 * 1024 * 1024  # 8 MiB speed probe for realistic LAN MB/s
+            effective_host, used_fallback = self._resolve_nas_host(nas_cfg, force_fresh=True)
+            # Use 32 MiB on LAN (amortizes ~400ms SSH handshake so Gigabit throughput is accurate);
+            # 2 MiB on WAN/Tailscale fallback for fast, reliable probing.
+            blob_size = (2 if used_fallback else 32) * 1024 * 1024
             blob_file = tmp_dir / "probe.bin"
             blob_file.write_bytes(os.urandom(blob_size))
             probe_name = f".tt_probe_{uuid.uuid4().hex[:10]}"
@@ -1818,12 +1885,19 @@ class ComputeAgentState:
                 f"-rm {self._sftp_quote(final_remote)}",
             ]
             t0 = time.monotonic()
-            code, out, err = self._run_sftp_batch(nas_cfg, batch, timeout=45.0)
+            code, out, err = self._run_sftp_batch(
+                nas_cfg,
+                batch,
+                timeout=60.0 if used_fallback else 45.0,
+                resolved_host=effective_host,
+            )
             elapsed_ms = max(1, int((time.monotonic() - t0) * 1000))
             if code != 0:
                 msg = (err or out or f"sftp exit {code}").strip().splitlines()[-3:]
                 return {
                     "ok": False,
+                    "resolvedHost": effective_host,
+                    "usedFallback": used_fallback,
                     "latencyMs": elapsed_ms,
                     "detail": " | ".join(msg),
                     "checkedAt": utc_now_iso(),
@@ -1834,12 +1908,15 @@ class ComputeAgentState:
                 if s in ("_inbox", "projects", "_staging") and s not in dirs:
                     dirs.append(s)
             upload_mbps = round((blob_size / (1024 * 1024)) / max(0.05, elapsed_ms / 1000.0), 2)
+            route_tag = f"备用地址 {effective_host}" if used_fallback else f"局域网 {effective_host}"
             return {
                 "ok": True,
+                "resolvedHost": effective_host,
+                "usedFallback": used_fallback,
                 "latencyMs": elapsed_ms,
                 "uploadMBps": upload_mbps,
                 "directories": dirs,
-                "detail": f"直连 NAS SFTP 正常（实测 {upload_mbps} MB/s，目录：{', '.join(dirs) or '已验证'}）",
+                "detail": f"直连 NAS SFTP 正常（{route_tag} · 实测 {upload_mbps} MB/s，目录：{', '.join(dirs) or '已验证'}）",
                 "checkedAt": utc_now_iso(),
             }
         finally:

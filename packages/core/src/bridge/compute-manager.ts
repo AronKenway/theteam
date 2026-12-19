@@ -571,6 +571,9 @@ export function decodeComputeInviteCode(raw: string): ComputeInvitePayload {
       nas = {
         name: typeof n.name === 'string' && n.name.trim() ? n.name.trim() : '实验室 NAS 中转',
         host,
+        ...(typeof n.fallbackHost === 'string' && n.fallbackHost.trim()
+          ? { fallbackHost: n.fallbackHost.trim() }
+          : {}),
         port: typeof n.port === 'number' && n.port >= 1 && n.port <= 65535 ? Math.round(n.port) : 2222,
         username: typeof n.username === 'string' && n.username.trim() ? n.username.trim() : 'datatransfer',
         authMethod: n.authMethod === 'password' ? 'password' : 'key',
@@ -3360,6 +3363,7 @@ export class ComputeManager {
         nasBlock = {
           name: nasCfg.name,
           host: nasCfg.host,
+          ...(nasCfg.fallbackHost ? { fallbackHost: nasCfg.fallbackHost } : {}),
           port: nasCfg.port,
           username: nasCfg.username,
           authMethod: nasCfg.authMethod,
@@ -3690,6 +3694,7 @@ export class ComputeManager {
         enabled: true,
         name: deliveredNas.name || existingNas.name,
         host: deliveredNas.host,
+        ...(deliveredNas.fallbackHost ? { fallbackHost: deliveredNas.fallbackHost } : {}),
         port: deliveredNas.port || 2222,
         username: deliveredNas.username || 'datatransfer',
         authMethod: deliveredNas.authMethod === 'password' ? 'password' : 'key',

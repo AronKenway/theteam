@@ -63,6 +63,7 @@ export const NasStoragePanel: React.FC<NasStoragePanelProps> = ({
   const [enabled, setEnabled] = useState(false);
   const [name, setName] = useState('实验室 NAS 中转');
   const [host, setHost] = useState('');
+  const [fallbackHost, setFallbackHost] = useState('');
   const [port, setPort] = useState(2222);
   const [username, setUsername] = useState('datatransfer');
   const [authMethod, setAuthMethod] = useState<NasAuthMethod>('key');
@@ -96,6 +97,7 @@ export const NasStoragePanel: React.FC<NasStoragePanelProps> = ({
     setEnabled(cfg.enabled);
     setName(cfg.name || '实验室 NAS 中转');
     setHost(cfg.host || '');
+    setFallbackHost(cfg.fallbackHost || '');
     setPort(cfg.port || 2222);
     setUsername(cfg.username || 'datatransfer');
     setAuthMethod(cfg.authMethod || 'key');
@@ -138,6 +140,7 @@ export const NasStoragePanel: React.FC<NasStoragePanelProps> = ({
         enabled,
         name: name.trim() || '实验室 NAS 中转',
         host: host.trim(),
+        fallbackHost: fallbackHost.trim(),
         port: Number(port) || 2222,
         username: username.trim() || 'datatransfer',
         authMethod,
@@ -417,7 +420,7 @@ export const NasStoragePanel: React.FC<NasStoragePanelProps> = ({
               </div>
             )}
 
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
               <div>
                 <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">显示名称</label>
                 <input
@@ -428,11 +431,20 @@ export const NasStoragePanel: React.FC<NasStoragePanelProps> = ({
                 />
               </div>
               <div>
-                <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">NAS 主机 IP / 域名</label>
+                <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">校内主地址 (IP / 域名)</label>
                 <input
                   value={host}
                   onChange={(e) => setHost(e.target.value)}
                   placeholder="10.101.8.6"
+                  className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-1.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">外网 / Tailscale 备用地址（选填）</label>
+                <input
+                  value={fallbackHost}
+                  onChange={(e) => setFallbackHost(e.target.value)}
+                  placeholder="100.94.54.115"
                   className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-1.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
                 />
               </div>
@@ -457,6 +469,9 @@ export const NasStoragePanel: React.FC<NasStoragePanelProps> = ({
                 </div>
               </div>
             </div>
+            <p className="-mt-1.5 text-[11px] text-[var(--text-muted)]">
+              校内设备优先走主地址满速局域网（~1ms 探测），校外设备（如私人 5070）主地址不可达时自动无感回落至备用 Tailscale 地址。
+            </p>
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
@@ -668,8 +683,19 @@ export const NasStoragePanel: React.FC<NasStoragePanelProps> = ({
                         }`}
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="inline-flex items-center gap-1.5">
+                          <span className="inline-flex flex-wrap items-center gap-1.5">
                             {res.ok ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}
+                            {res.resolvedHost && (
+                              <span
+                                className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                                  res.usedFallback
+                                    ? 'bg-sky-500/20 text-sky-200 border border-sky-400/30'
+                                    : 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/30'
+                                }`}
+                              >
+                                {res.usedFallback ? `Tailscale 备用 ${res.resolvedHost}` : `局域网 ${res.resolvedHost}`}
+                              </span>
+                            )}
                             <span>{res.detail}</span>
                           </span>
                           {res.ok && res.uploadMBps !== undefined && (

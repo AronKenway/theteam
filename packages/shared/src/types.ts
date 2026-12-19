@@ -843,6 +843,7 @@ export interface ComputeInvitePayload {
   nas?: {
     name: string;
     host: string;
+    fallbackHost?: string;
     port: number;
     username: string;
     authMethod: NasAuthMethod;
@@ -1032,6 +1033,8 @@ export interface NasStorageConfig {
   enabled: boolean;
   name: string;
   host: string;
+  /** Optional external / Tailscale fallback host when primary LAN host is unreachable (e.g. 100.94.54.115). */
+  fallbackHost?: string;
   port: number;
   username: string;
   authMethod: NasAuthMethod;
@@ -1056,6 +1059,7 @@ export interface SaveNasStorageInput {
   enabled?: boolean;
   name?: string;
   host?: string;
+  fallbackHost?: string;
   port?: number;
   username?: string;
   authMethod?: NasAuthMethod;
@@ -1073,6 +1077,10 @@ export interface NasTestResult {
   ok: boolean;
   nodeId: string;
   nodeName: string;
+  /** Actual host connected (primary LAN host or fallback Tailscale host). */
+  resolvedHost?: string;
+  /** True when the node automatically fell back to `fallbackHost`. */
+  usedFallback?: boolean;
   latencyMs?: number;
   uploadMBps?: number;
   directories?: string[];

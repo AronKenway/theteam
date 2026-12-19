@@ -1111,6 +1111,7 @@ export class HarnessStore {
     enabled: boolean;
     name: string;
     host: string;
+    fallbackHost?: string;
     port: number;
     username: string;
     authMethod: NasAuthMethod;
@@ -1158,6 +1159,8 @@ export class HarnessStore {
         enabled: Boolean(p.enabled),
         name: typeof p.name === 'string' && p.name.trim() ? p.name.trim() : defaults.name,
         host: typeof p.host === 'string' ? p.host.trim() : '',
+        fallbackHost:
+          typeof p.fallbackHost === 'string' && p.fallbackHost.trim() ? p.fallbackHost.trim() : undefined,
         port: Number.isFinite(rawPort) && rawPort > 0 && rawPort <= 65535 ? Math.round(rawPort) : 2222,
         username: typeof p.username === 'string' && p.username.trim() ? p.username.trim() : 'datatransfer',
         authMethod,
@@ -1188,6 +1191,7 @@ export class HarnessStore {
       enabled: rec.enabled,
       name: rec.name,
       host: rec.host,
+      fallbackHost: rec.fallbackHost,
       port: rec.port,
       username: rec.username,
       authMethod: rec.authMethod,
@@ -1232,6 +1236,11 @@ export class HarnessStore {
     const host = input.host !== undefined ? input.host.trim() : cur.host;
     if (host && !/^[A-Za-z0-9._-]+$/.test(host)) {
       throw new Error(`无效的 NAS 主机地址：${host}`);
+    }
+    const fallbackHost =
+      input.fallbackHost !== undefined ? input.fallbackHost.trim() || undefined : cur.fallbackHost;
+    if (fallbackHost && !/^[A-Za-z0-9._-]+$/.test(fallbackHost)) {
+      throw new Error(`无效的 NAS 备用主机地址：${fallbackHost}`);
     }
     const username = input.username !== undefined ? input.username.trim() || 'datatransfer' : cur.username;
     if (!/^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$/.test(username)) {
@@ -1282,6 +1291,7 @@ export class HarnessStore {
       enabled: input.enabled !== undefined ? Boolean(input.enabled) : cur.enabled,
       name: input.name !== undefined ? input.name.trim() || '实验室 NAS (datatransfer)' : cur.name,
       host,
+      fallbackHost,
       port,
       username,
       authMethod,
