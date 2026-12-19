@@ -1,6 +1,7 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -32,9 +33,81 @@ const execFileAsync = promisify(execFile);
 
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_BASE = 'https://www.googleapis.com/upload/drive/v3';
+const GOOGLE_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
+const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
+const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive';
 const DRIVE_FOLDER_MIME = 'application/vnd.google-apps.folder';
 const CHUNK_SIZE_BYTES = 16 * 1024 * 1024; // 16 MiB (multiple of 256 KiB required by Google Drive)
 const SKIP_DIRS = new Set(['.git', 'node_modules', '__pycache__', '.venv', 'venv', '.mypy_cache']);
+
+export interface GDriveStorageOptions {
+  apiBaseUrl?: string;
+  uploadBaseUrl?: string;
+  authUrl?: string;
+  tokenUrl?: string;
+  retryBaseDelayMs?: number;
+  maxRetries?: number;
+  fetchImpl?: typeof fetch;
+}
+
+export function isRetryableDriveError(status: number, bodyText: string): boolean {
+  if (status === 429 || status >= 500) return true;
+  if (
+    status === 403 &&
+    /quota exceeded|rateLimitExceeded|userRateLimitExceeded|sharingRateLimitExceeded|backendError/i.test(bodyText)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function formatDriveErrorDetail(status: number, bodyText: string): string {
+  if (
+    status === 403 &&
+    /202264815644/.test(bodyText) &&
+    /quota exceeded|rateLimitExceeded|userRateLimitExceeded/i.test(bodyText)
+  ) {
+    return 'rclone 公共 OAuth 配额池（202264815644）当前全球限流拥堵。请展开下方「高级：自定义 Google Cloud OAuth Client ID」填入个人免费桌面端 Client ID 和 Secret，保存后点「重新授权」即可独享 12,000 次/分钟配额。';
+  }
+  return `Google Drive API HTTP ${status}: ${bodyText.slice(0, 300)}`;
+}
+
+async function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return;
+  if (signal?.aborted) throw new Error('已取消');
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error('已取消'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function renderOAuthResultHtml(ok: boolean, title: string, detail: string): string {
+  const accent = ok ? '#10b981' : '#f43f5e';
+  const badge = ok ? '✓' : '✕';
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title></head>` +
+    `<body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0b1020;color:#e5e7eb;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;">` +
+    `<div style="max-width:460px;padding:28px 32px;border-radius:16px;background:#111827;border:1px solid rgba(255,255,255,0.1);text-align:center;box-shadow:0 20px 60px rgba(0,0,0,0.5);">` +
+    `<div style="width:48px;height:48px;border-radius:999px;margin:0 auto 14px;display:flex;align-items:center;justify-content:center;background:${accent}22;color:${accent};font-size:24px;font-weight:700;">${badge}</div>` +
+    `<h2 style="margin:0 0 8px;font-size:18px;color:#fff;">${escapeHtml(title)}</h2>` +
+    `<p style="margin:0;font-size:13px;line-height:1.6;color:#9ca3af;">${escapeHtml(detail)}</p>` +
+    `</div></body></html>`;
+}
 
 interface RcloneTokenPayload {
   access_token: string;
@@ -218,13 +291,31 @@ async function computeFileSha256(filePath: string): Promise<string> {
 
 export class GDriveStorageManager {
   private authProc: ChildProcess | null = null;
+  private authServer: http.Server | null = null;
+  private authServerTimer: ReturnType<typeof setTimeout> | null = null;
   private authState: GDriveAuthState = { status: 'idle' };
   private refreshInFlight: Promise<string> | null = null;
+  private readonly apiBase: string;
+  private readonly uploadBase: string;
+  private readonly googleAuthUrl: string;
+  private readonly googleTokenUrl: string;
+  private readonly retryBaseDelayMs: number;
+  private readonly maxRetries: number;
+  private readonly customFetchImpl?: typeof fetch;
 
   constructor(
     private readonly store: HarnessStore,
     private readonly compute: ComputeManager,
-  ) {}
+    opts?: GDriveStorageOptions,
+  ) {
+    this.apiBase = (opts?.apiBaseUrl || DRIVE_API_BASE).replace(/\/+$/, '');
+    this.uploadBase = (opts?.uploadBaseUrl || DRIVE_UPLOAD_BASE).replace(/\/+$/, '');
+    this.googleAuthUrl = opts?.authUrl || GOOGLE_AUTH_URL;
+    this.googleTokenUrl = opts?.tokenUrl || GOOGLE_TOKEN_URL;
+    this.retryBaseDelayMs = opts?.retryBaseDelayMs ?? 900;
+    this.maxRetries = opts?.maxRetries ?? 4;
+    this.customFetchImpl = opts?.fetchImpl;
+  }
 
   getConfig(): GDriveStorageConfig {
     const cfg = this.store.getGDriveStorageConfig();
@@ -300,6 +391,7 @@ export class GDriveStorageManager {
   }
 
   private getFetchFn(proxyUrlOverride?: string): typeof fetch {
+    if (this.customFetchImpl) return this.customFetchImpl;
     const cfg = this.store.getGDriveStorageConfig();
     return createProxyAwareFetch(proxyUrlOverride ?? cfg.proxyUrl);
   }
@@ -404,12 +496,29 @@ export class GDriveStorageManager {
     }
   }
 
+  private closeAuthServer(): void {
+    if (this.authServerTimer) {
+      clearTimeout(this.authServerTimer);
+      this.authServerTimer = null;
+    }
+    if (this.authServer) {
+      const srv = this.authServer;
+      this.authServer = null;
+      try {
+        srv.close();
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+
   cancelAuth(): GDriveAuthState {
     if (this.authProc) {
       const p = this.authProc;
       this.authProc = null;
       killProcessTree(p, 'gdrive-auth-cancel');
     }
+    this.closeAuthServer();
     this.authState = { status: 'idle' };
     return this.getAuthState();
   }
@@ -421,18 +530,195 @@ export class GDriveStorageManager {
   }
 
   /**
-   * Starts interactive Google Drive OAuth via managed `rclone authorize "drive"`.
-   * Returns the local browser auth URL immediately so desktop/client opens it once,
-   * then persists the permanent encrypted refresh token automatically upon completion.
+   * Native pure-Node loopback OAuth 2.0 + PKCE flow for user-supplied Google Cloud Desktop App
+   * credentials. Completely avoids rclone download, fixed port 53682 conflicts, and rclone's
+   * shared public OAuth quota pool (project_number:202264815644).
+   */
+  private async startNativeCustomOAuth(clientId: string, clientSecret: string): Promise<GDriveAuthStartResult> {
+    const state = randomBytes(16).toString('hex');
+    const codeVerifier = randomBytes(32).toString('base64url');
+    const codeChallenge = createHash('sha256').update(codeVerifier).digest('base64url');
+
+    let redirectUri = '';
+    const server = http.createServer((req, res) => {
+      const rawUrl = req.url || '/';
+      const parsed = new URL(rawUrl, 'http://127.0.0.1');
+      if (parsed.pathname !== '/oauth2callback') {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Not Found');
+        return;
+      }
+
+      const returnedState = parsed.searchParams.get('state') || '';
+      const errorParam = parsed.searchParams.get('error') || '';
+      const errorDesc = parsed.searchParams.get('error_description') || '';
+      const code = parsed.searchParams.get('code') || '';
+
+      if (returnedState !== state) {
+        const msg = 'Google OAuth state 校验失败，请重新点击「重新授权」。';
+        this.authState = { status: 'error', error: msg };
+        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(renderOAuthResultHtml(false, 'Google Drive 授权校验失败', msg));
+        this.closeAuthServer();
+        return;
+      }
+
+      if (errorParam || !code) {
+        const msg =
+          errorParam === 'access_denied'
+            ? '授权已拒绝或当前 Google 账号未添加到测试用户列表（请在 Google Cloud「目标对象 → 测试用户」中添加该 Gmail 后重试）。'
+            : `Google 授权未完成：${errorDesc || errorParam || '未收到授权码'}`;
+        this.authState = { status: 'error', error: msg };
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(renderOAuthResultHtml(false, 'Google Drive 授权未完成', msg));
+        this.closeAuthServer();
+        return;
+      }
+
+      void (async () => {
+        try {
+          const fetchFn = this.getFetchFn();
+          const body = new URLSearchParams({
+            client_id: clientId,
+            client_secret: clientSecret,
+            code,
+            code_verifier: codeVerifier,
+            redirect_uri: redirectUri,
+            grant_type: 'authorization_code',
+          });
+          const tokenResp = await fetchFn(this.googleTokenUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: body.toString(),
+            signal: AbortSignal.timeout(25_000),
+          });
+          if (!tokenResp.ok) {
+            const errTxt = await tokenResp.text().catch(() => '');
+            throw new Error(`换取 Google 令牌失败（HTTP ${tokenResp.status}）：${errTxt.slice(0, 260)}`);
+          }
+          const tokenData = (await tokenResp.json()) as {
+            access_token?: string;
+            refresh_token?: string;
+            expires_in?: number;
+            token_type?: string;
+          };
+          if (!tokenData.access_token) {
+            throw new Error('Google OAuth 返回缺少 access_token，请检查 Client ID / Secret。');
+          }
+
+          const payload: RcloneTokenPayload = {
+            access_token: tokenData.access_token,
+            token_type: tokenData.token_type || 'Bearer',
+            ...(tokenData.refresh_token ? { refresh_token: tokenData.refresh_token } : {}),
+            expiry: new Date(Date.now() + Math.max(600, (tokenData.expires_in ?? 3600) - 60) * 1000).toISOString(),
+          };
+          this.store.saveGDriveAuthState({ tokenJson: JSON.stringify(payload), enabled: true });
+
+          try {
+            await this.hydrateAccountAndSandbox(payload.access_token);
+          } catch (initErr) {
+            const initMsg = `授权令牌已获取并保存，但初始化 Google Drive 目录失败：${formatNetworkError(initErr)}`;
+            this.authState = { status: 'error', error: initMsg };
+            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+            res.end(renderOAuthResultHtml(false, '令牌已保存，初始化目录失败', initMsg));
+            this.closeAuthServer();
+            return;
+          }
+
+          const okMsg = 'Google Drive 授权成功（专属 OAuth 客户端）！已自动初始化隔离目录并开启共享中转。';
+          this.authState = { status: 'completed', message: okMsg };
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(renderOAuthResultHtml(true, 'Google Drive 授权成功', '您可以关闭此标签页，返回「奇迹小组」进行测速与文件同步。'));
+        } catch (err) {
+          const msg = formatNetworkError(err);
+          this.authState = { status: 'error', error: msg };
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(renderOAuthResultHtml(false, 'Google Drive 授权失败', msg));
+        } finally {
+          this.closeAuthServer();
+        }
+      })();
+    });
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', () => {
+          server.removeListener('error', reject);
+          resolve();
+        });
+      });
+    } catch (err) {
+      const msg = `启动本地 Google OAuth 回调服务失败：${err instanceof Error ? err.message : String(err)}`;
+      this.authState = { status: 'error', error: msg };
+      return { ok: false, status: 'error', message: msg, error: msg };
+    }
+
+    const addr = server.address();
+    if (!addr || typeof addr === 'string') {
+      server.close();
+      const msg = '未能获取本地 OAuth 回调监听端口';
+      this.authState = { status: 'error', error: msg };
+      return { ok: false, status: 'error', message: msg, error: msg };
+    }
+
+    redirectUri = `http://127.0.0.1:${addr.port}/oauth2callback`;
+    this.authServer = server;
+    this.authServerTimer = setTimeout(() => {
+      if (this.authServer === server) {
+        this.closeAuthServer();
+        if (this.authState.status === 'waiting_browser') {
+          this.authState = { status: 'error', error: '等待浏览器 Google 授权超时（10 分钟），请重试。' };
+        }
+      }
+    }, 10 * 60 * 1000);
+    this.authServerTimer.unref?.();
+
+    const authParams = new URLSearchParams({
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      response_type: 'code',
+      scope: DRIVE_SCOPE,
+      access_type: 'offline',
+      prompt: 'consent',
+      state,
+      code_challenge: codeChallenge,
+      code_challenge_method: 'S256',
+    });
+    const authUrl = `${this.googleAuthUrl}?${authParams.toString()}`;
+    const message = '请在弹出的浏览器中登录 Google 账号并点击「允许」（若提示未验证应用，请点左下角「高级 → 继续前往」）。';
+    this.authState = {
+      status: 'waiting_browser',
+      authUrl,
+      message,
+    };
+    return {
+      ok: true,
+      status: 'waiting_browser',
+      authUrl,
+      message,
+    };
+  }
+
+  /**
+   * Starts interactive Google Drive OAuth.
+   * - When user-supplied Google Cloud Desktop Client ID + Secret are present: runs native pure-Node
+   *   loopback OAuth 2.0 + PKCE directly (zero rclone dependency, zero public quota contention).
+   * - Otherwise: falls back to managed `rclone authorize "drive"`.
    */
   async startAuth(opts?: { customClientId?: string; customClientSecret?: string }): Promise<GDriveAuthStartResult> {
     this.cancelAuth();
 
     if (opts?.customClientId !== undefined || opts?.customClientSecret !== undefined) {
       this.store.saveGDriveStorageConfig({
-        customClientId: opts.customClientId,
-        customClientSecret: opts.customClientSecret,
+        ...(opts.customClientId !== undefined ? { customClientId: opts.customClientId } : {}),
+        ...(opts.customClientSecret !== undefined ? { customClientSecret: opts.customClientSecret } : {}),
       });
+    }
+
+    const secrets = this.store.getGDriveStorageSecrets();
+    if (secrets.customClientId && secrets.customClientSecret) {
+      return await this.startNativeCustomOAuth(secrets.customClientId, secrets.customClientSecret);
     }
 
     let rclonePath = resolveRcloneBinaryPath(this.store.dataDir);
@@ -450,17 +736,9 @@ export class GDriveStorageManager {
       }
     }
 
-    const secrets = this.store.getGDriveStorageSecrets();
     const args = ['authorize', 'drive'];
     if (secrets.customClientId && secrets.customClientSecret) {
-      const b64 = Buffer.from(
-        JSON.stringify({
-          client_id: secrets.customClientId,
-          client_secret: secrets.customClientSecret,
-        }),
-        'utf8',
-      ).toString('base64');
-      args.push(b64);
+      args.push(secrets.customClientId, secrets.customClientSecret);
     }
     args.push('--auth-no-open-browser');
 
@@ -540,7 +818,10 @@ export class GDriveStorageManager {
               message: this.authState.message!,
             });
           } catch (err) {
-            const msg = `授权令牌已获取，但初始化 Google Drive 目录失败（请确认代理可访问 googleapis.com）：${formatNetworkError(err)}`;
+            const detail = formatNetworkError(err);
+            const msg = /202264815644|配额池/.test(detail)
+              ? `授权令牌已获取，但初始化目录受限：${detail}`
+              : `授权令牌已获取，但初始化 Google Drive 目录失败（请确认代理可访问 googleapis.com）：${detail}`;
             this.authState = { status: 'error', error: msg };
             finishInitial({ ok: false, status: 'error', message: msg, error: msg });
           }
@@ -610,7 +891,7 @@ export class GDriveStorageManager {
           refresh_token: parsed.refresh_token,
           grant_type: 'refresh_token',
         });
-        const resp = await fetchFn('https://oauth2.googleapis.com/token', {
+        const resp = await fetchFn(this.googleTokenUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
           body: body.toString(),
@@ -618,6 +899,12 @@ export class GDriveStorageManager {
         });
         if (!resp.ok) {
           const text = await resp.text().catch(() => '');
+          if (/unauthorized_client/i.test(text)) {
+            throw new Error('当前保存的旧授权令牌与新填的 Client ID 不匹配，请点击顶部「重新授权」完成切换。');
+          }
+          if (/invalid_grant/i.test(text)) {
+            throw new Error('Google Drive 授权已过期或被撤销（测试模式凭证有效期为 7 天），请点击顶部「重新授权」。');
+          }
           throw new Error(`刷新 Google Drive 令牌失败（HTTP ${resp.status}）：${text.slice(0, 200)}`);
         }
         const data = (await resp.json()) as { access_token?: string; expires_in?: number; token_type?: string };
@@ -680,19 +967,31 @@ export class GDriveStorageManager {
     proxyUrlOverride?: string,
   ): Promise<T> {
     const fetchFn = this.getFetchFn(proxyUrlOverride);
-    const headers = new Headers(init?.headers);
-    headers.set('Authorization', `Bearer ${accessToken}`);
-    const resp = await fetchFn(url, {
-      ...init,
-      headers,
-      signal: init?.signal ?? AbortSignal.timeout(30_000),
-    });
-    if (!resp.ok) {
+    let lastError: Error | null = null;
+    const totalAttempts = Math.max(1, this.maxRetries + 1);
+
+    for (let attempt = 0; attempt < totalAttempts; attempt++) {
+      const headers = new Headers(init?.headers);
+      headers.set('Authorization', `Bearer ${accessToken}`);
+      const resp = await fetchFn(url, {
+        ...init,
+        headers,
+        signal: init?.signal ?? AbortSignal.timeout(30_000),
+      });
+      if (resp.ok) {
+        if (resp.status === 204) return undefined as T;
+        return (await resp.json()) as T;
+      }
       const errText = await resp.text().catch(() => '');
-      throw new Error(`Google Drive API HTTP ${resp.status}: ${errText.slice(0, 300)}`);
+      lastError = new Error(formatDriveErrorDetail(resp.status, errText));
+      if (!isRetryableDriveError(resp.status, errText) || attempt + 1 >= totalAttempts) {
+        throw lastError;
+      }
+      const jitter = Math.floor(Math.random() * Math.max(50, Math.round(this.retryBaseDelayMs * 0.4)));
+      const waitMs = Math.min(8_000, this.retryBaseDelayMs * 2 ** attempt) + jitter;
+      await sleepWithSignal(waitMs, init?.signal ?? undefined);
     }
-    if (resp.status === 204) return undefined as T;
-    return (await resp.json()) as T;
+    throw lastError ?? new Error('Google Drive API 请求失败');
   }
 
   private async findOrCreateChildFolder(
@@ -702,14 +1001,14 @@ export class GDriveStorageManager {
     createMissing: boolean,
   ): Promise<string | null> {
     const q = `name = '${escapeDriveQuery(folderName)}' and '${escapeDriveQuery(parentId)}' in parents and mimeType = '${DRIVE_FOLDER_MIME}' and trashed = false`;
-    const listUrl = `${DRIVE_API_BASE}/files?q=${encodeURIComponent(q)}&fields=files(id,name)&pageSize=5&supportsAllDrives=true&includeItemsFromAllDrives=true`;
+    const listUrl = `${this.apiBase}/files?q=${encodeURIComponent(q)}&fields=files(id,name)&pageSize=5&supportsAllDrives=true&includeItemsFromAllDrives=true`;
     const listed = await this.driveJsonRequest<{ files?: Array<{ id: string; name: string }> }>(accessToken, listUrl);
     if (listed.files && listed.files.length > 0) {
       return listed.files[0].id;
     }
     if (!createMissing) return null;
 
-    const created = await this.driveJsonRequest<{ id: string }>(accessToken, `${DRIVE_API_BASE}/files?fields=id`, {
+    const created = await this.driveJsonRequest<{ id: string }>(accessToken, `${this.apiBase}/files?fields=id`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -728,7 +1027,7 @@ export class GDriveStorageManager {
     const about = await this.driveJsonRequest<{
       user?: { emailAddress?: string; displayName?: string };
       storageQuota?: { limit?: string; usage?: string };
-    }>(accessToken, `${DRIVE_API_BASE}/about?fields=user(emailAddress,displayName),storageQuota(limit,usage)`);
+    }>(accessToken, `${this.apiBase}/about?fields=user(emailAddress,displayName),storageQuota(limit,usage)`);
 
     const cfg = this.store.getGDriveStorageConfig();
     let rootFolderId = cfg.rootFolderId;
@@ -737,7 +1036,7 @@ export class GDriveStorageManager {
       try {
         const meta = await this.driveJsonRequest<{ id: string; trashed?: boolean }>(
           accessToken,
-          `${DRIVE_API_BASE}/files/${encodeURIComponent(rootFolderId)}?fields=id,trashed`,
+          `${this.apiBase}/files/${encodeURIComponent(rootFolderId)}?fields=id,trashed`,
         );
         if (meta.trashed) rootFolderId = undefined;
       } catch {
@@ -748,11 +1047,33 @@ export class GDriveStorageManager {
       rootFolderId = (await this.findOrCreateChildFolder(accessToken, 'root', cfg.rootFolderName, true))!;
     }
 
-    const inboxId = await this.findOrCreateChildFolder(accessToken, rootFolderId, '_inbox', true);
-    const projectsId = await this.findOrCreateChildFolder(accessToken, rootFolderId, 'projects', true);
-    const stagingId = await this.findOrCreateChildFolder(accessToken, rootFolderId, '_staging', true);
-    void inboxId;
-    void projectsId;
+    // Batch-check existing child folders in one API call to minimize quota pressure
+    const existingChildren = await this.listChildrenRaw(accessToken, rootFolderId);
+    const childFolderMap = new Map<string, string>();
+    for (const child of existingChildren) {
+      if (child.mimeType === DRIVE_FOLDER_MIME && !childFolderMap.has(child.name)) {
+        childFolderMap.set(child.name, child.id);
+      }
+    }
+    const ensureSub = async (name: string): Promise<string> => {
+      const hit = childFolderMap.get(name);
+      if (hit) return hit;
+      const created = await this.driveJsonRequest<{ id: string }>(accessToken, `${this.apiBase}/files?fields=id`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name,
+          mimeType: DRIVE_FOLDER_MIME,
+          parents: [rootFolderId],
+        }),
+      });
+      childFolderMap.set(name, created.id);
+      return created.id;
+    };
+
+    await ensureSub('_inbox');
+    await ensureSub('projects');
+    const stagingId = await ensureSub('_staging');
 
     const totalBytes = about.storageQuota?.limit ? Number(about.storageQuota.limit) : undefined;
     const usedBytes = about.storageQuota?.usage ? Number(about.storageQuota.usage) : undefined;
@@ -765,7 +1086,7 @@ export class GDriveStorageManager {
       storageUsedBytes: Number.isFinite(usedBytes) ? usedBytes : undefined,
     });
 
-    return { rootFolderId, stagingFolderId: stagingId! };
+    return { rootFolderId, stagingFolderId: stagingId };
   }
 
   private async resolveVirtualDirId(
@@ -798,7 +1119,7 @@ export class GDriveStorageManager {
     let pageToken: string | undefined;
     do {
       const q = `'${escapeDriveQuery(parentId)}' in parents and trashed = false`;
-      const url = `${DRIVE_API_BASE}/files?q=${encodeURIComponent(q)}&fields=nextPageToken,files(id,name,mimeType,size,modifiedTime,md5Checksum)&pageSize=200${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
+      const url = `${this.apiBase}/files?q=${encodeURIComponent(q)}&fields=nextPageToken,files(id,name,mimeType,size,modifiedTime,md5Checksum)&pageSize=200${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
       const res = await this.driveJsonRequest<{ nextPageToken?: string; files?: DriveFileItem[] }>(accessToken, url);
       if (res.files) out.push(...res.files);
       pageToken = res.nextPageToken;
@@ -846,7 +1167,7 @@ export class GDriveStorageManager {
       const mf = children.find((c) => c.name === 'manifest.json' && c.mimeType !== DRIVE_FOLDER_MIME);
       if (!mf) return null;
       const fetchFn = this.getFetchFn();
-      const resp = await fetchFn(`${DRIVE_API_BASE}/files/${encodeURIComponent(mf.id)}?alt=media`, {
+      const resp = await fetchFn(`${this.apiBase}/files/${encodeURIComponent(mf.id)}?alt=media`, {
         headers: { Authorization: `Bearer ${accessToken}` },
         signal: AbortSignal.timeout(20_000),
       });
@@ -871,30 +1192,40 @@ export class GDriveStorageManager {
     const totalSize = stat.size;
 
     const initUrl = params.existingFileId
-      ? `${DRIVE_UPLOAD_BASE}/files/${encodeURIComponent(params.existingFileId)}?uploadType=resumable`
-      : `${DRIVE_UPLOAD_BASE}/files?uploadType=resumable`;
+      ? `${this.uploadBase}/files/${encodeURIComponent(params.existingFileId)}?uploadType=resumable`
+      : `${this.uploadBase}/files?uploadType=resumable`;
     const initMethod = params.existingFileId ? 'PATCH' : 'POST';
     const metadata = params.existingFileId
       ? { name: params.fileName }
       : { name: params.fileName, parents: [params.parentFolderId] };
 
-    const initResp = await fetchFn(initUrl, {
-      method: initMethod,
-      redirect: 'manual',
-      headers: {
-        Authorization: `Bearer ${params.accessToken}`,
-        'Content-Type': 'application/json; charset=UTF-8',
-        'X-Upload-Content-Length': String(totalSize),
-        'X-Upload-Content-Type': 'application/octet-stream',
-      },
-      body: JSON.stringify(metadata),
-      signal: params.cancelSignal ?? AbortSignal.timeout(30_000),
-    });
-    if (!initResp.ok) {
+    let uploadUrl: string | null = null;
+    const totalInitAttempts = Math.max(1, this.maxRetries + 1);
+    for (let attempt = 0; attempt < totalInitAttempts; attempt++) {
+      const initResp = await fetchFn(initUrl, {
+        method: initMethod,
+        redirect: 'manual',
+        headers: {
+          Authorization: `Bearer ${params.accessToken}`,
+          'Content-Type': 'application/json; charset=UTF-8',
+          'X-Upload-Content-Length': String(totalSize),
+          'X-Upload-Content-Type': 'application/octet-stream',
+        },
+        body: JSON.stringify(metadata),
+        signal: params.cancelSignal ?? AbortSignal.timeout(30_000),
+      });
+      if (initResp.ok) {
+        uploadUrl = initResp.headers.get('location');
+        break;
+      }
       const txt = await initResp.text().catch(() => '');
-      throw new Error(`初始化 Google Drive 上传失败（HTTP ${initResp.status}）：${txt.slice(0, 200)}`);
+      const err = new Error(`初始化 Google Drive 上传失败：${formatDriveErrorDetail(initResp.status, txt)}`);
+      if (!isRetryableDriveError(initResp.status, txt) || attempt + 1 >= totalInitAttempts) {
+        throw err;
+      }
+      const waitMs = Math.min(8_000, this.retryBaseDelayMs * 2 ** attempt);
+      await sleepWithSignal(waitMs, params.cancelSignal);
     }
-    const uploadUrl = initResp.headers.get('location');
     if (!uploadUrl) {
       throw new Error('Google Drive 未返回 resumable upload URL');
     }
@@ -956,8 +1287,8 @@ export class GDriveStorageManager {
               break;
             }
             const txt = await resp.text().catch(() => '');
-            lastErr = new Error(`分块上传返回 HTTP ${resp.status}: ${txt.slice(0, 180)}`);
-            if (resp.status < 500 && resp.status !== 429) {
+            lastErr = new Error(`分块上传返回 ${formatDriveErrorDetail(resp.status, txt)}`);
+            if (!isRetryableDriveError(resp.status, txt)) {
               throw lastErr;
             }
           } catch (err) {
@@ -987,13 +1318,27 @@ export class GDriveStorageManager {
   ): Promise<number> {
     fs.mkdirSync(path.dirname(destFilePath), { recursive: true });
     const fetchFn = this.getFetchFn();
-    const resp = await fetchFn(`${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}?alt=media`, {
-      headers: { Authorization: `Bearer ${accessToken}` },
-      signal: cancelSignal ?? AbortSignal.timeout(300_000),
-    });
-    if (!resp.ok) {
-      const txt = await resp.text().catch(() => '');
-      throw new Error(`下载失败（HTTP ${resp.status}）：${txt.slice(0, 180)}`);
+    const totalAttempts = Math.max(1, this.maxRetries + 1);
+    let resp: Response | null = null;
+    for (let attempt = 0; attempt < totalAttempts; attempt++) {
+      const r = await fetchFn(`${this.apiBase}/files/${encodeURIComponent(fileId)}?alt=media`, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        signal: cancelSignal ?? AbortSignal.timeout(300_000),
+      });
+      if (r.ok) {
+        resp = r;
+        break;
+      }
+      const txt = await r.text().catch(() => '');
+      const err = new Error(`下载失败：${formatDriveErrorDetail(r.status, txt)}`);
+      if (!isRetryableDriveError(r.status, txt) || attempt + 1 >= totalAttempts) {
+        throw err;
+      }
+      const waitMs = Math.min(8_000, this.retryBaseDelayMs * 2 ** attempt);
+      await sleepWithSignal(waitMs, cancelSignal);
+    }
+    if (!resp) {
+      throw new Error('下载失败');
     }
     const partPath = `${destFilePath}.part`;
     const buf = Buffer.from(await resp.arrayBuffer());
@@ -1032,6 +1377,9 @@ export class GDriveStorageManager {
           },
           45_000,
         );
+        if (res.data.ok && this.authState.status === 'error') {
+          this.authState = { status: 'idle' };
+        }
         return {
           ok: Boolean(res.data.ok),
           nodeId: node.id,
@@ -1072,11 +1420,15 @@ export class GDriveStorageManager {
         });
         const upSec = Math.max(0.05, (Date.now() - up0) / 1000);
         uploadMBps = Math.round((0.25 / upSec) * 100) / 100;
-        await this.driveJsonRequest(accessToken, `${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}`, {
+        await this.driveJsonRequest(accessToken, `${this.apiBase}/files/${encodeURIComponent(fileId)}`, {
           method: 'DELETE',
         }).catch(() => {});
       } finally {
         fs.rmSync(probeDir, { recursive: true, force: true });
+      }
+
+      if (this.authState.status === 'error') {
+        this.authState = { status: 'idle' };
       }
 
       const freshCfg = this.store.getGDriveStorageConfig();

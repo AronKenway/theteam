@@ -175,7 +175,13 @@ export const GDriveStoragePanel: React.FC<GDriveStoragePanelProps> = ({
   const handleStartAuth = async () => {
     setAuthBusy(true);
     setSaveNotice(null);
-    setAuthState({ status: 'installing_rclone', message: '正在准备授权环境（首次将自动下载 rclone ~20 MB）...' });
+    const hasCustom = Boolean((customClientId.trim() || config?.customClientId) && (customClientSecret.trim() || config?.hasCustomClientSecret));
+    setAuthState({
+      status: hasCustom ? 'waiting_browser' : 'installing_rclone',
+      message: hasCustom
+        ? '正在启动专属 OAuth 本地回调服务...'
+        : '正在准备授权环境（首次将自动下载 rclone ~20 MB）...',
+    });
     startAuthPolling();
     try {
       const { auth } = await daemonApi.startGDriveAuth({
@@ -279,6 +285,9 @@ export const GDriveStoragePanel: React.FC<GDriveStoragePanelProps> = ({
     try {
       const { result } = await daemonApi.testGDriveConnection(nodeId);
       setTestResults((prev) => ({ ...prev, [nodeId]: result }));
+      if (result.ok) {
+        setAuthState((prev) => (prev.status === 'error' ? { status: 'idle' } : prev));
+      }
       const { config: refreshed } = await daemonApi.getGDriveConfig();
       hydrateForm(refreshed);
       onConfigChange?.(refreshed);
@@ -788,31 +797,59 @@ export const GDriveStoragePanel: React.FC<GDriveStoragePanelProps> = ({
                 className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
               >
                 {showAdvancedOAuth ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-                <span>高级：自定义 Google Cloud OAuth Client ID（选填，留空使用托管 rclone 认证）</span>
+                <span>高级：自定义 Google Cloud OAuth Client ID（推荐：独享 12,000 次/分钟配额，免 rclone 原生登录）</span>
               </button>
               {showAdvancedOAuth && (
-                <div className="mt-2 grid grid-cols-1 gap-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 p-3 sm:grid-cols-2">
-                  <label className="block text-xs">
-                    <span className="mb-1 block text-[var(--text-secondary)]">Client ID</span>
-                    <input
-                      value={customClientId}
-                      onChange={(e) => setCustomClientId(e.target.value)}
-                      placeholder="xxx.apps.googleusercontent.com"
-                      className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 py-1.5 font-mono text-[11px] outline-none"
-                    />
-                  </label>
-                  <label className="block text-xs">
-                    <span className="mb-1 block text-[var(--text-secondary)]">
-                      Client Secret {config?.hasCustomClientSecret ? '（已加密保存，留空不改）' : ''}
-                    </span>
-                    <input
-                      type="password"
-                      value={customClientSecret}
-                      onChange={(e) => setCustomClientSecret(e.target.value)}
-                      placeholder="GOCSPX-..."
-                      className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 py-1.5 font-mono text-[11px] outline-none"
-                    />
-                  </label>
+                <div className="mt-2 space-y-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 p-3">
+                  <div className="text-[10.5px] text-[var(--text-muted)]">
+                    在 Google Cloud 创建「桌面应用 (Desktop app)」OAuth 客户端即可免费独享配额；支持直接把下载的{' '}
+                    <code className="font-mono">client_secret_*.json</code> 全文粘贴进 Client ID 框自动解析填充。
+                  </div>
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    <label className="block text-xs">
+                      <span className="mb-1 block text-[var(--text-secondary)]">Client ID</span>
+                      <input
+                        value={customClientId}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          if (raw.trim().startsWith('{')) {
+                            try {
+                              const parsed = JSON.parse(raw) as {
+                                installed?: { client_id?: string; client_secret?: string };
+                                web?: { client_id?: string; client_secret?: string };
+                                client_id?: string;
+                                client_secret?: string;
+                              };
+                              const obj = parsed.installed || parsed.web || parsed;
+                              if (obj.client_id) {
+                                setCustomClientId(obj.client_id.trim());
+                                if (obj.client_secret) setCustomClientSecret(obj.client_secret.trim());
+                                setSaveNotice({ ok: true, text: '已自动识别并填入 Client ID 与 Client Secret，请点击「保存配置」后重新授权。' });
+                                return;
+                              }
+                            } catch {
+                              // fall through
+                            }
+                          }
+                          setCustomClientId(raw);
+                        }}
+                        placeholder="xxx.apps.googleusercontent.com（或直接粘贴 JSON）"
+                        className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 py-1.5 font-mono text-[11px] outline-none"
+                      />
+                    </label>
+                    <label className="block text-xs">
+                      <span className="mb-1 block text-[var(--text-secondary)]">
+                        Client Secret {config?.hasCustomClientSecret ? '（已加密保存，留空不改）' : ''}
+                      </span>
+                      <input
+                        type="password"
+                        value={customClientSecret}
+                        onChange={(e) => setCustomClientSecret(e.target.value)}
+                        placeholder="GOCSPX-..."
+                        className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 py-1.5 font-mono text-[11px] outline-none"
+                      />
+                    </label>
+                  </div>
                 </div>
               )}
             </div>

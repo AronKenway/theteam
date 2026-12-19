@@ -2064,7 +2064,7 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
       if (method === 'POST' && pathname === '/api/gdrive/auth/start') {
         const body = await readJsonBody<{ customClientId?: string; customClientSecret?: string }>(req).catch(() => ({}));
         const auth = await orchestrator.gdriveStorage.startAuth(body);
-        return sendJson(res, auth.ok ? 200 : 500, { auth });
+        return sendJson(res, 200, { auth });
       }
       if (method === 'GET' && pathname === '/api/gdrive/auth/status') {
         return sendJson(res, 200, { auth: orchestrator.gdriveStorage.getAuthState() });

@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-AGENT_VERSION = "1.7.0"
+AGENT_VERSION = "1.7.1"
 USER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
 ADMIN_IDENTITY: Dict[str, str] = {"userId": "admin", "role": "admin", "label": "管理员"}
 IS_WINDOWS = os.name == "nt"
@@ -2617,6 +2617,24 @@ class ComputeAgentState:
     def _gdrive_escape_q(val: str) -> str:
         return val.replace("\\", "\\\\").replace("'", "\\'")
 
+    @staticmethod
+    def _gdrive_is_retryable(code: int, body_text: str) -> bool:
+        if code == 429 or code >= 500:
+            return True
+        if code == 403:
+            low = body_text.lower()
+            return any(
+                k in low
+                for k in (
+                    "quota exceeded",
+                    "ratelimitexceeded",
+                    "userratelimitexceeded",
+                    "sharingratelimitexceeded",
+                    "backenderror",
+                )
+            )
+        return False
+
     def _gdrive_json(
         self,
         opener: urllib.request.OpenerDirector,
@@ -2630,15 +2648,22 @@ class ComputeAgentState:
         headers = {"Authorization": f"Bearer {access_token}"}
         if data is not None:
             headers["Content-Type"] = "application/json; charset=UTF-8"
-        req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        with opener.open(req, timeout=timeout) as resp:
-            raw = resp.read()
-            code = getattr(resp, "status", resp.getcode())
-            if code >= 400:
-                raise RuntimeError(f"Google Drive API HTTP {code}: {raw[:300].decode('utf-8', errors='replace')}")
-            if code == 204 or not raw:
-                return None
-            return json.loads(raw.decode("utf-8"))
+        last_err: Optional[Exception] = None
+        for attempt in range(5):
+            req = urllib.request.Request(url, data=data, headers=headers, method=method)
+            with opener.open(req, timeout=timeout) as resp:
+                raw = resp.read()
+                code = getattr(resp, "status", resp.getcode())
+                if code < 400:
+                    if code == 204 or not raw:
+                        return None
+                    return json.loads(raw.decode("utf-8"))
+                err_txt = raw[:300].decode("utf-8", errors="replace")
+                last_err = RuntimeError(f"Google Drive API HTTP {code}: {err_txt}")
+                if not self._gdrive_is_retryable(code, err_txt) or attempt >= 4:
+                    raise last_err
+            time.sleep(min(8.0, 0.9 * (2 ** attempt)) + secrets.randbelow(350) / 1000.0)
+        raise last_err or RuntimeError("Google Drive API 请求失败")
 
     def _gdrive_find_or_create_folder(
         self,
@@ -2740,23 +2765,31 @@ class ComputeAgentState:
             meta = {"name": file_name, "parents": [parent_id]}
 
         init_body = json.dumps(meta, ensure_ascii=False).encode("utf-8")
-        init_req = urllib.request.Request(
-            init_url,
-            data=init_body,
-            headers={
-                "Authorization": f"Bearer {access_token}",
-                "Content-Type": "application/json; charset=UTF-8",
-                "X-Upload-Content-Length": str(total_size),
-                "X-Upload-Content-Type": "application/octet-stream",
-            },
-            method=init_method,
-        )
-        with opener.open(init_req, timeout=30.0) as resp:
-            code = getattr(resp, "status", resp.getcode())
-            if code >= 400:
+        upload_url: Optional[str] = None
+        for attempt in range(5):
+            init_req = urllib.request.Request(
+                init_url,
+                data=init_body,
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "Content-Type": "application/json; charset=UTF-8",
+                    "X-Upload-Content-Length": str(total_size),
+                    "X-Upload-Content-Type": "application/octet-stream",
+                },
+                method=init_method,
+            )
+            with opener.open(init_req, timeout=30.0) as resp:
+                code = getattr(resp, "status", resp.getcode())
+                if code < 400:
+                    upload_url = resp.headers.get("Location") or resp.headers.get("location")
+                    break
                 err_raw = resp.read()[:300].decode("utf-8", errors="replace")
-                raise RuntimeError(f"初始化 Drive 上传失败（HTTP {code}）：{err_raw}")
-            upload_url = resp.headers.get("Location") or resp.headers.get("location")
+                err = RuntimeError(f"初始化 Drive 上传失败（HTTP {code}）：{err_raw}")
+                if not self._gdrive_is_retryable(code, err_raw) or attempt >= 4:
+                    raise err
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("已取消")
+            time.sleep(min(8.0, 0.9 * (2 ** attempt)) + secrets.randbelow(350) / 1000.0)
         if not upload_url:
             raise RuntimeError("Google Drive 未返回 resumable upload URL")
 
@@ -2809,10 +2842,11 @@ class ComputeAgentState:
                             if code == 308:
                                 last_err = None
                                 break
+                            err_body = body[:240].decode("utf-8", errors="replace")
                             last_err = RuntimeError(
-                                f"Drive 分块上传 HTTP {code}: {body[:200].decode('utf-8', errors='replace')}"
+                                f"Drive 分块上传 HTTP {code}: {err_body}"
                             )
-                            if code < 500 and code != 429:
+                            if not self._gdrive_is_retryable(code, err_body):
                                 raise last_err
                     except Exception as exc:
                         if cancel_event is not None and cancel_event.is_set():
@@ -2839,22 +2873,31 @@ class ComputeAgentState:
         req = urllib.request.Request(url, headers={"Authorization": f"Bearer {access_token}"}, method="GET")
         part_path = Path(f"{dest_path}.part")
         total = 0
-        with opener.open(req, timeout=300.0) as resp:
-            code = getattr(resp, "status", resp.getcode())
-            if code >= 400:
-                err_raw = resp.read()[:240].decode("utf-8", errors="replace")
-                raise RuntimeError(f"Drive 下载失败（HTTP {code}）：{err_raw}")
-            with open(part_path, "wb") as out_fh:
-                while True:
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise RuntimeError("已取消")
-                    blk = resp.read(1024 * 1024)
-                    if not blk:
-                        break
-                    out_fh.write(blk)
-                    total += len(blk)
-        os.replace(part_path, dest_path)
-        return total
+        for attempt in range(5):
+            total = 0
+            with opener.open(req, timeout=300.0) as resp:
+                code = getattr(resp, "status", resp.getcode())
+                if code >= 400:
+                    err_raw = resp.read()[:240].decode("utf-8", errors="replace")
+                    err = RuntimeError(f"Drive 下载失败（HTTP {code}）：{err_raw}")
+                    if not self._gdrive_is_retryable(code, err_raw) or attempt >= 4:
+                        raise err
+                else:
+                    with open(part_path, "wb") as out_fh:
+                        while True:
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise RuntimeError("已取消")
+                            blk = resp.read(1024 * 1024)
+                            if not blk:
+                                break
+                            out_fh.write(blk)
+                            total += len(blk)
+                    os.replace(part_path, dest_path)
+                    return total
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("已取消")
+            time.sleep(min(8.0, 0.9 * (2 ** attempt)) + secrets.randbelow(350) / 1000.0)
+        raise RuntimeError("Drive 下载失败")
 
     def gdrive_test(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         access_token = str(payload.get("accessToken") or "").strip()

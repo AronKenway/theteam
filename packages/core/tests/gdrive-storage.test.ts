@@ -4,10 +4,14 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { COLAB_COMPUTE_NODE_ID, type ComputeNode } from '@theteam/shared';
 import {
+  formatDriveErrorDetail,
+  GDriveStorageManager,
+  isRetryableDriveError,
   parseRcloneAuthorizeOutput,
   parseRcloneConfToken,
   resolveSharedStorageBackend,
 } from '../src/bridge/gdrive-storage.js';
+import type { ComputeManager } from '../src/bridge/compute-manager.js';
 import { HarnessStore } from '../src/storage/workspace-store.js';
 
 const tempDirs: string[] = [];
@@ -215,6 +219,165 @@ describe('HarnessStore Google Drive encryption & task-switch SQLite optimization
       expect(batchAfterPrune[run2Id].map((e) => e.type)).toEqual(['tool.finished']);
     } finally {
       store2.close();
+    }
+  });
+});
+
+describe('GDriveStorageManager native custom OAuth & 403 quota retries', () => {
+  it('completes pure-Node loopback OAuth 2.0 + PKCE for custom Client ID and retries 403 quota errors', async () => {
+    const dataDir = makeTempDir('theteam-gdrive-native-oauth-');
+    const store = new HarnessStore(dataDir);
+    let aboutAttempts = 0;
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === 'https://mock.google.test/token') {
+        const body = String(init?.body || '');
+        expect(body).toContain('client_id=140036731264-test.apps.googleusercontent.com');
+        expect(body).toContain('client_secret=GOCSPX-test-secret');
+        expect(body).toContain('code=auth-code-xyz');
+        expect(body).toContain('code_verifier=');
+        return new Response(
+          JSON.stringify({
+            access_token: 'ya29.custom_token',
+            refresh_token: '1//0g_custom_refresh',
+            expires_in: 3600,
+            token_type: 'Bearer',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.startsWith('https://mock.drive.test/about')) {
+        aboutAttempts += 1;
+        if (aboutAttempts <= 2) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: 403,
+                message: "Quota exceeded for quota metric 'Queries' and limit 'Previous quota: Requests per minute'",
+              },
+            }),
+            { status: 403, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            user: { emailAddress: 'woyuzh@gmail.com', displayName: 'Yuzheng' },
+            storageQuota: { limit: String(2 * 1024 ** 4), usage: String(100 * 1024 ** 3) },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.startsWith('https://mock.drive.test/files?q=')) {
+        const parsed = new URL(url);
+        const q = parsed.searchParams.get('q') || '';
+        if (q.includes("'root' in parents")) {
+          return new Response(JSON.stringify({ files: [{ id: 'root-folder-1', name: 'TheTeamTransfer' }] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (q.includes("'root-folder-1' in parents")) {
+          return new Response(
+            JSON.stringify({
+              files: [
+                { id: 'f-inbox', name: '_inbox', mimeType: 'application/vnd.google-apps.folder' },
+                { id: 'f-projects', name: 'projects', mimeType: 'application/vnd.google-apps.folder' },
+                { id: 'f-staging', name: '_staging', mimeType: 'application/vnd.google-apps.folder' },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+      }
+      return new Response('unexpected url: ' + url, { status: 404 });
+    };
+
+    const manager = new GDriveStorageManager(store, {} as unknown as ComputeManager, {
+      apiBaseUrl: 'https://mock.drive.test',
+      uploadBaseUrl: 'https://mock.drive.test/upload',
+      authUrl: 'https://mock.google.test/auth',
+      tokenUrl: 'https://mock.google.test/token',
+      retryBaseDelayMs: 5,
+      maxRetries: 3,
+      fetchImpl: mockFetch,
+    });
+
+    try {
+      const start = await manager.startAuth({
+        customClientId: '140036731264-test.apps.googleusercontent.com',
+        customClientSecret: 'GOCSPX-test-secret',
+      });
+      expect(start.ok).toBe(true);
+      expect(start.status).toBe('waiting_browser');
+      expect(start.authUrl).toContain('https://mock.google.test/auth?');
+
+      const authUrlObj = new URL(start.authUrl!);
+      const redirectUri = authUrlObj.searchParams.get('redirect_uri')!;
+      const state = authUrlObj.searchParams.get('state')!;
+      expect(redirectUri).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/oauth2callback$/);
+
+      const cbResp = await fetch(`${redirectUri}?code=auth-code-xyz&state=${encodeURIComponent(state)}`);
+      expect(cbResp.status).toBe(200);
+      const html = await cbResp.text();
+      expect(html).toContain('授权成功');
+
+      const finalState = manager.getAuthState();
+      expect(finalState.status).toBe('completed');
+      expect(aboutAttempts).toBe(3);
+
+      const cfg = manager.getConfig();
+      expect(cfg.authenticated).toBe(true);
+      expect(cfg.enabled).toBe(true);
+      expect(cfg.accountEmail).toBe('woyuzh@gmail.com');
+      expect(cfg.rootFolderId).toBe('root-folder-1');
+    } finally {
+      manager.cancelAuth();
+      store.close();
+    }
+  });
+
+  it('classifies retryable 403 quota errors and gives actionable guidance for rclone public pool 202264815644', () => {
+    const rcloneErr =
+      '{"error":{"code":403,"message":"Quota exceeded for quota metric \'Queries\' of service \'drive.googleapis.com\' for consumer \'project_number:202264815644\'."}}';
+    expect(isRetryableDriveError(403, rcloneErr)).toBe(true);
+    expect(isRetryableDriveError(429, 'Too Many Requests')).toBe(true);
+    expect(isRetryableDriveError(503, 'Backend Error')).toBe(true);
+    expect(isRetryableDriveError(403, '{"error":{"message":"Insufficient Permission"}}')).toBe(false);
+    expect(formatDriveErrorDetail(403, rcloneErr)).toContain('202264815644');
+    expect(formatDriveErrorDetail(403, rcloneErr)).toContain('自定义 Google Cloud OAuth Client ID');
+  });
+
+  it('returns clear Chinese re-auth guidance when refreshing an old token against a newly configured Client ID', async () => {
+    const dataDir = makeTempDir('theteam-gdrive-mismatch-');
+    const store = new HarnessStore(dataDir);
+    store.saveGDriveStorageConfig({
+      customClientId: 'new-client.apps.googleusercontent.com',
+      customClientSecret: 'GOCSPX-new',
+    });
+    store.saveGDriveAuthState({
+      tokenJson: JSON.stringify({
+        access_token: 'ya29.expired',
+        refresh_token: '1//0g_old_rclone_refresh',
+        expiry: '2020-01-01T00:00:00Z',
+      }),
+      enabled: true,
+    });
+
+    const mockFetch: typeof fetch = async () =>
+      new Response(JSON.stringify({ error: 'unauthorized_client', error_description: 'Unauthorized' }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+      });
+
+    const manager = new GDriveStorageManager(store, {} as unknown as ComputeManager, {
+      tokenUrl: 'https://mock.google.test/token',
+      fetchImpl: mockFetch,
+    });
+
+    try {
+      await expect(manager.getFreshAccessToken()).rejects.toThrow('不匹配');
+    } finally {
+      store.close();
     }
   });
 });

@@ -170,7 +170,13 @@ export const GDriveStorageView: React.FC<GDriveStorageViewProps> = ({
   const handleStartAuth = async () => {
     setAuthBusy(true);
     setSaveNotice(null);
-    setAuthState({ status: 'installing_rclone', message: '正在准备授权环境（首次将自动下载 rclone ~20 MB）...' });
+    const hasCustom = Boolean((customClientId.trim() || config?.customClientId) && (customClientSecret.trim() || config?.hasCustomClientSecret));
+    setAuthState({
+      status: hasCustom ? 'waiting_browser' : 'installing_rclone',
+      message: hasCustom
+        ? '正在启动专属 OAuth 本地回调服务...'
+        : '正在准备授权环境（首次将自动下载 rclone ~20 MB）...',
+    });
     startPolling();
     try {
       const { auth } = await computeApi.startGDriveAuth({
@@ -262,6 +268,9 @@ export const GDriveStorageView: React.FC<GDriveStorageViewProps> = ({
     try {
       const { result } = await computeApi.testGDriveConnection(nodeId);
       setTestResults((prev) => ({ ...prev, [nodeId]: result }));
+      if (result.ok) {
+        setAuthState((prev) => (prev.status === 'error' ? { status: 'idle' } : prev));
+      }
       const { config: refreshed } = await computeApi.getGDriveConfig();
       hydrate(refreshed);
       onConfigChange?.(refreshed);
@@ -649,21 +658,42 @@ export const GDriveStorageView: React.FC<GDriveStorageViewProps> = ({
               className="inline-flex items-center gap-1 text-xs text-[var(--tm-text-muted)]"
             >
               {showAdvancedOAuth ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-              <span>高级：自定义 Google Cloud OAuth Client ID</span>
+              <span>高级：自定义 Google Cloud OAuth Client ID（推荐：免 rclone 原生登录，独享配额）</span>
             </button>
             {showAdvancedOAuth && (
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 <input
                   value={customClientId}
-                  onChange={(e) => setCustomClientId(e.target.value)}
-                  placeholder="Client ID"
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    if (raw.trim().startsWith('{')) {
+                      try {
+                        const parsed = JSON.parse(raw) as {
+                          installed?: { client_id?: string; client_secret?: string };
+                          web?: { client_id?: string; client_secret?: string };
+                          client_id?: string;
+                          client_secret?: string;
+                        };
+                        const obj = parsed.installed || parsed.web || parsed;
+                        if (obj.client_id) {
+                          setCustomClientId(obj.client_id.trim());
+                          if (obj.client_secret) setCustomClientSecret(obj.client_secret.trim());
+                          return;
+                        }
+                      } catch {
+                        // fall through
+                      }
+                    }
+                    setCustomClientId(raw);
+                  }}
+                  placeholder="Client ID（或直接粘贴 client_secret JSON）"
                   className="rounded border border-[var(--tm-border-strong)] bg-[var(--tm-bg)] px-2.5 py-1.5 font-mono text-xs"
                 />
                 <input
                   type="password"
                   value={customClientSecret}
                   onChange={(e) => setCustomClientSecret(e.target.value)}
-                  placeholder="Client Secret（留空不改）"
+                  placeholder={config?.hasCustomClientSecret ? 'Client Secret（已保存，留空不改）' : 'Client Secret'}
                   className="rounded border border-[var(--tm-border-strong)] bg-[var(--tm-bg)] px-2.5 py-1.5 font-mono text-xs"
                 />
               </div>
