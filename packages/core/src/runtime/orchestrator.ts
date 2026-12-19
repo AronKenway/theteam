@@ -57,6 +57,7 @@ import {
 import type {
   ComputeToolBridge,
   ConnectorToolBridge,
+  ContextMemoryBridge,
   LiteratureToolBridge,
   PeerConsultHandler,
   PeerConsultRequest,
@@ -93,6 +94,7 @@ import {
   listVpsClaudeSessions,
 } from '../bridge/claudeweb-importer.js';
 import { ContextEngine, GRILL_ME_PROTOCOL_PROMPT } from '../context/context-engine.js';
+import { ContextMemoryIndex } from '../context/context-memory-index.js';
 import { VirtualPathMapper } from '../bridge/virtual-fs.js';
 import {
   DEFAULT_LAB_SECTION,
@@ -511,6 +513,7 @@ export function resolvePeerDispatchEffort(
 export class HarnessOrchestrator extends EventEmitter {
   readonly store: HarnessStore;
   readonly context: ContextEngine;
+  readonly contextMemory: ContextMemoryIndex;
   readonly skills: SkillRegistry;
   readonly compute: ComputeManager;
   readonly literature: LiteratureService;
@@ -624,6 +627,7 @@ export class HarnessOrchestrator extends EventEmitter {
     this.store.markStaleRunningRunsAborted();
     this.store.pauseOrphanedRunningGoals();
     this.context = new ContextEngine(this.store);
+    this.contextMemory = new ContextMemoryIndex(this.store);
     this.skills = new SkillRegistry(this.store);
     this.compute = new ComputeManager(this.store);
     this.literature = new LiteratureService(this.store);
@@ -4321,6 +4325,52 @@ export class HarnessOrchestrator extends EventEmitter {
         }
       }
 
+      let contextMemoryBridge: ContextMemoryBridge | undefined;
+      if (!request.noSessionPersistence) {
+        request.contextMemoryPrompt = this.contextMemory.buildPromptGuidance({
+          provider: request.provider,
+          daemonPort,
+          workspaceId: request.workspaceId,
+        });
+        contextMemoryBridge = {
+          virtualizeOutput: (req) =>
+            this.contextMemory.virtualizeOutput({
+              workspaceId: request.workspaceId,
+              taskId: request.taskId,
+              runId: request.runId,
+              provider: request.provider,
+              daemonPort,
+              sourceTool: req.sourceTool,
+              label: req.label,
+              content: req.content,
+              thresholdChars: req.thresholdChars,
+            }),
+          searchContext: async (req) => {
+            const res = this.contextMemory.searchOutputs({
+              workspaceId: request.workspaceId,
+              outputId: req.outputId,
+              query: req.query,
+              chunkIndex: req.chunkIndex,
+              chunkCount: req.chunkCount,
+              limit: req.limit,
+            });
+            return JSON.stringify(res, null, 2);
+          },
+          searchProjectMemory: async (req) => {
+            const res = this.contextMemory.searchProjectMemory({
+              workspaceId: request.workspaceId,
+              query: req.query,
+              sources: req.sources,
+              statusFilter: req.statusFilter,
+              sinceDays: req.sinceDays,
+              limit: req.limit,
+              excludeRunId: request.runId,
+            });
+            return JSON.stringify(res, null, 2);
+          },
+        };
+      }
+
       // Native mid-turn interactive question bridge for local Gemini (agy PostToolUse hook)
       // and legacy Gemini CLI fallback: works in EVERY permission mode including read-only!
       let askBridgeEnv: { url: string; token: string } | undefined;
@@ -4430,6 +4480,7 @@ export class HarnessOrchestrator extends EventEmitter {
         computeBridge,
         literatureBridge,
         connectorBridge,
+        contextMemoryBridge,
       });
 
       this.fileCheckpoints.finalizeAfterRun(request.runId);
@@ -4490,6 +4541,7 @@ export class HarnessOrchestrator extends EventEmitter {
         cachedTokens: result.cachedTokens,
         contextTokens: result.contextTokens,
       });
+      this.contextMemory.markWorkspaceDirty(request.workspaceId);
 
       emit({
         type: 'run.completed',
@@ -5204,6 +5256,19 @@ export class HarnessOrchestrator extends EventEmitter {
           }
         }
 
+        const daemonPort = Number(process.env.THETEAM_PORT ?? process.env.MYHARNESS_PORT ?? 47821);
+        const inlineLogVirt = this.contextMemory.virtualizeOutput({
+          workspaceId: workspace.id,
+          taskId: request.taskId,
+          runId: request.runId,
+          provider: request.provider,
+          daemonPort,
+          sourceTool: 'compute_run',
+          label: `${execNodeName}:${req.label || job.id}`,
+          content: logText,
+          thresholdChars: 12_000,
+        });
+
         return JSON.stringify(
           {
             executedOn: route,
@@ -5218,7 +5283,16 @@ export class HarnessOrchestrator extends EventEmitter {
             autoPulledFiles,
             ...(psLintWarnings.length > 0 ? { psLintWarnings } : {}),
             nextLogOffset: nextOffset,
-            outputTail: logText.slice(-16_000),
+            ...(inlineLogVirt.virtualized
+              ? {
+                  outputVirtualized: true,
+                  outputId: inlineLogVirt.outputId,
+                  outputTotalChars: inlineLogVirt.totalChars,
+                  outputTotalLines: inlineLogVirt.totalLines,
+                  outputChunkCount: inlineLogVirt.chunkCount,
+                }
+              : {}),
+            outputTail: inlineLogVirt.summaryText,
             hint:
               latestStatus === 'running'
                 ? silentWatch
@@ -5239,19 +5313,18 @@ export class HarnessOrchestrator extends EventEmitter {
         if (res.job.status !== 'running') {
           this.markFinishedJobInspected(node.id, res.job.id);
         }
-        const MAX_INLINE_CHARS = 24_000;
-        let content = res.content;
-        let truncated = Boolean(res.truncated);
-        if (content.length > MAX_INLINE_CHARS) {
-          truncated = true;
-          const headChars = 4_000;
-          const tailChars = 19_500;
-          const omitted = content.length - headChars - tailChars;
-          content =
-            `${content.slice(0, headChars)}\n` +
-            `\n... [日志过长，中间已省略 ${omitted} 字符；如需查看指定区间请传 offset 分页读取] ...\n\n` +
-            `${content.slice(-tailChars)}`;
-        }
+        const daemonPort = Number(process.env.THETEAM_PORT ?? process.env.MYHARNESS_PORT ?? 47821);
+        const virt = this.contextMemory.virtualizeOutput({
+          workspaceId: workspace.id,
+          taskId: request.taskId,
+          runId: request.runId,
+          provider: request.provider,
+          daemonPort,
+          sourceTool: 'compute_job_logs',
+          label: `${node.name}:${res.job.id}`,
+          content: res.content,
+          thresholdChars: 12_000,
+        });
         return JSON.stringify(
           {
             nodeId: node.id,
@@ -5261,9 +5334,17 @@ export class HarnessOrchestrator extends EventEmitter {
             exitCode: res.job.exitCode ?? null,
             offset: res.offset,
             nextOffset: res.nextOffset,
-            truncated,
+            truncated: Boolean(res.truncated) || virt.virtualized,
+            virtualized: virt.virtualized,
+            ...(virt.outputId
+              ? {
+                  outputId: virt.outputId,
+                  totalLines: virt.totalLines,
+                  chunkCount: virt.chunkCount,
+                }
+              : {}),
             totalReturnedChars: res.content.length,
-            content,
+            content: virt.summaryText,
           },
           null,
           2,

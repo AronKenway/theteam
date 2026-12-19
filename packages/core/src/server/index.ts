@@ -2289,6 +2289,76 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
         return sendJson(res, 200, result);
       }
 
+      // ---- Local SQLite FTS5 Context & Cross-Session Memory Search ----
+      if (method === 'GET' && pathname === '/api/context/outputs') {
+        const workspaceId = url.searchParams.get('workspaceId')?.trim();
+        if (!workspaceId) {
+          return sendJson(res, 400, { error: 'workspaceId is required' });
+        }
+        const limit = Number(url.searchParams.get('limit') ?? 15);
+        const outputs = orchestrator.contextMemory.listRecentOutputs(
+          workspaceId,
+          Number.isFinite(limit) ? limit : 15,
+        );
+        return sendJson(res, 200, { workspaceId, outputs });
+      }
+
+      if (method === 'POST' && pathname === '/api/context/search') {
+        const body = await readJsonBody<{
+          workspaceId?: string;
+          outputId?: string;
+          query?: string;
+          chunkIndex?: number;
+          chunkCount?: number;
+          limit?: number;
+        }>(req);
+        const workspaceId = body.workspaceId?.trim();
+        if (!workspaceId) {
+          return sendJson(res, 400, { error: 'workspaceId is required' });
+        }
+        const result = orchestrator.contextMemory.searchOutputs({
+          workspaceId,
+          outputId: body.outputId,
+          query: body.query,
+          chunkIndex: body.chunkIndex,
+          chunkCount: body.chunkCount,
+          limit: body.limit,
+        });
+        return sendJson(res, 200, result);
+      }
+
+      if (method === 'POST' && pathname === '/api/context/memory-search') {
+        const body = await readJsonBody<{
+          workspaceId?: string;
+          query?: string;
+          sources?: Array<'research' | 'notebook' | 'history'>;
+          statusFilter?: 'all' | 'verified' | 'rejected';
+          sinceDays?: number;
+          limit?: number;
+          excludeRunId?: string;
+          forceSync?: boolean;
+        }>(req);
+        const workspaceId = body.workspaceId?.trim();
+        const query = body.query?.trim();
+        if (!workspaceId) {
+          return sendJson(res, 400, { error: 'workspaceId is required' });
+        }
+        if (!query) {
+          return sendJson(res, 400, { error: 'query is required' });
+        }
+        const result = orchestrator.contextMemory.searchProjectMemory({
+          workspaceId,
+          query,
+          sources: body.sources,
+          statusFilter: body.statusFilter,
+          sinceDays: body.sinceDays,
+          limit: body.limit,
+          excludeRunId: body.excludeRunId,
+          forceSync: body.forceSync,
+        });
+        return sendJson(res, 200, result);
+      }
+
       // ---- Official Connectors Hub (GitHub / Cloudflare 一键授权连接器) ----
       if (method === 'GET' && pathname === '/api/connectors') {
         const probeCli = url.searchParams.get('probeCli') === '1' || url.searchParams.get('probeCli') === 'true';
@@ -2815,6 +2885,7 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
       await new Promise<void>((resolve) => wssBrowser.close(() => resolve()));
       await new Promise<void>((resolve) => wss.close(() => resolve()));
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      orchestrator.contextMemory.close();
       orchestrator.store.close();
     },
   };

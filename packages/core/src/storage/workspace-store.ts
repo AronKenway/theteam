@@ -152,6 +152,7 @@ export class HarnessStore {
   readonly dataDir: string;
   private readonly db: DatabaseSync;
   private readonly secrets: SecretBox;
+  private readonly closeListeners: Array<() => void> = [];
 
   constructor(dataDir?: string) {
     if (!dataDir && (process.env.VITEST || process.env.NODE_ENV === 'test')) {
@@ -168,7 +169,18 @@ export class HarnessStore {
     this.initSchema();
   }
 
+  onClose(listener: () => void): void {
+    this.closeListeners.push(listener);
+  }
+
   close(): void {
+    for (const listener of this.closeListeners.splice(0)) {
+      try {
+        listener();
+      } catch {
+        // ignore listener cleanup errors
+      }
+    }
     this.db.close();
   }
 
@@ -3467,6 +3479,63 @@ export class HarnessStore {
       runs: rows.reverse().map(rowToRun),
       totalCompletedCount,
     };
+  }
+
+  /**
+   * Lists recent completed runs across all non-trashed tasks in a workspace
+   * for incremental local SQLite FTS5 cross-session memory indexing.
+   */
+  listWorkspaceCompletedRunsForIndex(
+    workspaceId: string,
+    limit = 250,
+  ): Array<{
+    runId: string;
+    taskId: string;
+    taskTitle: string;
+    provider: ProviderId;
+    model?: string;
+    userMessage: string;
+    finalText: string;
+    startedAt: string;
+    finishedAt?: string;
+  }> {
+    const safeLimit = Math.min(500, Math.max(1, limit));
+    const rows = this.db
+      .prepare(
+        `SELECT r.id AS run_id, r.task_id, t.title AS task_title, r.provider, r.model,
+                r.user_message, r.final_text, r.started_at, r.finished_at
+         FROM runs r
+         JOIN tasks t ON t.id = r.task_id
+         WHERE r.workspace_id = ?
+           AND r.status = 'completed'
+           AND t.status != 'trashed'
+           AND (trim(r.user_message) != '' OR trim(r.final_text) != '')
+         ORDER BY r.rowid DESC
+         LIMIT ?`,
+      )
+      .all(workspaceId, safeLimit) as Array<{
+      run_id: string;
+      task_id: string;
+      task_title: string;
+      provider: ProviderId;
+      model: string | null;
+      user_message: string;
+      final_text: string;
+      started_at: string;
+      finished_at: string | null;
+    }>;
+
+    return rows.map((r) => ({
+      runId: r.run_id,
+      taskId: r.task_id,
+      taskTitle: r.task_title || '未命名会话',
+      provider: r.provider,
+      model: r.model ?? undefined,
+      userMessage: r.user_message ?? '',
+      finalText: r.final_text ?? '',
+      startedAt: r.started_at,
+      finishedAt: r.finished_at ?? undefined,
+    }));
   }
 
   appendRunEvent(event: NormalizedEvent): void {

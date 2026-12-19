@@ -134,6 +134,21 @@ export function describeToolAction(tool: ToolActionInput): string {
     const doiVal = extractSummaryField(sum, ['doi', 'arxivId']);
     return doiVal ? `正在拉取全文：${truncateText(doiVal, 36)}` : '正在拉取开放获取/订阅全文...';
   }
+  if (low === 'context_search') {
+    const outId = extractSummaryField(sum, ['outputId']);
+    return queryVal
+      ? `正在检索归档日志：${truncateText(queryVal, 34)}`
+      : outId
+        ? `正在读取归档日志分块（${truncateText(outId, 18)}）...`
+        : '正在检索本地 FTS5 归档日志...';
+  }
+  if (low === 'project_memory_search') {
+    return queryVal ? `正在检索项目记忆：${truncateText(queryVal, 34)}` : '正在检索项目历史记忆与结论...';
+  }
+  if (low === 'connector_list_tools' || low === 'connector_call') {
+    const toolVal = extractSummaryField(sum, ['toolName', 'connectorId']);
+    return toolVal ? `正在调用连接器：${truncateText(toolVal, 32)}` : '正在调用官方连接器...';
+  }
   if (
     low === 'agent' ||
     low === 'task' ||

@@ -17,6 +17,7 @@ import type {
 import type {
   ComputeToolBridge,
   ConnectorToolBridge,
+  ContextMemoryBridge,
   LiteratureToolBridge,
   PeerConsultHandler,
   PeerDispatchCancelHandler,
@@ -75,6 +76,8 @@ const NO_HOSTNAME_REDACT_TOOLS = new Set([
   'workspace_git_status',
   'connector_list_tools',
   'connector_call',
+  'context_search',
+  'project_memory_search',
 ]);
 
 const CONNECTOR_READONLY_TOOL_RE =
@@ -116,6 +119,7 @@ export interface McpBridgeContext {
   computeBridge?: ComputeToolBridge;
   literatureBridge?: LiteratureToolBridge;
   connectorBridge?: ConnectorToolBridge;
+  contextMemoryBridge?: ContextMemoryBridge;
   abortSignal?: AbortSignal;
   onFileTouched?: (hostPath: string) => void;
 }
@@ -798,6 +802,79 @@ const ALL_TOOLS: McpToolDef[] = [
       required: ['connectorId', 'toolName'],
     },
   },
+  {
+    name: 'context_search',
+    description:
+      'Search or sequentially read oversized tool outputs and compute job logs that were automatically indexed into local SQLite FTS5 (BM25 ranked, CJK + English + code aware). Use this with an outputId (from a virtualized shell/log output) instead of re-running commands.',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        outputId: {
+          type: 'string',
+          description: 'Optional archived output ID (e.g. "ctx_a1b2c3d4"). Omit to search across all recent archived outputs in this workspace.',
+        },
+        query: {
+          type: 'string',
+          description: 'Keywords, error messages, Chinese terms, or symbols to search via BM25 FTS5.',
+        },
+        chunkIndex: {
+          type: 'integer',
+          minimum: 0,
+          description: 'Optional 0-based chunk index to read sequentially (requires outputId).',
+        },
+        chunkCount: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 4,
+          description: 'Number of consecutive chunks to read starting at chunkIndex (default 1, max 4).',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 10,
+          description: 'Maximum matching chunks to return (default 5).',
+        },
+      },
+    },
+  },
+  {
+    name: 'project_memory_search',
+    description:
+      'On-demand cross-session project memory recall via local SQLite FTS5. Searches this workspace\'s Research Tree cards (verified conclusions & rejected pitfall tombstones), Lab Notebook entries, and historical conversation Handoffs / completed runs. Zero background token cost — call whenever recalling earlier experiments, parameters, or decisions.',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Search query (Chinese/English keywords, physical parameters, method names, error terms).',
+        },
+        sources: {
+          type: 'array',
+          items: { type: 'string', enum: ['research', 'notebook', 'history'] },
+          description: 'Optional source filter (defaults to all three: research, notebook, history).',
+        },
+        statusFilter: {
+          type: 'string',
+          enum: ['all', 'verified', 'rejected'],
+          description: 'Optional status filter: "verified" for confirmed conclusions, "rejected" for eliminated routes/pitfalls.',
+        },
+        sinceDays: {
+          type: 'integer',
+          minimum: 1,
+          description: 'Optional recency window in days (e.g. 7 or 30).',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 12,
+          description: 'Maximum hits to return (default 6).',
+        },
+      },
+      required: ['query'],
+    },
+  },
 ];
 
 /**
@@ -866,6 +943,9 @@ export class LocalMcpBridgeHandler {
     }
     if (!this.ctx.connectorBridge) {
       tools = tools.filter((t) => !t.name.startsWith('connector_'));
+    }
+    if (!this.ctx.contextMemoryBridge) {
+      tools = tools.filter((t) => t.name !== 'context_search' && t.name !== 'project_memory_search');
     }
     return tools;
   }
@@ -1278,13 +1358,82 @@ export class LocalMcpBridgeHandler {
           });
           break;
         }
+        case 'context_search': {
+          if (!this.ctx.contextMemoryBridge) {
+            throw new Error('Local context index is not enabled for this run.');
+          }
+          result = await this.ctx.contextMemoryBridge.searchContext({
+            outputId: typeof args.outputId === 'string' && args.outputId.trim() ? args.outputId.trim() : undefined,
+            query: typeof args.query === 'string' && args.query.trim() ? args.query.trim() : undefined,
+            chunkIndex:
+              typeof args.chunkIndex === 'number' && Number.isFinite(args.chunkIndex)
+                ? args.chunkIndex
+                : undefined,
+            chunkCount:
+              typeof args.chunkCount === 'number' && Number.isFinite(args.chunkCount)
+                ? args.chunkCount
+                : undefined,
+            limit: typeof args.limit === 'number' && Number.isFinite(args.limit) ? args.limit : undefined,
+          });
+          break;
+        }
+        case 'project_memory_search': {
+          if (!this.ctx.contextMemoryBridge) {
+            throw new Error('Local project memory search is not enabled for this run.');
+          }
+          const query = String(args.query ?? '').trim();
+          if (!query) throw new Error('query is required for project_memory_search.');
+          const rawSources = Array.isArray(args.sources)
+            ? args.sources
+                .map((s) => String(s))
+                .filter((s): s is 'research' | 'notebook' | 'history' =>
+                  s === 'research' || s === 'notebook' || s === 'history',
+                )
+            : undefined;
+          const statusFilter =
+            args.statusFilter === 'verified' || args.statusFilter === 'rejected' || args.statusFilter === 'all'
+              ? args.statusFilter
+              : undefined;
+          result = await this.ctx.contextMemoryBridge.searchProjectMemory({
+            query,
+            sources: rawSources && rawSources.length > 0 ? rawSources : undefined,
+            statusFilter,
+            sinceDays:
+              typeof args.sinceDays === 'number' && Number.isFinite(args.sinceDays)
+                ? args.sinceDays
+                : undefined,
+            limit: typeof args.limit === 'number' && Number.isFinite(args.limit) ? args.limit : undefined,
+          });
+          break;
+        }
         default:
           throw new Error(`Unsupported tool: ${toolName}`);
       }
 
-      const clean = this.mapper.sanitizeOutput(result, {
+      let clean = this.mapper.sanitizeOutput(result, {
         redactHostname: !NO_HOSTNAME_REDACT_TOOLS.has(toolName),
       });
+      if (
+        this.ctx.contextMemoryBridge &&
+        clean.length > 16_000 &&
+        (toolName === 'workspace_search' || toolName === 'connector_call' || toolName === 'literature_search')
+      ) {
+        const label =
+          toolName === 'workspace_search'
+            ? String(args.query ?? 'search').slice(0, 80)
+            : toolName === 'connector_call'
+              ? `${String(args.connectorId ?? '')}:${String(args.toolName ?? '')}`
+              : String(args.query ?? 'literature').slice(0, 80);
+        const virt = this.ctx.contextMemoryBridge.virtualizeOutput({
+          sourceTool: toolName,
+          label,
+          content: clean,
+          thresholdChars: 16_000,
+        });
+        if (virt.virtualized) {
+          clean = virt.summaryText;
+        }
+      }
       if (!suppressToolEvents) {
         this.ctx.emit({
           type: 'tool.finished',
@@ -1480,6 +1629,22 @@ export class LocalMcpBridgeHandler {
     const slice = lines.slice(start - 1, end);
     // Preserve verbatim file body (never rewrite MATLAB/Python local paths inside source files!).
     const numbered = slice.map((l, idx) => `${start + idx}: ${l}`).join('\n');
+    const noExplicitLineRange = args.startLine === undefined && args.endLine === undefined;
+    if (this.ctx.contextMemoryBridge && noExplicitLineRange && numbered.length > 32_000) {
+      const virt = this.ctx.contextMemoryBridge.virtualizeOutput({
+        sourceTool: 'workspace_read',
+        label: virtPath,
+        content: numbered,
+        thresholdChars: 32_000,
+      });
+      if (virt.virtualized) {
+        const text = `${virt.summaryText}\n\n[提示] 如需对代码精确编辑，仍可直接传 startLine / endLine 读取原样行段。`;
+        return {
+          blocks: [{ type: 'text', text }],
+          summary: text,
+        };
+      }
+    }
     return {
       blocks: [{ type: 'text', text: numbered }],
       summary: numbered,
@@ -1845,11 +2010,14 @@ export class LocalMcpBridgeHandler {
       };
       this.ctx.abortSignal?.addEventListener('abort', onAbort, { once: true });
 
+      const MAX_SHELL_STDOUT = this.ctx.contextMemoryBridge ? 512_000 : 64_000;
+      const MAX_SHELL_STDERR = this.ctx.contextMemoryBridge ? 128_000 : 32_000;
+
       child.stdout?.on('data', (d: Buffer) => {
-        if (stdout.length < 64000) stdout += d.toString('utf8');
+        if (stdout.length < MAX_SHELL_STDOUT) stdout += d.toString('utf8');
       });
       child.stderr?.on('data', (d: Buffer) => {
-        if (stderr.length < 32000) stderr += d.toString('utf8');
+        if (stderr.length < MAX_SHELL_STDERR) stderr += d.toString('utf8');
       });
 
       const finish = (code: number | null) => {
@@ -1857,15 +2025,49 @@ export class LocalMcpBridgeHandler {
         this.ctx.abortSignal?.removeEventListener('abort', onAbort);
         this.activeShellChildren.delete(child);
         const exitCode = aborted ? 130 : timedOut ? 124 : (code ?? 1);
+        const cleanStdout = this.mapper.sanitizeOutput(stdout.slice(0, MAX_SHELL_STDOUT));
+        const cleanStderr = this.mapper.sanitizeOutput(stderr.slice(0, MAX_SHELL_STDERR));
+        const harnessHint =
+          this.ctx.computeBridge && DETACHED_LAUNCH_HINT_RE.test(command)
+            ? 'Detached process launch detected in workspace_shell (invisible to activeJobs & completion watch). Local compute_run now runs fully detached with disk-file logging and survives The Team restarts — prefer compute_run for long jobs.'
+            : undefined;
+
+        if (this.ctx.contextMemoryBridge && cleanStdout.length + cleanStderr.length > 12_000) {
+          const combinedParts: string[] = [];
+          if (cleanStdout) combinedParts.push(`[STDOUT]\n${cleanStdout}`);
+          if (cleanStderr) combinedParts.push(`[STDERR]\n${cleanStderr}`);
+          const virt = this.ctx.contextMemoryBridge.virtualizeOutput({
+            sourceTool: 'workspace_shell',
+            label: command.slice(0, 120),
+            content: combinedParts.join('\n\n'),
+            thresholdChars: 12_000,
+          });
+          if (virt.virtualized) {
+            resolve(
+              JSON.stringify({
+                exitCode,
+                timedOut,
+                virtualized: true,
+                outputId: virt.outputId,
+                totalChars: virt.totalChars,
+                totalLines: virt.totalLines,
+                chunkCount: virt.chunkCount,
+                summary: virt.summaryText,
+                ...(harnessHint ? { harnessHint } : {}),
+              }),
+            );
+            return;
+          }
+        }
+
         const payload: Record<string, unknown> = {
           exitCode,
           timedOut,
-          stdout: this.mapper.sanitizeOutput(stdout.slice(0, 64000)),
-          stderr: this.mapper.sanitizeOutput(stderr.slice(0, 32000)),
+          stdout: cleanStdout.slice(0, 64_000),
+          stderr: cleanStderr.slice(0, 32_000),
         };
-        if (this.ctx.computeBridge && DETACHED_LAUNCH_HINT_RE.test(command)) {
-          payload.harnessHint =
-            'Detached process launch detected in workspace_shell (invisible to activeJobs & completion watch). Local compute_run now runs fully detached with disk-file logging and survives The Team restarts — prefer compute_run for long jobs.';
+        if (harnessHint) {
+          payload.harnessHint = harnessHint;
         }
         resolve(JSON.stringify(payload));
       };

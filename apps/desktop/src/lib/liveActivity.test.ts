@@ -74,5 +74,19 @@ describe('describeToolAction', () => {
         inputSummary: '{"doi":"10.1016/j.combustflame.2024.113001"}',
       }),
     ).toBe('正在拉取全文：10.1016/j.combustflame.2024.113001');
+
+    expect(
+      describeToolAction({
+        toolName: 'context_search',
+        inputSummary: '{"outputId":"ctx_a1b2c3d4","query":"火焰重建发散"}',
+      }),
+    ).toBe('正在检索归档日志：火焰重建发散');
+
+    expect(
+      describeToolAction({
+        toolName: 'project_memory_search',
+        inputSummary: '{"query":"黑体炉 1500K 标定"}',
+      }),
+    ).toBe('正在检索项目记忆：黑体炉 1500K 标定');
   });
 });

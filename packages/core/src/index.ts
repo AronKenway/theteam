@@ -13,6 +13,7 @@ export * from './bridge/nas-storage.js';
 export * from './bridge/gdrive-storage.js';
 export * from './bridge/connector-manager.js';
 export * from './context/context-engine.js';
+export * from './context/context-memory-index.js';
 export * from './runtime/concurrency.js';
 export * from './runtime/approval-gate.js';
 export * from './runtime/question-gate.js';

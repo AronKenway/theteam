@@ -59,6 +59,10 @@ function formatClaudeToolPrepLabel(rawName: string): string {
     literature_search: '检索官方学术文献库',
     literature_resolve_doi: '核查 DOI 与引文元数据',
     literature_fetch_oa: '拉取开放获取/订阅全文',
+    connector_list_tools: '查看官方连接器能力',
+    connector_call: '调用官方连接器接口',
+    context_search: '检索本地归档大日志',
+    project_memory_search: '检索项目跨会话记忆',
     WebSearch: '联网搜索',
     WebFetch: '抓取网页内容',
     ToolSearch: '检索可用工具',
@@ -932,6 +936,7 @@ export class VpsClaudeAdapter implements WorkerAdapter {
       computeBridge: ctx.computeBridge,
       literatureBridge: ctx.literatureBridge,
       connectorBridge: ctx.connectorBridge,
+      contextMemoryBridge: ctx.contextMemoryBridge,
       abortSignal: ctx.abortSignal,
     });
 
@@ -962,6 +967,9 @@ export class VpsClaudeAdapter implements WorkerAdapter {
         : '',
       ctx.connectorBridge
         ? 'Authorized official external connectors (`mcp__myharness__connector_list_tools`, `connector_call`) are enabled per <connectors_capabilities>. Inspect available tools with `connector_list_tools` first and execute them directly via `connector_call` instead of asking the user for screenshots or raw API tokens.'
+        : '',
+      ctx.contextMemoryBridge
+        ? 'Local SQLite FTS5 indexing tools (`mcp__myharness__context_search`, `mcp__myharness__project_memory_search`) are available per <context_memory_tools>: use `context_search` to inspect archived oversized logs/outputs by `outputId`, and `project_memory_search` to recall prior sessions, Lab Notebook records, and Research Tree cards/tombstones on demand.'
         : '',
       ctx.askUserQuestion
         ? 'Live mid-turn interactive questioning is natively bridged: whenever you need the user to choose among 2-4 substantive options (design/parameter/path forks or during /grill-me), call your built-in `AskUserQuestion` tool directly (no ToolSearch needed!). It opens a floating docked choice sheet above the user input bar, pauses cleanly inside THIS turn with zero chat-bubble clutter, and returns their structured selection straight back into THIS turn so you seamlessly keep working. Put your recommended option first with a `(推荐) ` prefix, and omit "其他"/"Other" (the UI adds it automatically). NEVER write a ```ask-user Markdown code block.'

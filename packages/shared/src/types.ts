@@ -270,6 +270,8 @@ export interface RunRequest {
   literaturePrompt?: string;
   /** Sanitized official connector capabilities & inline suggestion guidance (never contains raw tokens). */
   connectorPrompt?: string;
+  /** Compact zero-bloat hint describing on-demand FTS5 context_search & project_memory_search tools. */
+  contextMemoryPrompt?: string;
   /** Local mid-turn interactive question HTTP bridge instructions for Gemini/Codex runs. */
   questionBridgePrompt?: string;
   /** Optional invisible runtime instructions injected into the model prompt without appearing in chat bubbles. */

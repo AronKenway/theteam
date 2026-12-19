@@ -104,6 +104,36 @@ export interface ConnectorToolBridge {
   }) => Promise<string>;
 }
 
+export interface ContextMemoryBridge {
+  virtualizeOutput: (req: {
+    sourceTool: string;
+    label?: string;
+    content: string;
+    thresholdChars?: number;
+  }) => {
+    virtualized: boolean;
+    outputId?: string;
+    totalChars: number;
+    totalLines: number;
+    chunkCount: number;
+    summaryText: string;
+  };
+  searchContext: (req: {
+    outputId?: string;
+    query?: string;
+    chunkIndex?: number;
+    chunkCount?: number;
+    limit?: number;
+  }) => Promise<string>;
+  searchProjectMemory: (req: {
+    query: string;
+    sources?: Array<'research' | 'notebook' | 'history'>;
+    statusFilter?: 'all' | 'verified' | 'rejected';
+    sinceDays?: number;
+    limit?: number;
+  }) => Promise<string>;
+}
+
 export interface ComputeToolBridge {
   policy: ComputePolicy;
   preferredNodeId?: string;
@@ -175,6 +205,7 @@ export interface RunExecutionContext {
   computeBridge?: ComputeToolBridge;
   literatureBridge?: LiteratureToolBridge;
   connectorBridge?: ConnectorToolBridge;
+  contextMemoryBridge?: ContextMemoryBridge;
 }
 
 export interface WorkerRunResult {
